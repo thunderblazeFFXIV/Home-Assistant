@@ -1,0 +1,53 @@
+{
+  "extra_modules": [
+    { "id": "11223344556677889900aabbccddeeff", "file": "core/ha-modal-core.js", "url": "/local/hub/core/ha-modal-core.js", "v": 8 },
+    { "id": "22334455667788990011bbccddeeff00", "file": "core/hub-core.js", "url": "/local/hub/core/hub-core.js", "v": 17 },
+    { "id": "22334455667788990011aabbccddeeff", "file": "core/hub-api.js", "url": "/local/hub/core/hub-api.js", "v": 2 },
+    { "id": "22334455667788990011ccddeeff0022", "file": "core/hub-ui.js", "url": "/local/hub/core/hub-ui.js", "v": 1 },
+    { "id": "22334455667788990011ddeeff002233", "file": "core/hub-widgets.js", "url": "/local/hub/core/hub-widgets.js", "v": 4 },
+    { "id": "22334455667788990011eeff00223344", "file": "core/hub-home-registry.js", "url": "/local/hub/core/hub-home-registry.js", "v": 9 },
+    { "id": "33445566778899001122ccddeeff0011", "file": "core/hub-weather.js", "url": "/local/hub/core/hub-weather.js", "v": 6 },
+    { "id": "44556677889900112233ddeeff001122", "file": "core/hub-map.js", "url": "/local/hub/core/hub-map.js", "v": 2 },
+    { "id": "55667788990011223344eeff00112233", "file": "core/hub-camera.js", "url": "/local/hub/core/hub-camera.js", "v": 3 },
+    { "id": "6600112233445566778899aabbccddee", "file": "core/hub-appliances.js", "url": "/local/hub/core/hub-appliances.js", "v": 7 },
+    { "id": "66f5e4d3c2b14a0987654321fedcba98", "file": "core/ha-seasonal-themes.js", "url": "/local/hub/core/ha-seasonal-themes.js", "v": 143 },
+    { "id": "66f5e4d3c2b14a0987654321fedcba99", "file": "core/hub-sidebar.js", "url": "/local/hub/core/hub-sidebar.js", "v": 6 },
+    { "id": "66f5e4d3c2b14a0987654321fedcba9a", "file": "core/hub-shell.js", "url": "/local/hub/core/hub-shell.js", "v": 6 },
+    { "id": "66f5e4d3c2b14a0987654321fedcba9c", "file": "core/hub-privacy.js", "url": "/local/hub/core/hub-privacy.js", "v": 5 },
+    { "id": "66f5e4d3c2b14a0987654321fedcba9b", "file": "core/hub-settings-ui.js", "url": "/local/hub/core/hub-settings-ui.js", "v": 9 },
+    { "id": "77a8b9c0d1e2f30415263748596a7b8c", "file": "core/hub-assist.js", "url": "/local/hub/core/hub-assist.js", "v": 6 }
+  ],
+  "dashboards": [
+    { "id": "aa11bb22cc3344dd55ee66ff77889900", "file": "dashboards/unified-home-overview.js", "url": "/local/hub/dashboards/unified-home-overview.js", "v": 43 },
+    { "id": "88b7c6d5e4f34a2b9c8d7e6f5a4b3c2d", "file": "dashboards/unified-house-3d-map.js", "url": "/local/hub/dashboards/unified-house-3d-map.js", "v": 61 },
+    { "id": "bb22cc33dd4455ee66ff77889900aabb", "file": "dashboards/unified-calendar-hub.js", "url": "/local/hub/dashboards/unified-calendar-hub.js", "v": 12 },
+    { "id": "cc33dd44ee5566ff77889900aabbccdd", "file": "dashboards/unified-cameras-hub.js", "url": "/local/hub/dashboards/unified-cameras-hub.js", "v": 15 },
+    { "id": "04aceb5d0cdc483c93ee630f2f5c72bc", "file": "dashboards/unified-cleaning-hub.js", "url": "/local/hub/dashboards/unified-cleaning-hub.js", "v": 46 },
+    { "id": "13403a8959724f9aa26ed5c2cc916500", "file": "dashboards/unified-music-hub.js", "url": "/local/hub/dashboards/unified-music-hub.js", "v": 53 },
+    { "id": "dd44ee55ff6677889900aabbccddeeff", "file": "dashboards/unified-network-hub.js", "url": "/local/hub/dashboards/unified-network-hub.js", "v": 28 },
+    { "id": "cc41aba866954ab99f9d1bf3a7e71352", "file": "dashboards/unified-media-remote.js", "url": "/local/hub/dashboards/unified-media-remote.js", "v": 51 },
+    { "id": "77a6b5c4d3e24f1a9b8c7d6e5f4a3b2c", "file": "dashboards/unified-school-hub.js", "url": "/local/hub/dashboards/unified-school-hub.js", "v": 61 },
+    { "id": "98b7c6d5e4f34a2b8c1d0e9f8a7b6c5d", "file": "dashboards/unified-vehicle-hub.js", "url": "/local/hub/dashboards/unified-vehicle-hub.js", "v": 46 },
+    { "id": "ee55ff6600112233445566778899aabb", "file": "dashboards/unified-shopping-hub.js", "url": "/local/hub/dashboards/unified-shopping-hub.js", "v": 30 },
+    { "id": "a1b2c3d4e5f6478990123456789abcde", "file": "dashboards/unified-meals-hub.js", "url": "/local/hub/dashboards/unified-meals-hub.js", "v": 13 },
+    { "id": "ff66aa77bb88cc99dd00ee11ff223344", "file": "dashboards/unified-security-hub.js", "url": "/local/hub/dashboards/unified-security-hub.js", "v": 22 },
+    { "id": "aa99bb88cc77dd66ee55ff4400112233", "file": "dashboards/unified-games-hub.js", "url": "/local/hub/dashboards/unified-games-hub.js", "v": 24 },
+    { "id": "bb88cc77dd66ee55ff44001122334455", "file": "dashboards/unified-admin-hub.js", "url": "/local/hub/dashboards/unified-admin-hub.js", "v": 1 }
+  ],
+  "assets": [
+    "assets/three.min.js",
+    "assets/hub-3d-primitives.js",
+    "assets/watch-remote.html",
+    "dashboards/cleaning/cleaning-map.js",
+    "dashboards/cleaning/cleaning-settings.js",
+    "dashboards/shopping/shop-extractors.js",
+    "dashboards/shopping/shop-edit.js",
+    "dashboards/shopping/shop-baskets-sync.js",
+    "dashboards/shopping/shop-catalog.js",
+    "dashboards/meals/meals-book.js",
+    "dashboards/meals/meals-calendar.js",
+    "dashboards/meals/meals-import-ai.js",
+    "dashboards/meals/meals-ai-planner.js",
+    "dashboards/meals/meals-walmart-review.js"
+  ]
+}

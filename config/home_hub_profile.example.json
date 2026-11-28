@@ -1,0 +1,102 @@
+{
+  "household": {
+    "name": "My Smart Home",
+    "assistant_name": "Home Hub",
+    "home_address_label": "Home",
+    "weather_location_label": "Home",
+    "primary_calendar_entity": "calendar.family",
+    "primary_calendar_label": "Family",
+    "school_calendar_entity": "calendar.school",
+    "morning_briefing_recipients": "",
+    "morning_briefing_audience": "the kids",
+    "morning_briefing_keywords": ["school", "kids", "bus", "recess", "half day", "delay"],
+    "favorite_playlist_keywords": ["liked", "favorites"],
+    "birthdays": [],
+    "notify_target_label": "Mobile Device",
+    "privacy_area_places": []
+  },
+  "enabled_dashboards": ["all"],
+  "disabled_dashboards": [],
+  "vehicles": {
+    "vehicle_1": {
+      "id": "vehicle_1",
+      "name": "Primary EV",
+      "short_name": "Primary EV",
+      "owner": "Driver 1",
+      "vin": "",
+      "device_id": "",
+      "model_year": "2026",
+      "model_name": "Model Y",
+      "trim_badge": "Long Range AWD",
+      "exterior_color": "Silver",
+      "exterior_hex": "#b8c2ce",
+      "accent_hex": "#38bdf8",
+      "interior": "5-Seater Interior",
+      "seats": 5,
+      "rows": 2,
+      "style": "juniper",
+      "wheels": "19\" Aero",
+      "hero_image": "",
+      "prefix": "primary_ev",
+      "alt_prefix": ""
+    }
+  },
+  "remote_rooms": [
+    {
+      "id": "living_room",
+      "name": "Living Room",
+      "short": "Living Room",
+      "tv_entity": "media_player.living_room_tv",
+      "tv_remote": "remote.living_room_tv",
+      "roku_entity": "media_player.living_room_roku",
+      "roku_remote": "remote.living_room_roku",
+      "roku_ip": "192.168.1.60",
+      "roku_port": "HDMI-1"
+    }
+  ],
+  "school": {
+    "school_id": "local_school",
+    "school_name": "Local Elementary School",
+    "district": "Local School District",
+    "address": "",
+    "latitude": 0.0,
+    "longitude": 0.0,
+    "students_label": "Students",
+    "am_bus_number": "AM Bus",
+    "am_stop_name": "Home Bus Stop",
+    "am_stop_short": "Home Stop",
+    "pm_bus_number": "PM Bus",
+    "pm_stop_name": "Home Bus Stop",
+    "pm_stop_short": "Home Stop",
+    "school_catalog": {}
+  },
+  "shopping": {
+    "stores": [
+      { "id": "walmart", "name": "Walmart", "short": "Walmart", "color": "#0ea5e9" },
+      { "id": "target", "name": "Target", "short": "Target", "color": "#f43f5e" },
+      { "id": "costco", "name": "Costco", "short": "Costco", "color": "#1d4ed8" },
+      { "id": "aldi", "name": "Aldi", "short": "Aldi", "color": "#2563eb" },
+      { "id": "kroger", "name": "Kroger", "short": "Kroger", "color": "#0284c7" },
+      { "id": "local", "name": "Local Grocery", "short": "Local", "color": "#16a34a" }
+    ],
+    "default_user": "Home",
+    "default_kid": "Kid",
+    "price_region": "United States"
+  },
+  "house": {
+    "people": [
+      {
+        "id": "person_1",
+        "name": "Adult 1",
+        "role": "Member",
+        "avatar": "🧑",
+        "color": "#38bdf8",
+        "hex": 3718648,
+        "personEntity": "person.adult_1",
+        "trackers": [],
+        "bleHints": [],
+        "defaultHomeRoom": "family_room"
+      }
+    ]
+  }
+}

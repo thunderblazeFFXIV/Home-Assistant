@@ -1,0 +1,10 @@
+# =============================================================================
+# Home Hub — Starter Home Assistant scenes.yaml
+# =============================================================================
+- id: home_hub_movie_night
+  name: Movie Night
+  icon: mdi:movie-open
+  entities:
+    light.living_room_main:
+      state: "on"
+      brightness: 51

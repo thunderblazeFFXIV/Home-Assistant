@@ -1,0 +1,22 @@
+[tool.pytest.ini_options]
+testpaths = ["unit"]
+pythonpath = ["../backend", "."]
+addopts = "-ra --strict-markers"
+asyncio_mode = "auto"
+
+[tool.coverage.run]
+branch = true
+source = ["../backend/home_hub"]
+omit = [
+  "*/__pycache__/*",
+  "*/testing/*",
+]
+
+[tool.coverage.report]
+fail_under = 80
+show_missing = true
+exclude_lines = [
+  "pragma: no cover",
+  "if __name__ == .__main__.:",
+  "if TYPE_CHECKING:",
+]

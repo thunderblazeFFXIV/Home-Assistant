@@ -1,0 +1,54 @@
+# =============================================================================
+# Home Hub — Starter Home Assistant configuration.yaml
+# =============================================================================
+# Copy relevant sections into your live /config/configuration.yaml.
+# All credentials belong strictly in /config/secrets.yaml (!secret ...).
+# =============================================================================
+
+homeassistant:
+
+# Load default integrations (includes frontend, history, logbook, etc.)
+default_config:
+
+# Split YAML configuration
+automation: !include automations.yaml
+script: !include scripts.yaml
+scene: !include scenes.yaml
+
+# Home Hub custom integration (custom_components/home_hub)
+home_hub:
+
+# Recommended logging defaults
+logger:
+  default: warning
+  logs:
+    homeassistant.core: info
+    homeassistant.components.automation: info
+
+# Keep Recorder SQLite DB lean
+recorder:
+  purge_keep_days: 14
+  commit_interval: 30
+  auto_purge: true
+  exclude:
+    domains:
+      - camera
+      - media_player
+    entities:
+      - sensor.time
+      - sensor.date
+
+# Optional: Apple Watch / iOS Companion App quick remote room selector
+input_select:
+  active_roku:
+    name: Active Room Remote
+    options:
+      - living_room
+      - primary_bedroom
+    initial: living_room
+
+# Optional: Roku ECP keypress REST command
+rest_command:
+  roku_keypress:
+    url: "http://{{ ip }}:8060/keypress/{{ key }}"
+    method: POST

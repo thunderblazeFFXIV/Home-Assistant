@@ -1,0 +1,489 @@
+<!--
+  Home Hub — Compact Apple Watch & Mobile Widget TV Remote (watch-remote.html)
+
+  Standalone, zero-dependency HTML surface served at `/local/hub/assets/watch-remote.html`.
+  Communicates directly with `/api/home_hub/status?action=watch_remote` via lightweight GET
+  requests so minimal watchOS / iOS widget WebViews can control multi-room TVs without loading
+  the full Home Assistant frontend bundle.
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="TV Remote" />
+  <title>Watch TV Remote</title>
+  <style>
+    :root {
+      --bg: #000000;
+      --surface: #141824;
+      --surface-hi: #1e2436;
+      --purple: #9333ea;
+      --purple-hi: #a855f7;
+      --cyan: #38bdf8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+    }
+    /* Disable native tap highlights, text selection, and viewport scrolling for crisp watch-screen touch targets */
+    * {
+      box-sizing: border-box;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Rounded', 'SF Pro Display', sans-serif;
+      overflow: hidden;
+    }
+
+    /* Adaptive Watch / Widget Shell */
+    .watch-shell {
+      width: 100%;
+      height: 100%;
+      max-width: 380px;
+      max-height: 460px;
+      margin: 0 auto;
+      padding: 6px 8px 8px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 5px;
+    }
+
+    /* Top Room & Power Pill Bar */
+    .top-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 5px;
+      height: 34px;
+    }
+    .room-cycle-btn {
+      flex: 1;
+      height: 100%;
+      background: var(--surface);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      border-radius: 999px;
+      padding: 0 10px;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 12px;
+      font-weight: 800;
+      cursor: pointer;
+      min-width: 0;
+    }
+    .room-cycle-btn:active {
+      transform: scale(0.96);
+      background: var(--surface-hi);
+    }
+    .room-name-wrap {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      overflow: hidden;
+      white-space: nowrap;
+      text-overflow: ellipsis;
+    }
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #64748b;
+      flex-shrink: 0;
+    }
+    .status-dot.on {
+      background: var(--green);
+      box-shadow: 0 0 8px var(--green);
+    }
+    .vol-badge {
+      font-size: 10.5px;
+      color: var(--cyan);
+      font-weight: 800;
+      margin-left: 4px;
+      flex-shrink: 0;
+    }
+
+    .pwr-btn {
+      width: 34px;
+      height: 34px;
+      border-radius: 50%;
+      background: #231217;
+      border: 1.5px solid rgba(239, 68, 68, 0.5);
+      color: #f87171;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 15px;
+      font-weight: 900;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .pwr-btn.on {
+      background: #0f291a;
+      border-color: rgba(34, 197, 94, 0.65);
+      color: #4ade80;
+      box-shadow: 0 0 12px rgba(34, 197, 94, 0.35);
+    }
+    .pwr-btn:active {
+      transform: scale(0.9);
+    }
+
+    /* Main Pages Container */
+    .page {
+      display: none;
+      flex: 1;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 5px;
+      min-height: 0;
+    }
+    .page.active {
+      display: flex;
+    }
+
+    /* Corner Utility Row (Back | App/Status | Home) */
+    .corner-row {
+      display: grid;
+      grid-template-columns: 1fr 1.15fr 1fr;
+      gap: 5px;
+      height: 30px;
+    }
+    .util-btn {
+      background: var(--surface);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 10px;
+      color: var(--text);
+      font-size: 11px;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 3px;
+      cursor: pointer;
+    }
+    .util-btn:active {
+      transform: scale(0.93);
+      background: var(--purple);
+    }
+    .util-btn.mode-btn {
+      background: rgba(147, 51, 234, 0.2);
+      border-color: rgba(168, 85, 247, 0.45);
+      color: #e9d5ff;
+    }
+
+    /* Tactile Circular Watch D-Pad */
+    .dpad-wrap {
+      flex: 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 0;
+    }
+    .dpad-circle {
+      position: relative;
+      width: min(168px, 46vh);
+      height: min(168px, 46vh);
+      border-radius: 50%;
+      background: radial-gradient(circle at 30% 30%, #22293e, #111522);
+      border: 1.5px solid rgba(168, 85, 247, 0.4);
+      box-shadow: inset 0 2px 6px rgba(255, 255, 255, 0.08), 0 6px 18px rgba(0, 0, 0, 0.7);
+      display: grid;
+      grid-template-columns: 1fr 1.1fr 1fr;
+      grid-template-rows: 1fr 1.1fr 1fr;
+      padding: 4px;
+    }
+    .dpad-btn {
+      background: transparent;
+      border: none;
+      color: var(--text);
+      font-size: 16px;
+      font-weight: 900;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      border-radius: 14px;
+    }
+    .dpad-btn:active {
+      background: rgba(168, 85, 247, 0.35);
+      transform: scale(0.92);
+    }
+    .dpad-up { grid-column: 2; grid-row: 1; }
+    .dpad-left { grid-column: 1; grid-row: 2; }
+    .dpad-right { grid-column: 3; grid-row: 2; }
+    .dpad-down { grid-column: 2; grid-row: 3; }
+    .dpad-ok {
+      grid-column: 2;
+      grid-row: 2;
+      border-radius: 50%;
+      background: linear-gradient(145deg, #9333ea, #6b21a8);
+      border: 1.5px solid #d8b4fe;
+      color: #ffffff;
+      font-size: 13px;
+      font-weight: 900;
+      box-shadow: 0 3px 10px rgba(147, 51, 234, 0.55);
+      cursor: pointer;
+    }
+    .dpad-ok:active {
+      transform: scale(0.91);
+      background: #a855f7;
+    }
+
+    /* Bottom Volume & Play/Pause Row */
+    .bottom-bar {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr 1fr;
+      gap: 5px;
+      height: 34px;
+    }
+    .bot-btn {
+      background: var(--surface);
+      border: 1px solid rgba(255, 255, 255, 0.13);
+      border-radius: 11px;
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+    }
+    .bot-btn:active {
+      transform: scale(0.92);
+      background: var(--surface-hi);
+    }
+    .bot-btn.play-btn {
+      background: rgba(147, 51, 234, 0.25);
+      border-color: rgba(168, 85, 247, 0.5);
+      color: #f3e8ff;
+    }
+    .bot-btn.vol-btn {
+      background: rgba(56, 189, 248, 0.14);
+      border-color: rgba(56, 189, 248, 0.35);
+      color: #bae6fd;
+    }
+
+    /* Page 2: Rooms & Streaming Apps Grid */
+    .section-lbl {
+      font-size: 9.5px;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+      text-transform: uppercase;
+      margin: 1px 2px 0;
+    }
+    .rooms-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 5px;
+    }
+    .room-tile {
+      background: var(--surface);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 11px;
+      padding: 7px 6px;
+      color: var(--text);
+      font-size: 11px;
+      font-weight: 800;
+      text-align: center;
+      cursor: pointer;
+    }
+    .room-tile.active {
+      background: rgba(56, 189, 248, 0.22);
+      border-color: var(--cyan);
+      color: #ffffff;
+    }
+    .apps-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 5px;
+      flex: 1;
+    }
+    .app-tile {
+      background: var(--surface);
+      border: 1px solid rgba(255, 255, 255, 0.12);
+      border-radius: 11px;
+      color: var(--text);
+      font-size: 11.5px;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      cursor: pointer;
+    }
+    .app-tile:active {
+      transform: scale(0.93);
+    }
+    .app-tile.netflix { border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; }
+    .app-tile.youtube { border-color: rgba(248, 113, 113, 0.5); color: #fecaca; }
+    .app-tile.disney { border-color: rgba(56, 189, 248, 0.5); color: #bae6fd; }
+    .app-tile.plex { border-color: rgba(251, 191, 36, 0.5); color: #fde68a; }
+  </style>
+</head>
+<body>
+  <div class="watch-shell">
+    <!-- Top Room Switcher + Power Toggle -->
+    <div class="top-bar">
+      <button class="room-cycle-btn" id="cycleRoomBtn" title="Tap to Switch Room">
+        <span class="room-name-wrap">
+          <span class="status-dot" id="tvDot"></span>
+          <span id="roomLabel">Master Bed</span>
+        </span>
+        <span class="vol-badge" id="volLabel">OFF</span>
+      </button>
+      <button class="pwr-btn" id="powerBtn" title="TV Power">⚡</button>
+    </div>
+
+    <!-- PAGE 1: Tactile D-Pad + Volume + Play/Pause -->
+    <div class="page active" id="pagePad">
+      <div class="corner-row">
+        <button class="util-btn" data-cmd="back">↩️ Back</button>
+        <button class="util-btn mode-btn" id="openAppsBtn">🎬 Apps/Rooms</button>
+        <button class="util-btn" data-cmd="home">🏠 Home</button>
+      </div>
+
+      <div class="dpad-wrap">
+        <div class="dpad-circle">
+          <button class="dpad-btn dpad-up" data-cmd="up">▲</button>
+          <button class="dpad-btn dpad-left" data-cmd="left">◀</button>
+          <button class="dpad-ok" data-cmd="ok">OK</button>
+          <button class="dpad-btn dpad-right" data-cmd="right">▶</button>
+          <button class="dpad-btn dpad-down" data-cmd="down">▼</button>
+        </div>
+      </div>
+
+      <div class="bottom-bar">
+        <button class="bot-btn vol-btn" data-cmd="vol_down">🔉 −</button>
+        <button class="bot-btn play-btn" data-cmd="play_pause">⏯️</button>
+        <button class="bot-btn" data-cmd="mute">🔇</button>
+        <button class="bot-btn vol-btn" data-cmd="vol_up">🔊 +</button>
+      </div>
+    </div>
+
+    <!-- PAGE 2: 2x2 Room Grid + 2x2 Streaming Apps + Replay -->
+    <div class="page" id="pageApps">
+      <div class="corner-row">
+        <button class="util-btn mode-btn" id="backToPadBtn">🎛️ D-Pad</button>
+        <button class="util-btn" data-cmd="replay">⏪ Replay</button>
+        <button class="util-btn" data-cmd="info">✳️ Opts</button>
+      </div>
+
+      <div class="section-lbl">Select Room</div>
+      <div class="rooms-grid" id="roomsGrid">
+        <button class="room-tile" data-room="master_bedroom">🛏️ Master</button>
+        <button class="room-tile" data-room="family_room">🛋️ Family</button>
+        <button class="room-tile" data-room="playroom">🎮 Playroom</button>
+        <button class="room-tile" data-room="guest_room">🛌 Guest</button>
+      </div>
+
+      <div class="section-lbl">Launch App</div>
+      <div class="apps-grid">
+        <button class="app-tile netflix" data-cmd="app_netflix">🎬 Netflix</button>
+        <button class="app-tile youtube" data-cmd="app_youtube">▶️ YouTube</button>
+        <button class="app-tile disney" data-cmd="app_disney">✨ Disney+</button>
+        <button class="app-tile plex" data-cmd="app_plex">🍿 Plex</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // === Active Room State & Status Rendering ===
+
+    let activeRoom = 'master_bedroom';
+
+    /** Sync the top pill (room name, power LED, volume/mute badge) and room tile selection from backend status. */
+    function updateStatusUI(st) {
+      if (!st) return;
+      activeRoom = st.active_room || activeRoom;
+      const roomEl = document.getElementById('roomLabel');
+      const dotEl = document.getElementById('tvDot');
+      const volEl = document.getElementById('volLabel');
+      const pwrEl = document.getElementById('powerBtn');
+
+      roomEl.textContent = st.short_name || 'Master Bed';
+      const isOn = st.tv_state === 'on';
+      dotEl.className = 'status-dot' + (isOn ? ' on' : '');
+      pwrEl.className = 'pwr-btn' + (isOn ? ' on' : '');
+
+      if (!isOn) {
+        volEl.textContent = 'OFF';
+      } else if (st.tv_muted) {
+        volEl.textContent = 'MUTE';
+      } else if (typeof st.tv_volume === 'number') {
+        volEl.textContent = st.tv_volume + '%';
+      } else {
+        volEl.textContent = 'ON';
+      }
+
+      document.querySelectorAll('[data-room]').forEach((btn) => {
+        btn.className = 'room-tile' + (btn.getAttribute('data-room') === activeRoom ? ' active' : '');
+      });
+    }
+
+    // === Backend Watch Remote Transport ===
+
+    /** Send a remote command or status poll via GET so lightweight watch WebViews need no WebSocket session. */
+    async function sendWatchCmd(cmd, roomOverride = '') {
+      try {
+        let url = '/api/home_hub/status?action=watch_remote&cmd=' + encodeURIComponent(cmd);
+        if (roomOverride) url += '&room=' + encodeURIComponent(roomOverride);
+        const resp = await fetch(url);
+        const data = await resp.json();
+        if (data && data.status) {
+          updateStatusUI(data.status);
+        }
+      } catch (e) {}
+    }
+
+    // === Touch Event Binding & Status Polling ===
+
+    document.getElementById('cycleRoomBtn').addEventListener('click', () => sendWatchCmd('cycle_room'));
+    document.getElementById('powerBtn').addEventListener('click', () => sendWatchCmd('power'));
+
+    document.getElementById('openAppsBtn').addEventListener('click', () => {
+      document.getElementById('pagePad').classList.remove('active');
+      document.getElementById('pageApps').classList.add('active');
+    });
+    document.getElementById('backToPadBtn').addEventListener('click', () => {
+      document.getElementById('pageApps').classList.remove('active');
+      document.getElementById('pagePad').classList.add('active');
+    });
+
+    document.querySelectorAll('[data-cmd]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const c = btn.getAttribute('data-cmd');
+        sendWatchCmd(c);
+        // Return immediately to the D-Pad after launching a streaming app for one-handed navigation
+        if (c.startsWith('app_')) {
+          document.getElementById('pageApps').classList.remove('active');
+          document.getElementById('pagePad').classList.add('active');
+        }
+      });
+    });
+
+    document.querySelectorAll('[data-room]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        sendWatchCmd('set_room', btn.getAttribute('data-room'));
+        document.getElementById('pageApps').classList.remove('active');
+        document.getElementById('pagePad').classList.add('active');
+      });
+    });
+
+    // Hydrate current TV state immediately and keep power/volume badge fresh on an 8s cadence
+    sendWatchCmd('status');
+    setInterval(() => sendWatchCmd('status'), 8000);
+  </script>
+</body>
+</html>

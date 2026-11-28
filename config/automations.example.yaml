@@ -1,0 +1,34 @@
+# =============================================================================
+# Home Hub — Starter Home Assistant automations.yaml
+# =============================================================================
+# Example label-driven automations designed to pair cleanly with Home Hub.
+# Replace entity/service placeholders with your own entities before enabling.
+# =============================================================================
+
+- id: lights_all_lights_off_midnight_daily
+  alias: "Lighting: All Lights Off at Midnight"
+  description: "Ensure indoor/outdoor lights are turned off every night at midnight."
+  triggers:
+    - trigger: time
+      at: "00:00:00"
+  actions:
+    - action: script.all_lights_off
+  mode: single
+
+- id: lights_auto_off_utility_rooms_15m
+  alias: "Lighting: Utility Rooms Auto-Off (15 min)"
+  description: "Automatically turn off closet, hallway, or garage lights left on for 15 minutes."
+  triggers:
+    - trigger: state
+      entity_id:
+        - light.garage_light
+        - light.laundry_room_light
+      to: "on"
+      for:
+        minutes: 15
+  actions:
+    - action: light.turn_off
+      target:
+        entity_id: "{{ trigger.entity_id }}"
+  mode: parallel
+  max: 10

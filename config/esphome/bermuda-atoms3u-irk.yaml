@@ -1,0 +1,57 @@
+# =============================================================================
+# M5Stack AtomS3U (K125) #16 (Spare) — Apple/Android BLE IRK Capture Tool
+# =============================================================================
+# Flash ONLY onto your 16th spare stick via:
+#   .\scripts\flash_bermuda_proxies.ps1 -Mode irk
+#
+# Usage once connected to Home Assistant:
+#   1. Open the "IRK Capture" device in Home Assistant -> Settings -> Devices.
+#   2. Turn on "BLE Advertising" (Heart Rate Sensor profile works best for iOS/Watch).
+#   3. On each iPhone, Apple Watch, or Android device, open Bluetooth Settings
+#      and pair with the advertised name.
+#   4. Copy the revealed IRK from the HA text sensor into:
+#      Settings -> Devices & Services -> Add Integration -> Private BLE Device.
+#   5. Forget the pairing on the phone/watch, click "Refresh BLE Identity" in HA,
+#      and repeat for the next device.
+#   6. Once all IRKs are saved, you can re-flash Stick #16 with -Mode proxy as a hot spare!
+# =============================================================================
+
+esphome:
+  name: bermuda-irk-capture
+  friendly_name: Bermuda IRK Capture
+  comment: "M5Stack AtomS3U (K125) temporary IRK sniffer for Private BLE Device"
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 8MB
+  framework:
+    # ESP-IDF + NimBLE is required by irk-capture and keeps RAM usage low on ESP32-S3
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    key: !secret esphome_api_key
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Fallback AP + captive portal allows Wi-Fi recovery without re-flashing over USB
+  ap:
+    ssid: "Bermuda-IRK Fallback"
+    password: !secret ap_password
+
+captive_portal:
+
+# Official DerekSeaman ESP-IDF/NimBLE IRK capture package (always pulls latest main on compile)
+packages:
+  irk_device:
+    url: https://github.com/DerekSeaman/irk-capture
+    ref: main
+    file: "ESPHome Devices/irk-capture-base.yaml"
+    refresh: always

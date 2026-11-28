@@ -1,0 +1,38 @@
+# =============================================================================
+# Home Hub — Starter Home Assistant scripts.yaml
+# =============================================================================
+# Label-driven whole-home control scripts used by the Overview & Media Remote
+# dashboards. Tag your lights with label `lights` and physical TVs with `tvs`.
+# =============================================================================
+
+all_lights_off:
+  alias: All Lights Off
+  icon: mdi:lightbulb-group-off
+  sequence:
+    - action: light.turn_off
+      target:
+        label_id: lights
+
+all_tvs_off:
+  alias: All TVs Off
+  icon: mdi:television-off
+  description: "Safely turns off only active TVs labeled `tvs` (prevents toggle-on quirks)."
+  sequence:
+    - variables:
+        active_tvs: >-
+          {{ label_entities('tvs')
+             | select('match', '^media_player\.')
+             | reject('is_state', ['off', 'standby', 'unavailable', 'unknown'])
+             | list }}
+    - condition: template
+      value_template: "{{ active_tvs | length > 0 }}"
+    - action: media_player.turn_off
+      target:
+        entity_id: "{{ active_tvs }}"
+
+goodnight_house:
+  alias: Goodnight House
+  icon: mdi:weather-night
+  sequence:
+    - action: script.all_lights_off
+    - action: script.all_tvs_off

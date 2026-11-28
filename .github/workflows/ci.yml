@@ -1,0 +1,45 @@
+name: Home Hub CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  unit-tests-and-governance:
+    name: Unit Tests, Coverage (>=80%) & PII Guard
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run hermetic unit test suite & >=80% coverage gate
+        run: python3 testing/run_tests.py
+
+      - name: Upload Cobertura coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-xml
+          path: testing/reports/coverage.xml
+          if-no-files-found: ignore
+
+  shellcheck:
+    name: ShellCheck Installer Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Lint all Bash scripts
+        run: |
+          shopt -s globstar nullglob
+          scripts=(deploy.sh scripts/*.sh infra/**/*.sh)
+          echo "Checking ${#scripts[@]} shell script(s)..."
+          shellcheck -S warning "${scripts[@]}"

@@ -1,0 +1,98 @@
+# =============================================================================
+# Universal M5Stack AtomS3U (K125) — Bermuda BLE Proxy Factory Firmware
+# =============================================================================
+# Compile ONCE, flash to all 15 room proxies via scripts/flash_bermuda_proxies.ps1.
+# Each stick automatically appends its unique 6-char MAC suffix (bermuda-proxy-xxxxxx)
+# so all 15 join Wi-Fi with zero conflicts. After plugging them into rooms, simply
+# assign each discovered device to its Home Assistant Area (Kitchen, Office, etc.)
+# and rename its friendly name in the HA UI if desired.
+# =============================================================================
+
+esphome:
+  name: bermuda-proxy
+  friendly_name: BLE Proxy
+  # Appends the last 6 hex digits of each stick's MAC so one compiled binary serves all rooms
+  name_add_mac_suffix: true
+  comment: "M5Stack AtomS3U (K125) Bermuda BLE Trilateration Proxy"
+
+esp32:
+  board: esp32-s3-devkitc-1
+  variant: esp32s3
+  flash_size: 8MB
+  framework:
+    # ESP-IDF is required by Bermuda's tuned BLE proxy stack for lower latency & RAM overhead
+    type: esp-idf
+
+# Official Bermuda ESP32-S3 tuned BLE scanning + proxy package
+packages:
+  bermuda_proxy: github://agittins/bermuda-proxies/packages/bermuda-proxy-esp32-s3-minimal.yaml
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Keep radio awake for low-latency BLE advertisement forwarding
+  power_save_mode: none
+  ap:
+    ssid: "Bermuda-Proxy Fallback"
+    password: !secret ap_password
+
+captive_portal:
+
+api:
+  encryption:
+    key: !secret esphome_api_key
+
+ota:
+  - platform: esphome
+
+logger:
+  # Keep serial logging minimal to free RAM/CPU for continuous BLE scanning
+  baud_rate: 0
+
+# Bedroom-friendly status LED on GPIO35: stays 100% OFF at boot & normal operation.
+# Toggle "Identify LED" in Home Assistant anytime to locate a specific room proxy.
+light:
+  - platform: esp32_rmt_led_strip
+    id: identify_led
+    name: "Identify LED"
+    rgb_order: GRB
+    pin: GPIO35
+    num_leds: 1
+    chipset: WS2812
+    restore_mode: ALWAYS_OFF
+    entity_category: diagnostic
+
+# Side button on GPIO41 — quick tap toggles Identify LED for physical testing
+binary_sensor:
+  - platform: gpio
+    id: side_button
+    name: "Side Button"
+    entity_category: diagnostic
+    pin:
+      number: GPIO41
+      inverted: true
+      mode:
+        input: true
+        pullup: true
+    filters:
+      # Debounce mechanical button release chatter
+      - delayed_off: 10ms
+    on_press:
+      then:
+        - light.toggle: identify_led
+
+# Diagnostic telemetry & remote reboot (kept out of primary HA controls via entity_category)
+sensor:
+  - platform: wifi_signal
+    name: "WiFi Signal"
+    update_interval: 120s
+    entity_category: diagnostic
+  - platform: uptime
+    name: "Uptime"
+    update_interval: 300s
+    entity_category: diagnostic
+
+button:
+  - platform: restart
+    name: "Restart"
+    entity_category: diagnostic

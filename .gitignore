@@ -1,0 +1,82 @@
+# =============================================================================
+# Home Hub — .gitignore
+# Keeps all personal household data, LAN IPs, credentials, vehicle photos,
+# and runtime caches strictly out of Git while tracking *.example templates.
+# =============================================================================
+
+# --- Secrets, credentials & keys (NEVER commit) ---
+secrets.yaml
+**/secrets.yaml
+!config/secrets.yaml.example
+!config/esphome/secrets.yaml.example
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*_tokens.json
+
+# --- Local environment & deployment configs ---
+.env
+.env.*
+*.env
+.deploy.env
+config/.env
+!.env.example
+!.deploy.env.example
+!config/.env.example
+
+# --- Personal household profile, local docs & live HA YAML configs ---
+home_hub_profile.json
+config/home_hub_profile.json
+!config/home_hub_profile.example.json
+*.local.json
+*.local.md
+*.local.yaml
+*.local.env
+config/configuration.yaml
+config/automations.yaml
+config/scripts.yaml
+config/scenes.yaml
+!config/*.example.yaml
+
+# --- Personal media & cached runtime assets ---
+frontend/assets/tesla_*
+frontend/assets/vehicle_*
+frontend/assets/people/
+frontend/assets/shopping/
+morning_briefing_replay.mp3
+
+# --- Home Assistant runtime storage, state & databases ---
+.storage/
+music_favorites.json
+*_snapshots.json
+*.log
+*.db
+*.db-*
+
+# --- Python caches, virtualenvs, backups & test reports ---
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+_backup*
+*.bak
+*.tmp
+testing/reports/
+.coverage
+htmlcov/
+
+# --- ESPHome local build artifacts, venv & flashed stick inventory ---
+.esphome-venv/
+config/esphome/.esphome/
+config/esphome/flashed_inventory.csv
+
+# --- OS & editor junk ---
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
