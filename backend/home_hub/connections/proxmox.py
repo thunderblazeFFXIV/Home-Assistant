@@ -37,7 +37,15 @@ DEFAULT_PROXMOX_URL = f"https://{env_config.PROXMOX_HOST}:{env_config.PROXMOX_PO
 
 
 def get_proxmox_headers(pve_cfg: dict[str, Any]) -> dict[str, str]:
-    """Build Proxmox VE PVEAPIToken authorization header from config."""
+    """Build Proxmox VE PVEAPIToken authorization header from config.
+
+    Args:
+        pve_cfg: Proxmox configuration dict containing ``token_id`` and ``token_secret``.
+
+    Returns:
+        Dict with ``Authorization`` header in ``PVEAPIToken=<id>=<secret>`` format, or an
+        empty dict if either credential part is missing.
+    """
     tok_id = str(pve_cfg.get("token_id") or "").strip()
     tok_sec = str(pve_cfg.get("token_secret") or "").strip()
     if not tok_id or not tok_sec:
@@ -53,11 +61,29 @@ async def proxmox_guest_action(
     vmid: int | str,
     action: str,
 ) -> dict[str, Any]:
-    """Execute a Proxmox VE VM/LXC power action (start, stop, shutdown, reboot, reset)."""
+    """Execute a Proxmox VE VM/LXC power action (start, stop, shutdown, reboot, reset).
+
+    Args:
+        session: Shared ``aiohttp.ClientSession`` for HTTPS requests.
+        pve_cfg: Proxmox config dict with ``url``, ``token_id``, and ``token_secret``.
+        node: Proxmox node name hosting the guest.
+        guest_type: Guest hypervisor type (``"qemu"`` or ``"lxc"``).
+        vmid: Numeric VM/container ID.
+        action: Power control verb (``"start"``, ``"stop"``, ``"shutdown"``, ``"reboot"``,
+            or ``"reset"``).
+
+    Returns:
+        Dict with ``ok`` (bool) and either ``status``/``data`` from Proxmox or ``error`` (str).
+
+    Notes:
+        Validates ``guest_type`` and ``action`` against strict allow-lists before issuing
+        the POST request with ``ssl=False`` for self-signed Proxmox certificates.
+    """
     url = str(pve_cfg.get("url") or "").strip().rstrip("/")
     hdrs = get_proxmox_headers(pve_cfg)
     g_type = str(guest_type or "qemu").strip().lower()
     act = str(action or "").strip().lower()
+    # Reject unconfigured tokens or unsupported guest/action verbs before calling Proxmox.
     if not url or not hdrs:
         return {"ok": False, "error": "Proxmox API token not configured"}
     if g_type not in ("qemu", "lxc"):
@@ -85,7 +111,28 @@ async def poll_proxmox_host(
     pve_cfg: dict[str, Any],
     net_prev: dict[str, tuple[float, int, int, float | None, float | None]] | None = None,
 ) -> dict[str, Any]:
-    """Poll Proxmox VE API using read-only API token for node stats, storages, guests, and Tailscale RRD."""
+    """Poll Proxmox VE API using read-only API token for node stats, storages, guests, and Tailscale RRD.
+
+    Args:
+        session: Shared ``aiohttp.ClientSession`` for HTTPS requests.
+        pve_cfg: Proxmox config dict with ``url``, ``token_id``, and ``token_secret``.
+        net_prev: Optional mutable state map keyed by ``"<node>:<type>:<vmid>"`` holding
+            ``(monotonic_ts, netin_bytes, netout_bytes, last_rx_bps, last_tx_bps)`` tuples
+            for deriving live guest throughput rates between polls.
+
+    Returns:
+        Dict with keys ``configured``, ``url``, ``token_id``, ``has_secret``, ``online``,
+        ``node``, ``cpu_pct``, ``maxcpu``, ``ram_pct``, ``mem_used_gb``, ``mem_total_gb``,
+        ``disk_pct``, ``disk_used_gb``, ``disk_total_gb``, ``uptime``, ``storages``
+        (sorted list), ``guests`` (sorted running-first list), ``tailscale_guest`` (dict | None),
+        and ``error`` (str | None).
+
+    Notes:
+        Side effects: mutates ``net_prev`` in place when provided. Fetches guest configs,
+        storage contents, QEMU Guest Agent fsinfo, and Tailscale LXC interfaces/RRD in
+        parallel, reconciles guest disk occupancy across a 4-tier accuracy cascade, and
+        strips internal ``raw_type``/``node`` join keys before returning.
+    """
     url = str(pve_cfg.get("url") or "").strip().rstrip("/")
     tok_id = str(pve_cfg.get("token_id") or "").strip()
     tok_sec = str(pve_cfg.get("token_secret") or "").strip()
@@ -132,6 +179,7 @@ async def poll_proxmox_host(
             storages = []
             gb = float(1024 ** 3)
             mb = float(1024 ** 2)
+            # Partition /cluster/resources rows into primary node, storage pools, and QEMU/LXC guests.
             for it in items:
                 if not isinstance(it, dict):
                     continue
@@ -182,6 +230,7 @@ async def poll_proxmox_host(
                     g_disk_total_gb: float | None = None
                     g_disk_pct: float | None = None
                     g_disk_source: str | None = "allocated" if g_maxdisk > 0 else None
+                    # Proxmox reports live rootfs occupancy directly for LXC containers (not QEMU VMs).
                     if t == "lxc" and g_disk > 0 and g_maxdisk > 0:
                         g_disk_used_gb = round(g_disk / gb, 1)
                         g_disk_total_gb = round(g_maxdisk / gb, 1)
@@ -249,7 +298,14 @@ async def poll_proxmox_host(
                     })
 
             async def _fetch_guest_cfg(g_obj: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-                """Fetch VM/LXC hardware config to resolve attached disk slots and storage pools."""
+                """Fetch VM/LXC hardware config to resolve attached disk slots and storage pools.
+
+                Args:
+                    g_obj: Guest summary dict containing ``node``, ``raw_type``, and ``vmid``.
+
+                Returns:
+                    Tuple ``(g_obj, config_dict)`` where ``config_dict`` is empty on error.
+                """
                 g_node = g_obj.get("node") or out["node"] or "pve"
                 g_rt = g_obj.get("raw_type") or "qemu"
                 g_id = g_obj.get("vmid")
@@ -270,7 +326,14 @@ async def poll_proxmox_host(
                 return g_obj, {}
 
             async def _fetch_storage_content(s_obj: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-                """List volumes, backups, and ISOs stored in a single Proxmox storage pool."""
+                """List volumes, backups, and ISOs stored in a single Proxmox storage pool.
+
+                Args:
+                    s_obj: Storage pool summary dict containing ``node`` and ``name``.
+
+                Returns:
+                    Tuple ``(s_obj, content_items)`` where ``content_items`` is empty on error.
+                """
                 s_node = s_obj.get("node") or out["node"] or "pve"
                 s_nm = s_obj.get("name") or ""
                 if not s_nm:
@@ -291,13 +354,21 @@ async def poll_proxmox_host(
                     pass
                 return s_obj, []
 
+            # Identify the dedicated Tailscale gateway guest (if present) for interface/RRD enrichment.
             ts_guest_ref = next(
                 (g for g in guests if "tailscale" in str(g.get("name") or "").lower()),
                 None,
             )
 
             async def _fetch_ts_interfaces(g_obj: dict[str, Any] | None) -> list[dict[str, Any]]:
-                """Query network interfaces for a running Tailscale LXC to resolve LAN/tunnel IPs."""
+                """Query network interfaces for a running Tailscale LXC to resolve LAN/tunnel IPs.
+
+                Args:
+                    g_obj: Tailscale guest summary dict, or ``None`` if no Tailscale guest exists.
+
+                Returns:
+                    List of Proxmox LXC interface dicts, or an empty list if stopped/non-LXC/failed.
+                """
                 if not g_obj or g_obj.get("status") != "running" or g_obj.get("raw_type") != "lxc":
                     return []
                 g_node = g_obj.get("node") or out["node"] or "pve"
@@ -319,7 +390,14 @@ async def poll_proxmox_host(
                 return []
 
             async def _fetch_guest_rrd(g_obj: dict[str, Any] | None) -> list[dict[str, Any]]:
-                """Fetch 1-hour RRD telemetry history for the Tailscale guest."""
+                """Fetch 1-hour RRD telemetry history for the Tailscale guest.
+
+                Args:
+                    g_obj: Guest summary dict, or ``None`` if no target guest exists.
+
+                Returns:
+                    List of raw Proxmox RRD sample dicts over ``timeframe=hour``, or ``[]`` on error.
+                """
                 if not g_obj:
                     return []
                 g_node = g_obj.get("node") or out["node"] or "pve"
@@ -342,7 +420,15 @@ async def poll_proxmox_host(
                 return []
 
             async def _fetch_qemu_fsinfo(g_obj: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-                """Query QEMU Guest Agent get-fsinfo for real in-guest filesystem occupancy."""
+                """Query QEMU Guest Agent get-fsinfo for real in-guest filesystem occupancy.
+
+                Args:
+                    g_obj: Guest summary dict containing ``raw_type``, ``status``, ``node``, and ``vmid``.
+
+                Returns:
+                    Tuple ``(g_obj, fsinfo_list)`` where ``fsinfo_list`` is empty for non-QEMU,
+                    stopped guests, or VMs without a responsive QEMU Guest Agent.
+                """
                 if g_obj.get("raw_type") != "qemu" or g_obj.get("status") != "running":
                     return g_obj, []
                 g_node = g_obj.get("node") or out["node"] or "pve"
@@ -364,6 +450,7 @@ async def poll_proxmox_host(
                     pass
                 return g_obj, []
 
+            # Fan out all secondary per-guest, per-storage, and Tailscale queries concurrently.
             running_qemus = [g for g in guests if g.get("raw_type") == "qemu" and g.get("status") == "running"]
             cfg_results, st_results, fsinfo_results, ts_ifaces, ts_rrd = await asyncio.gather(
                 asyncio.gather(*[_fetch_guest_cfg(g) for g in guests]),
@@ -414,6 +501,7 @@ async def poll_proxmox_host(
                 if primary_alloc_gb > 0:
                     g_obj["disk_allocated_gb"] = round(primary_alloc_gb, 1)
 
+                # Tier 1: Backfill LXC rootfs slot metrics from /cluster/resources.
                 if g_obj.get("disk_source") == "lxc" and g_obj.get("disk_used_gb") is not None:
                     for d in disks_found:
                         if d["slot"] == "rootfs":
@@ -422,6 +510,7 @@ async def poll_proxmox_host(
                             d["pct"] = g_obj["disk_pct"]
                             break
 
+            # Tier 2: Apply QEMU Guest Agent in-guest filesystem metrics and per-slot breakdowns.
             for g_obj, fs_list in fsinfo_results:
                 fs_summary = parse_proxmox_fsinfo(fs_list)
                 if fs_summary["total_gb"] is not None:
@@ -437,6 +526,7 @@ async def poll_proxmox_host(
                             d["total_gb"] = slot_info["total_gb"]
                             d["pct"] = slot_info["pct"]
 
+            # Tier 3: Fall back to storage-pool thin-volume occupancy for guests still missing used_gb.
             if vol_usage_by_volid:
                 for g_obj in guests:
                     if g_obj.get("disk_used_gb") is not None:
@@ -466,6 +556,7 @@ async def poll_proxmox_host(
                             g_obj["disk_pct"] = round((g_used_b / g_tot_b) * 100.0, 1)
                         g_obj["disk_source"] = "storage"
 
+            # Tier 4: Default disk_total_gb to allocated size and cross-link guest disks onto storage pools.
             for g_obj in guests:
                 if g_obj.get("disk_total_gb") is None and g_obj.get("disk_allocated_gb") is not None:
                     g_obj["disk_total_gb"] = g_obj["disk_allocated_gb"]
@@ -496,6 +587,7 @@ async def poll_proxmox_host(
                             "is_cdrom": all(d["is_cdrom"] for d in p_disks),
                         })
 
+            # Aggregate per-pool backup counts, ISO totals, and any unlinked VM/LXC disk images.
             for s_obj, s_items in st_results:
                 bkp_counts: dict[str, int] = {}
                 iso_cnt = 0
@@ -537,6 +629,7 @@ async def poll_proxmox_host(
                         })
                 s_obj["attached_vms"].sort(key=lambda a: (0 if a["status"] == "running" else 1, a["name"].lower()))
 
+            # Populate the dedicated Tailscale gateway summary with interface IPs and 1-hour RRD history.
             if ts_guest_ref is not None:
                 ts_net = parse_proxmox_ts_interfaces(ts_ifaces)
                 ts_hist, last_rrd_rx, last_rrd_tx = normalize_proxmox_rrd_history(ts_rrd, limit=60)

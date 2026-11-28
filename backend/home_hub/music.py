@@ -77,14 +77,41 @@ DEFAULT_CAST_SPEAKERS: tuple[str, ...] = (
 
 
 async def handle_music_action(hass: HomeAssistant, request: web.Request, action: str) -> web.Response:
-    """Dispatch Music Assistant search, native Cast playback, transport controls, live topology, and favorites."""
+    """Dispatch Music Assistant search, playback, transport, topology, and favorites actions.
+
+    Routes the nine actions in ``MUSIC_ACTIONS`` (``music_search``, ``stop_cast``,
+    ``shuffle_queue``, ``transfer_cast``, ``play_cast``, ``queue_step``,
+    ``now_playing``, ``favorites``, and ``seek_cast``). Ensures the background
+    unicast mDNS Cast-group watchdog is active on every request and shares runtime
+    caches/state under ``hass.data[DOMAIN]`` (``ma_playlists_cache``,
+    ``ma_cast_groups_cache``, ``active_tracks``, ``ma_active_targets``,
+    ``group_members_live``, ``active_selection``, and ``shuffle_enabled``).
+
+    Args:
+        hass: Active Home Assistant core instance.
+        request: Incoming aiohttp GET request carrying action query parameters.
+        action: Normalized action name from ``MUSIC_ACTIONS``.
+
+    Returns:
+        An ``aiohttp.web.Response`` containing the JSON payload for the requested
+        action, or an error JSON body with an appropriate HTTP status code
+        (400, 404, 500, or 503).
+    """
 
     # ------------------------------------------------------------------
     # Music Assistant Client & Metadata Helpers
     # ------------------------------------------------------------------
 
     def _get_mass_client() -> Any:
-        """Return the active Music Assistant client instance from HA config entries, if loaded."""
+        """Return the active Music Assistant client instance from HA config entries.
+
+        Iterates over loaded ``music_assistant`` config entries and returns the first
+        non-null ``runtime_data.mass`` client handle.
+
+        Returns:
+            The Music Assistant API client object if the integration is loaded and
+            connected, otherwise ``None``.
+        """
         for e in hass.config_entries.async_entries("music_assistant"):
             rd = getattr(e, "runtime_data", None)
             mass = getattr(rd, "mass", None) if rd else None
@@ -93,9 +120,21 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         return None
 
     def _extract_ma_thumb(item: dict[str, Any]) -> str:
-        """Extract the first HTTP(S) artwork URL from a Music Assistant item or its nested album."""
+        """Extract the first HTTP(S) artwork URL from a Music Assistant media item.
+
+        Inspects ``item["metadata"]["images"]`` first, then falls back to the nested
+        ``item["album"]["metadata"]["images"]`` list so tracks without track-level
+        artwork still inherit their album cover.
+
+        Args:
+            item: Raw Music Assistant track, playlist, or queue item dictionary.
+
+        Returns:
+            First valid ``http://`` or ``https://`` artwork URL, or ``""`` if none.
+        """
         if not isinstance(item, dict):
             return ""
+        # Check item-level metadata first, then fall back to nested album artwork
         for obj in (item, item.get("album") if isinstance(item.get("album"), dict) else {}):
             meta = obj.get("metadata") if isinstance(obj, dict) else None
             if isinstance(meta, dict):
@@ -109,7 +148,15 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         return ""
 
     def _extract_ma_artists(item: dict[str, Any]) -> str:
-        """Join artist names from a Music Assistant item, falling back to playlist owner."""
+        """Join artist names from a Music Assistant item, falling back to playlist owner.
+
+        Args:
+            item: Raw Music Assistant track, playlist, or queue item dictionary.
+
+        Returns:
+            Comma-separated artist names (e.g. ``"Artist A, Artist B"``), or the
+            trimmed ``owner`` string when no artists list is present, or ``""``.
+        """
         if not isinstance(item, dict):
             return ""
         arts = item.get("artists")
@@ -121,14 +168,28 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
             ]
             if names:
                 return ", ".join(names)
+        # Playlists typically expose an owner instead of an artists array
         return str(item.get("owner") or "").strip()
 
     def _get_ma_provider_info(item: dict[str, Any]) -> dict[str, str]:
-        """Resolve canonical provider domain, instance, and YouTube/Spotify IDs from MA provider_mappings."""
+        """Resolve canonical provider domain, instance, and Spotify/YouTube IDs.
+
+        Normalizes raw Music Assistant provider identifiers (e.g. ``spotify--abc`` ->
+        ``spotify``, ``ytmusic--xyz`` -> ``ytmusic``) and scans ``provider_mappings``
+        to backfill concrete streaming IDs when the item comes from ``library``.
+
+        Args:
+            item: Raw Music Assistant track or playlist dictionary.
+
+        Returns:
+            Dictionary with keys ``domain``, ``instance``, ``item_id``, ``yt_id``
+            (11-char YouTube video ID if present), and ``sp_id`` (Spotify ID if present).
+        """
         if not isinstance(item, dict):
             return {"domain": "", "instance": "", "item_id": "", "yt_id": "", "sp_id": ""}
         raw_prov = str(item.get("provider") or "")
         raw_id = str(item.get("item_id") or "")
+        # Normalize provider instance prefixes (e.g. spotify--123) to canonical domains
         domain = (
             "spotify"
             if raw_prov.startswith("spotify")
@@ -137,6 +198,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         instance = raw_prov
         yt_id = raw_id if (domain == "ytmusic" and re.fullmatch(r"[0-9A-Za-z_-]{11}", raw_id)) else ""
         sp_id = raw_id if domain == "spotify" else ""
+        # Inspect provider_mappings to uncover underlying streaming IDs for library items
         mappings = item.get("provider_mappings")
         if isinstance(mappings, list):
             for m in mappings:
@@ -161,12 +223,21 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         }
 
     def _parse_duration_sec(d_val: Any) -> float:
-        """Parse numeric seconds or MM:SS / HH:MM:SS duration strings into seconds."""
+        """Parse numeric seconds or ``MM:SS`` / ``HH:MM:SS`` duration strings into seconds.
+
+        Args:
+            d_val: Duration as an ``int``, ``float``, numeric string, or colon-separated
+                timestamp string.
+
+        Returns:
+            Duration in seconds as a ``float``, or ``0.0`` if empty or unparseable.
+        """
         if not d_val:
             return 0.0
         if isinstance(d_val, (int, float)):
             return float(d_val)
         s = str(d_val).strip()
+        # Handle MM:SS and HH:MM:SS display strings from UI query parameters
         if ":" in s:
             parts = s.split(":")
             try:
@@ -182,10 +253,25 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
             return 0.0
 
     async def _get_ma_user_playlists(force_refresh: bool = False) -> list[dict[str, Any]]:
-        """Fetch and prioritize Music Assistant library playlists with a 45-second cache."""
+        """Fetch and prioritize Music Assistant library playlists with a 45-second cache.
+
+        Filters out synthetic built-in dynamic playlists (infinite/album/artist mixes),
+        promotes playlists matching ``favorite_playlist_keywords`` from the household
+        profile to the top, and falls back to any stale cached list if Music Assistant
+        is temporarily unreachable.
+
+        Args:
+            force_refresh: When ``True``, bypasses the 45s ``ma_playlists_cache`` TTL.
+
+        Returns:
+            Sorted list of normalized playlist dicts containing ``id``, ``ma_item_id``,
+            ``ma_provider``, ``uri``, ``title``, ``artist``, ``query``, ``is_playlist``,
+            ``thumb``, ``service``, and ``provider_domain``.
+        """
         domain_data = hass.data.setdefault(DOMAIN, {})
         cached_pls = domain_data.get("ma_playlists_cache")
         cached_ts = float(domain_data.get("ma_playlists_ts") or 0.0)
+        # Return cached library playlists within the 45-second TTL unless forced
         if not force_refresh and isinstance(cached_pls, list) and cached_pls and (time.time() - cached_ts < 45.0):
             return cached_pls
         mass = _get_mass_client()
@@ -202,6 +288,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                 if not name or not raw_id:
                     continue
                 pinfo = _get_ma_provider_info(pl)
+                # Exclude MA's auto-generated builtin radio/album/artist playlists
                 if pinfo["domain"] == "builtin" and any(w in name.lower() for w in ("infinite", "album", "artist")):
                     continue
                 owner = str(pl.get("owner") or "").strip()
@@ -213,6 +300,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                     else ("YouTube Music" if pinfo["domain"] == "ytmusic" else "Music Assistant")
                 )
                 sub = f"{owner} · {prov_label}" if (owner and owner.lower() != prov_label.lower()) else prov_label
+                # Priority tiers: -1 favorite keywords, 0 Spotify/YTMusic, 1 other providers
                 prio = 0 if pinfo["domain"] in ("spotify", "ytmusic") else 1
                 from . import profile_config
 
@@ -233,6 +321,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                     "provider_domain": pinfo["domain"],
                     "_prio": prio,
                 })
+            # Sort by priority tier then case-insensitive title, stripping internal _prio key
             parsed.sort(key=lambda x: (x.get("_prio", 0), x.get("title", "").lower()))
             for x in parsed:
                 x.pop("_prio", None)
@@ -240,6 +329,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
             domain_data["ma_playlists_ts"] = time.time()
             return parsed
         except Exception as err:
+            # Preserve last known playlist list if MA query fails transiently
             _LOGGER.debug("Music Assistant playlist fetch error: %s", err)
             return cached_pls if isinstance(cached_pls, list) else []
 
@@ -250,7 +340,14 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
     cast_speaker_ips: tuple[str, ...] = tuple(env_config.CAST_SPEAKER_IPS)
 
     def _get_known_cast_groups() -> tuple[str, ...]:
-        """Return default Cast speaker groups merged with any dynamically discovered groups."""
+        """Return default Cast speaker groups merged with dynamically discovered groups.
+
+        Reads ``discovered_cast_groups`` cached in ``hass.data[DOMAIN]`` and appends
+        any unseen entity IDs after ``DEFAULT_CAST_GROUPS`` while preserving order.
+
+        Returns:
+            Ordered tuple of Cast group ``media_player.*`` entity IDs.
+        """
         cached_grps = hass.data.get(DOMAIN, {}).get("discovered_cast_groups")
         if isinstance(cached_grps, (list, tuple)) and cached_grps:
             merged: list[str] = list(DEFAULT_CAST_GROUPS)
@@ -261,7 +358,19 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         return DEFAULT_CAST_GROUPS
 
     def _discover_cast_registry() -> dict[str, Any]:
-        """Discover all Cast speaker groups, Cast speakers, and their 1-to-1 Music Assistant player mappings."""
+        """Discover Cast groups, speakers, and their 1-to-1 Music Assistant player mappings.
+
+        Scans Home Assistant's entity and device registries in two passes: first
+        indexing enabled ``music_assistant`` players (excluding Dashboard Display
+        mirrors), then linking enabled ``cast`` entities to their MA counterparts by
+        compact UUID or friendly name. Side effect: refreshes ``discovered_cast_groups``,
+        ``cast_to_ma_pid``, and ``cast_to_ma_eid`` caches under ``hass.data[DOMAIN]``.
+
+        Returns:
+            Dictionary with keys ``groups`` (list of Cast group descriptors), ``rooms``
+            (list of speaker/display descriptors), ``uuid_to_eid``, ``name_to_eid``,
+            ``cast_to_ma_pid``, ``cast_to_ma_eid``, and ``all_ids`` (set of Cast entity IDs).
+        """
         groups: list[dict[str, Any]] = []
         rooms: list[dict[str, Any]] = []
         uuid_to_eid: dict[str, str] = {}
@@ -333,6 +442,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                     uuid_to_eid[u] = eid
                     uuid_to_eid[u.replace("-", "")] = eid
                     cast_uuids.append(u.replace("-", ""))
+                # Prefer exact UUID correlation; fall back to lowercased display name
                 matched_ma: tuple[str, str] | None = None
                 for cu in cast_uuids:
                     if cu in ma_by_compact_uuid:
@@ -346,6 +456,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                     if matched_ma[1]:
                         cast_to_ma_eid[eid] = matched_ma[1]
 
+                # Classify Cast entity as speaker group vs individual Nest/Google speaker or display
                 if "cast group" in model_low or "speaker group" in model_low:
                     groups.append({
                         "entity_id": eid,
@@ -366,6 +477,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                     })
         except Exception:
             pass
+        # Persist discovered lookups in hass.data[DOMAIN] for subsequent actions and watchdog checks
         if groups:
             hass.data.setdefault(DOMAIN, {})["discovered_cast_groups"] = [g["entity_id"] for g in groups]
         if cast_to_ma_pid:
@@ -383,15 +495,31 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         }
 
     async def _resolve_ma_player(cast_eid: str) -> tuple[str, str]:
-        """Resolve a Cast media_player entity_id to (ma_player_id, ma_entity_id)."""
+        """Resolve a Cast ``media_player`` entity ID to ``(ma_player_id, ma_entity_id)``.
+
+        Checks the in-memory ``cast_to_ma_pid`` cache first, then refreshes via
+        ``_discover_cast_registry()``, and finally probes Music Assistant's live
+        ``players/all`` API against pychromecast UUIDs and friendly names. Newly
+        discovered ``ma_player_id`` entries are cached in ``hass.data[DOMAIN]``.
+
+        Args:
+            cast_eid: Home Assistant Cast ``media_player`` entity ID.
+
+        Returns:
+            Tuple of ``(ma_player_id, ma_entity_id)``; either or both may be ``""``
+            if the speaker is unknown to Music Assistant.
+        """
         domain_data = hass.data.setdefault(DOMAIN, {})
         pid_map = domain_data.get("cast_to_ma_pid") or {}
         eid_map = domain_data.get("cast_to_ma_eid") or {}
+        # Fast path: reuse cached Cast -> MA mapping
         if cast_eid in pid_map:
             return (pid_map[cast_eid], eid_map.get(cast_eid, ""))
+        # Second tier: refresh from HA device/entity registries
         reg = _discover_cast_registry()
         if cast_eid in reg["cast_to_ma_pid"]:
             return (reg["cast_to_ma_pid"][cast_eid], reg["cast_to_ma_eid"].get(cast_eid, ""))
+        # Third tier: live query against MA players/all using pychromecast UUIDs and display names
         mass = _get_mass_client()
         if mass is not None:
             try:
@@ -425,7 +553,22 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         return ("", "")
 
     def _extract_ma_queue_track(q_data: dict[str, Any] | None, ma_eid: str = "") -> dict[str, Any] | None:
-        """Extract normalized track metadata from a Music Assistant active queue or MA media_player state."""
+        """Extract normalized track metadata from a Music Assistant queue or HA player state.
+
+        Prefers the live ``current_item`` inside ``q_data`` from
+        ``player_queues/get_active_queue``; falls back to the Home Assistant
+        ``media_player`` state attributes for ``ma_eid`` when queue data is absent
+        or lacks a title.
+
+        Args:
+            q_data: Active queue payload returned by Music Assistant, or ``None``.
+            ma_eid: Optional Music Assistant ``media_player`` entity ID for fallback lookup.
+
+        Returns:
+            Normalized dict with keys ``title``, ``artist``, ``thumb``, ``duration``
+            (defaulting to 210s), ``elapsed``, and ``state``, or ``None`` if idle/empty.
+        """
+        # Primary source: active queue payload directly from Music Assistant
         if isinstance(q_data, dict):
             cur = q_data.get("current_item")
             if isinstance(cur, dict):
@@ -448,6 +591,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                         "elapsed": elapsed,
                         "state": str(q_data.get("state") or ""),
                     }
+        # Fallback source: Home Assistant state attributes on the linked MA media_player
         if ma_eid:
             st = hass.states.get(ma_eid)
             if st and st.state in ("playing", "paused", "buffering"):
@@ -469,10 +613,25 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         name_to_eid: dict[str, str],
         force_refresh: bool = False,
     ) -> dict[str, list[str]]:
-        """Read live Google Home Cast group memberships from Music Assistant players/all (20s cache)."""
+        """Read live Google Home Cast group memberships from Music Assistant ``players/all``.
+
+        Results are cached for 20 seconds under ``ma_cast_groups_cache`` in
+        ``hass.data[DOMAIN]`` and return defensive shallow copies. On transient errors,
+        falls back to the last cached mapping if present.
+
+        Args:
+            uuid_to_eid: Mapping of hyphenated/compact Cast UUIDs to Cast entity IDs.
+            name_to_eid: Mapping of lowercased speaker/group names to Cast entity IDs.
+            force_refresh: When ``True``, bypasses the 20-second cache TTL.
+
+        Returns:
+            Dictionary mapping each Cast group entity ID to its ordered list of
+            member speaker Cast entity IDs.
+        """
         domain_data = hass.data.setdefault(DOMAIN, {})
         cached_gm = domain_data.get("ma_cast_groups_cache")
         cached_ts = float(domain_data.get("ma_cast_groups_ts") or 0.0)
+        # Return shallow copy of cached group topology within the 20-second TTL
         if not force_refresh and isinstance(cached_gm, dict) and (time.time() - cached_ts < 20.0):
             return {k: list(v) for k, v in cached_gm.items()}
         mass = _get_mass_client()
@@ -482,6 +641,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
             players = await mass.send_command("players/all")
             if not isinstance(players, list):
                 return {}
+            # First index every MA player_id to its corresponding HA Cast entity_id
             pid_to_eid: dict[str, str] = {}
             for pl in players:
                 if not isinstance(pl, dict):
@@ -492,6 +652,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                 if pid and eid:
                     pid_to_eid[pid] = eid
                     pid_to_eid[pid.replace("-", "")] = eid
+            # Resolve group_childs / group_members lists into deduplicated Cast member entity IDs
             result: dict[str, list[str]] = {}
             for pl in players:
                 if not isinstance(pl, dict):
@@ -516,11 +677,22 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
             domain_data["ma_cast_groups_ts"] = time.time()
             return result
         except Exception as ma_grp_err:
+            # Fall back to cached topology on transient MA transport failures
             _LOGGER.debug("Music Assistant cast group lookup error: %s", ma_grp_err)
             return {k: list(v) for k, v in cached_gm.items()} if isinstance(cached_gm, dict) else {}
 
     def _ping_cast_mdns_sync() -> int:
-        """Send mDNS PTR queries for _googlecast._tcp.local directly to Nest speakers to keep Cast groups online."""
+        """Send mDNS PTR queries for ``_googlecast._tcp.local`` to keep Cast groups online.
+
+        Blocking UDP helper intended to run in HA's executor pool. Dispatches both
+        multicast-response (QM) and unicast-response (QU) mDNS PTR queries to
+        ``224.0.0.251:5353`` and every configured IP in ``CAST_SPEAKER_IPS``, then
+        forwards incoming responses to local port 5353 so Home Assistant's zeroconf
+        stack refreshes Cast group advertisements dropped over Wi-Fi.
+
+        Returns:
+            Number of non-local mDNS response packets forwarded to local port 5353.
+        """
         # Send both QM (0x0001) and QU (0x8001) PTR queries unicast to speakers and forward replies to local port 5353
         # so HA/pychromecast re-discovers Cast groups if multicast packets were dropped over Wi-Fi.
         qm_query = bytes([
@@ -543,16 +715,19 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         try:
             sock.settimeout(0.25)
             sock.bind((local_ha_ip, 0))
+            # Trigger standard multicast mDNS discovery first
             try:
                 sock.sendto(qm_query, ("224.0.0.251", 5353))
             except Exception:
                 pass
+            # Follow up with direct unicast queries to each known Cast speaker IP
             for cip in cast_speaker_ips:
                 try:
                     sock.sendto(qm_query, (cip, 5353))
                     sock.sendto(qu_query, (cip, 5353))
                 except Exception:
                     pass
+            # Collect speaker replies for up to 1 second and relay them to HA's local mDNS listener
             deadline = time.time() + 1.0
             while time.time() < deadline:
                 try:
@@ -575,7 +750,18 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         return forwarded
 
     async def _ensure_cast_group_online(ent_id: str) -> None:
-        """If a Google Cast speaker group is unavailable, actively wake its mDNS advertisement."""
+        """Wake a Google Cast speaker group via mDNS if it is currently unavailable.
+
+        Skips non-group entities and already-available groups. When an unavailable
+        group is targeted, runs ``_ping_cast_mdns_sync`` in the executor and polls
+        Home Assistant state up to 10 times (2 seconds total) until it comes online.
+
+        Args:
+            ent_id: Target ``media_player`` entity ID about to receive playback.
+
+        Returns:
+            ``None``.
+        """
         if ent_id not in _get_known_cast_groups():
             return
         st = hass.states.get(ent_id)
@@ -583,6 +769,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
             return
         try:
             await hass.async_add_executor_job(_ping_cast_mdns_sync)
+            # Wait up to 2s for zeroconf/pychromecast to transition the group back online
             for _ in range(10):
                 await asyncio.sleep(0.2)
                 st2 = hass.states.get(ent_id)
@@ -592,7 +779,15 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
             _LOGGER.debug("Cast mDNS refresh error for %s: %s", ent_id, mdns_err)
 
     def _ensure_cast_mdns_watchdog() -> None:
-        """Keep Google Cast speaker groups online via unicast mDNS wake when any drops unavailable."""
+        """Ensure the singleton background Cast mDNS watchdog task is running.
+
+        Cleans up any legacy ``auto_advance_unsub`` listener or superseded task on
+        hot-reload (guarded by ``cast_mdns_watchdog_ver`` in ``hass.data[DOMAIN]``),
+        then spawns ``_watchdog_loop`` as a managed Home Assistant task.
+
+        Returns:
+            ``None``.
+        """
         domain_data = hass.data.setdefault(DOMAIN, {})
         # Tear down any legacy local MP3 auto-advance listener/task on hot-reload
         old_unsub = domain_data.pop("auto_advance_unsub", None)
@@ -610,6 +805,15 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
             old_task.cancel()
 
         async def _watchdog_loop() -> None:
+            """Periodically wake unavailable Cast groups via unicast mDNS queries.
+
+            Checks every 30 seconds whether any known Cast speaker group is missing or
+            ``unavailable``, enforcing a 60-second cooldown between executor mDNS pings
+            to avoid flooding the LAN.
+
+            Returns:
+                ``None`` (runs indefinitely until cancelled).
+            """
             last_mdns_ping = 0.0
             while True:
                 await asyncio.sleep(30.0)
@@ -618,6 +822,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                     hass.states.get(ge) is None or hass.states.get(ge).state == "unavailable"
                     for ge in _get_known_cast_groups()
                 )
+                # Rate-limit unicast mDNS bursts to at most once every 60 seconds
                 if any_group_unavail and (now_ts - last_mdns_ping >= 60.0):
                     last_mdns_ping = now_ts
                     try:
@@ -635,7 +840,18 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
     # ------------------------------------------------------------------
 
     def _parse_entity_ids(single_val: str = "", multi_val: str = "") -> list[str]:
-        """Parse single entity_id and/or comma-separated entity_ids into a deduplicated ordered list."""
+        """Parse single and/or comma-separated entity IDs into a deduplicated ordered list.
+
+        Processes ``multi_val`` before ``single_val`` so explicit multi-speaker
+        selections retain primary ordering without duplicates.
+
+        Args:
+            single_val: Single ``media_player`` entity ID query parameter.
+            multi_val: Comma-separated ``media_player`` entity IDs query parameter.
+
+        Returns:
+            Deduplicated list of non-empty trimmed entity IDs.
+        """
         raw_parts: list[str] = []
         for src in (multi_val, single_val):
             for part in str(src or "").split(","):
@@ -645,13 +861,25 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         return raw_parts
 
     async def _resolve_target_selection(raw_eids: list[str]) -> tuple[list[str], str]:
-        """Resolve 1+ entity_ids: snap exact multi-speaker sets to a native Google Cast Group when possible."""
+        """Resolve target entity IDs, snapping exact multi-speaker sets to a native Cast group.
+
+        When multiple speakers are selected, checks ``group_members_live`` (lazily
+        populated from Music Assistant if empty) and replaces the set with a matching
+        Google Cast group entity ID so audio stays hardware-synced.
+
+        Args:
+            raw_eids: Ordered list of requested Cast ``media_player`` entity IDs.
+
+        Returns:
+            Tuple of ``(resolved_entity_ids, primary_entity_id)``.
+        """
         if not raw_eids:
             return ([], "")
         if len(raw_eids) == 1:
             return ([raw_eids[0]], raw_eids[0])
         domain_data = hass.data.setdefault(DOMAIN, {})
         group_map = domain_data.get("group_members_live") or {}
+        # Lazy-load live Cast group memberships if now_playing hasn't populated them yet
         if not group_map:
             reg = _discover_cast_registry()
             group_map = await _fetch_ma_cast_group_members(reg["uuid_to_eid"], reg["name_to_eid"])
@@ -665,7 +893,20 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         return (list(raw_eids), raw_eids[0])
 
     async def _stop_cast_targets(eids: list[str], exclude_eids: set[str] | None = None) -> list[str]:
-        """Stop Music Assistant queues and HA media_player sessions for the given Cast entity_ids."""
+        """Stop Music Assistant queues and HA ``media_player`` sessions for Cast targets.
+
+        Clears ``ma_active_targets`` and ``active_tracks`` entries for each stopped
+        entity, stops the underlying MA queue if resolvable, and issues
+        ``media_player.media_stop`` against both the MA and Cast entities.
+
+        Args:
+            eids: List of Cast ``media_player`` entity IDs to stop.
+            exclude_eids: Optional set of entity IDs that must not be stopped (e.g.
+                destination speakers during a transfer).
+
+        Returns:
+            Ordered list of all ``media_player`` entity IDs that received ``media_stop``.
+        """
         domain_data = hass.data.setdefault(DOMAIN, {})
         active_targets_map = domain_data.setdefault("ma_active_targets", {})
         active_tracks_map = domain_data.setdefault("active_tracks", {})
@@ -675,12 +916,14 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         for eid in eids:
             if not eid or eid in excl:
                 continue
+            # Evict cached playback state before sending stop commands
             ma_info = active_targets_map.pop(eid, None)
             active_tracks_map.pop(eid, None)
             ma_pid = str(ma_info.get("player_id") or "") if isinstance(ma_info, dict) else ""
             ma_eid = str(ma_info.get("ma_entity_id") or "") if isinstance(ma_info, dict) else ""
             if not ma_pid and mass_c is not None:
                 ma_pid, ma_eid = await _resolve_ma_player(eid)
+            # Stop the Music Assistant queue first so it won't re-buffer onto Cast
             if mass_c is not None and ma_pid:
                 try:
                     await mass_c.send_command("player_queues/stop", queue_id=ma_pid)
@@ -691,6 +934,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                 stop_list.append(ma_eid)
             if eid not in stop_list:
                 stop_list.append(eid)
+            # Follow up with HA media_stop on both MA and native Cast entities
             for st_ent in stop_list:
                 try:
                     await hass.services.async_call("media_player", "media_stop", {"entity_id": st_ent}, blocking=True)
@@ -708,7 +952,24 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         is_playlist: bool,
         shuffle_on: bool,
     ) -> None:
-        """Play media on 1 or more resolved (cast_eid, ma_pid, ma_eid) targets concurrently."""
+        """Start Music Assistant playback across one or more resolved Cast targets.
+
+        When playing a playlist across multiple independent speakers, expands and
+        optionally shuffles the playlist's track URIs once (capped at 25 tracks) so
+        every speaker plays the identical track order. Dispatches concurrently via
+        ``asyncio.gather`` and raises only if every target fails.
+
+        Args:
+            mass_c: Active Music Assistant API client instance.
+            resolved_targets: List of ``(cast_eid, ma_player_id, ma_entity_id)`` tuples.
+            ma_media: Single MA URI string or ordered list of track URI strings.
+            use_radio: Enable Music Assistant radio auto-continue mode after track end.
+            is_playlist: Whether the media payload represents a playlist/track queue.
+            shuffle_on: Whether to shuffle playlist playback.
+
+        Returns:
+            ``None``.
+        """
         # For custom multi-speaker playlists with shuffle, expand & shuffle track URIs once so all speakers play the same song!
         media_payload: str | list[str] = ma_media
         per_player_shuffle = shuffle_on
@@ -734,6 +995,17 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                 pass
 
         async def _start_one(cast_eid: str, m_pid: str, m_eid: str) -> None:
+            """Wake a single Cast target and start playback via MA API or HA service fallback.
+
+            Args:
+                cast_eid: Cast ``media_player`` entity ID (used to wake Cast groups).
+                m_pid: Music Assistant player/queue ID.
+                m_eid: Linked Music Assistant ``media_player`` entity ID for fallback.
+
+            Returns:
+                ``None``.
+            """
+            # Wake unavailable Cast speaker groups before sending queue playback commands
             await _ensure_cast_group_online(cast_eid)
             if is_playlist:
                 try:
@@ -749,6 +1021,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                     radio_mode=use_radio,
                 )
             except Exception as ma_cmd_err:
+                # Fall back to the HA music_assistant.play_media service if direct WS fails
                 if m_eid:
                     await hass.services.async_call(
                         "music_assistant",
@@ -771,6 +1044,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                 *(_start_one(c_e, m_p, m_e) for c_e, m_p, m_e in resolved_targets),
                 return_exceptions=True,
             )
+            # Only fail the overall request if every speaker failed to start playback
             if all(isinstance(r, Exception) for r in results):
                 raise results[0]  # type: ignore[misc]
 
@@ -802,6 +1076,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
             ma_playlists: list[dict[str, Any]] = []
             seen_keys: set[str] = set()
 
+            # Collect up to 3 playlists matching the active service (or library) and explicit filter
             for pl in (srch.get("playlists") or []):
                 if not isinstance(pl, dict):
                     continue
@@ -832,6 +1107,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                 if len(ma_playlists) >= 3:
                     break
 
+            # Partition tracks into primary-service hits vs secondary-provider hits for backfill/fallback
             for tr in (srch.get("tracks") or []):
                 if not isinstance(tr, dict):
                     continue
@@ -887,6 +1163,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                 if oth.get("thumbnail") and not ex.get("thumbnail"):
                     ex["thumbnail"] = oth["thumbnail"]
 
+            # Pad results up to 12 tracks from secondary providers when primary provider returns too few hits
             if len(ma_tracks) < 12:
                 for o_tr in ma_other_tracks:
                     dk = f"{o_tr['title'].lower()}::{o_tr['artist'].lower()}"
@@ -992,6 +1269,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
             if st_cand and st_cand.state in ("playing", "paused", "buffering"):
                 src_eids.append(cand_eid)
 
+        # Short-circuit as a no-op if the active source set already matches the requested destination
         if set(src_eids) == set(dst_eids) and src_eids:
             cur_meta = active_tracks.get(dst_primary) or active_tracks.get("_latest") or {}
             return web.json_response({
@@ -1033,6 +1311,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         out_pl_name = str(src_ma_meta.get("playlist_name") or prev_meta.get("playlist_name") or req_pl_name)
         out_dur = int((live_tr or {}).get("duration") or prev_meta.get("duration") or 210)
         captured_elapsed = float((live_tr or {}).get("elapsed") or 0.0)
+        # Estimate elapsed time from cached started_at if the live queue reported 0
         if captured_elapsed <= 0 and prev_meta.get("started_at"):
             captured_elapsed = max(0.0, time.time() - float(prev_meta["started_at"]))
 
@@ -1080,6 +1359,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                         )
                         transferred_natively = True
                     except Exception:
+                        # Retry transfer via HA's music_assistant.transfer_queue service on WS failure
                         if src_ma_eid and dst_meid0:
                             try:
                                 await hass.services.async_call(
@@ -1115,6 +1395,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                 elif cur_uri and "://" in cur_uri:
                     play_media_arg = cur_uri
                 elif out_title:
+                    # Last-resort URI recovery by searching Music Assistant for the active title + artist
                     srch_q = f"{out_title} {out_artist}".strip()
                     srch = await mass.send_command("music/search", search_query=srch_q, media_types=["track"], limit=5)
                     for tr in (srch.get("tracks") or []):
@@ -1136,6 +1417,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                     is_playlist=bool(upcoming_uris),
                     shuffle_on=False,
                 )
+                # Seek destination queues near the captured source offset unless at track start/end
                 if captured_elapsed >= 3.0 and (out_dur <= 0 or captured_elapsed < out_dur - 4):
                     await asyncio.sleep(0.4)
                     seek_pos = int(captured_elapsed)
@@ -1175,6 +1457,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                 "updated_at": now_ts,
                 "engine": "music_assistant",
             }
+            # Evict stale source target caches and record the new active destination targets
             for se in src_eids:
                 if se not in dst_eids:
                     active_tracks.pop(se, None)
@@ -1268,9 +1551,20 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                 ma_cmd = "player_queues/next" if step_dir == "next" else "player_queues/previous"
 
                 async def _step_one(_ce: str, m_p: str, m_e: str) -> None:
+                    """Advance or rewind a single Music Assistant queue with HA service fallback.
+
+                    Args:
+                        _ce: Unused Cast entity ID slot from the resolved-target tuple.
+                        m_p: Music Assistant player/queue ID.
+                        m_e: Linked Music Assistant ``media_player`` entity ID for fallback.
+
+                    Returns:
+                        ``None``.
+                    """
                     try:
                         await mass.send_command(ma_cmd, queue_id=m_p)
                     except Exception:
+                        # Fall back to standard HA media_player next/previous service if WS fails
                         if m_e:
                             await hass.services.async_call(
                                 "media_player",
@@ -1286,6 +1580,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                 else:
                     await asyncio.gather(*(_step_one(*rt) for rt in resolved_targets), return_exceptions=True)
 
+                # Poll briefly until MA reports the new track title after stepping
                 tr_info: dict[str, Any] | None = None
                 for _ in range(6):
                     await asyncio.sleep(0.15)
@@ -1343,10 +1638,12 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                 "duration": int(req_dur_sec) if req_dur_sec > 0 else 210,
             }
 
+            # Resolve playable MA URI(s): direct URI -> library/search playlist -> single track search
             if req_uri and "://" in req_uri:
                 ma_media = req_uri
             elif is_playlist:
                 pl_title_q = (playlist_name or req_title or query).strip()
+                # First try matching an existing library playlist by title or ID
                 if not ma_item_id:
                     user_pls = await _get_ma_user_playlists()
                     target_low = pl_title_q.lower()
@@ -1369,6 +1666,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                 if not ma_media and ma_item_id:
                     ma_media = f"{ma_provider}://playlist/{ma_item_id}"
 
+                # Fall back to live MA search when playlist wasn't found in library
                 if not ma_media:
                     srch_q = query or req_title or playlist_name
                     srch = await mass.send_command(
@@ -1415,6 +1713,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                             pl_uri = pu
                             pl_thumb = _extract_ma_thumb(pl)
                             break
+                    # When hide_explicit is active and >=4 clean tracks were found, build a clean track queue instead of raw playlist
                     chosen_tr_uris = clean_domain_uris or clean_any_uris
                     if hide_explicit and len(chosen_tr_uris) >= 4:
                         if shuffle_on:
@@ -1435,6 +1734,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                             _SECURE_RNG.shuffle(chosen_tr_uris)
                         ma_media = chosen_tr_uris[:15]
             else:
+                # Single track: construct URI from MA IDs directly or resolve via MA track search
                 if ma_item_id and ma_provider:
                     ma_media = f"{ma_provider}://track/{ma_item_id}"
                 else:
@@ -1487,6 +1787,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                 shuffle_on=shuffle_on,
             )
 
+            # Poll active queue briefly so the response returns actual resolved track metadata
             live_tr: dict[str, Any] | None = None
             for _ in range(6):
                 await asyncio.sleep(0.15)
@@ -1551,6 +1852,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         domain_data = hass.data.setdefault(DOMAIN, {})
         active_tracks = domain_data.setdefault("active_tracks", {})
 
+        # Optional Lovelace resource cache-buster when invoked with ?bump_v=<ver>
         bump_v = request.query.get("bump_v", "").strip()
         bumped = False
         if bump_v:
@@ -1580,6 +1882,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         uuid_to_eid: dict[str, str] = dict(cast_reg["uuid_to_eid"])
         name_to_eid: dict[str, str] = dict(cast_reg["name_to_eid"])
 
+        # Collect live states, volumes, UUID aliases, and group_members from HA Cast entities & pychromecast
         try:
             mp_comp = hass.data.get("entity_components", {}).get("media_player") or hass.data.get("media_player")
             all_cast_ids_list: list[str] = list(DEFAULT_CAST_GROUPS) + list(DEFAULT_CAST_SPEAKERS)
@@ -1602,6 +1905,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
                         u_str = str(cand_uuid).lower()
                         uuid_to_eid[u_str] = c_id
                         uuid_to_eid[u_str.replace("-", "")] = c_id
+                # Prefer live pychromecast status volume; fall back to HA state volume_level
                 cc_st = getattr(cc, "status", None) if cc else None
                 if cc_st is not None and getattr(cc_st, "volume_level", None) is not None:
                     device_volumes[c_id] = round(float(cc_st.volume_level) * 100)
@@ -1837,6 +2141,15 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         ]
 
         def _load_favs() -> list[dict[str, Any]]:
+            """Load saved quick-play favorites from atomic storage with legacy migration.
+
+            Reads ``.storage/home_hub.music_favorites.json`` (falling back to the
+            legacy config-root ``music_favorites.json`` and then ``default_favs``).
+            Intended to run via ``hass.async_add_executor_job``.
+
+            Returns:
+                List of favorite track/playlist dictionaries.
+            """
             data = load_storage_json_sync(
                 fav_path,
                 lambda: list(default_favs),
@@ -1845,6 +2158,14 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
             return data if isinstance(data, list) else list(default_favs)
 
         def _save_favs(items: list[dict[str, Any]]) -> None:
+            """Atomically persist the quick-play favorites list to domain storage.
+
+            Args:
+                items: Full list of favorite track/playlist dictionaries to write.
+
+            Returns:
+                ``None``.
+            """
             save_storage_json_sync(fav_path, items)
 
         op = request.query.get("op", "get").strip()
@@ -1860,9 +2181,11 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
             ma_item_id = request.query.get("ma_item_id", "").strip()
             ma_provider = request.query.get("ma_provider", "").strip()
             fav_uri = request.query.get("uri", "").strip()
+            # Synthesize a stable slug ID when the caller didn't supply an explicit favorite ID
             if not fav_id:
                 fav_id = re.sub(r"[^a-z0-9_]", "", f"{title}_{artist}".lower().replace(" ", "_"))[:48]
 
+            # Remove if already present (by ID or title+artist), otherwise prepend as new favorite
             existing_idx = next(
                 (
                     i
@@ -1930,9 +2253,20 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
         dur = float((cur_meta or {}).get("duration") or 210.0)
 
         async def _seek_one(_ce: str, m_p: str, m_e: str) -> None:
+            """Seek a single Music Assistant queue to ``seek_sec`` with HA service fallback.
+
+            Args:
+                _ce: Unused Cast entity ID slot from the resolved-target tuple.
+                m_p: Music Assistant player/queue ID.
+                m_e: Linked Music Assistant ``media_player`` entity ID for fallback.
+
+            Returns:
+                ``None``.
+            """
             try:
                 await mass.send_command("player_queues/seek", queue_id=m_p, position=int(seek_sec))
             except Exception:
+                # Fall back to standard HA media_player.media_seek if direct MA WS command fails
                 if m_e:
                     await hass.services.async_call(
                         "media_player",
@@ -1953,6 +2287,7 @@ async def handle_music_action(hass: HomeAssistant, request: web.Request, action:
             if all(isinstance(r, Exception) for r in res_s):
                 return web.json_response({"error": "Failed to seek Music Assistant player"}, status=500)
 
+        # Re-anchor started_at across all affected target caches so progress bars stay accurate
         for te, _, _ in resolved_targets:
             cm = active_tracks.get(te)
             if isinstance(cm, dict):

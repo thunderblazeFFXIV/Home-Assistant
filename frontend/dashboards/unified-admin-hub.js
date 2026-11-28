@@ -1,5 +1,5 @@
 /**
- * Unified User & Access Admin Hub (v6)
+ * Unified User & Access Admin Hub (v8)
  * Custom Lovelace Panel Card: custom:unified-admin-hub
  *
  * Admin-only Home Assistant control console backed by `action=admin_hub` and
@@ -9,15 +9,16 @@
  *
  * Lets HA administrators create/remove Home Assistant users (with login
  * credentials and optional linked Person entities) and configure per-user
- * dashboard visibility, default landing dashboard, Kid Mode presets, Shopping
- * Kids Requests mode, Gemini Chat & Voice Assist, Game Server & Security admin
- * controls, simplified flat sidebar, HA built-in system panels, and privacy mode.
+ * dashboard visibility, default landing dashboard, optional birthday (auto-triggers
+ * Birthday Party & Confetti theme), Kid Mode presets, Shopping Kids Requests mode,
+ * Gemini Chat & Voice Assist, Game Server & Security admin controls, simplified
+ * flat sidebar, HA built-in system panels, and privacy mode.
  *
  * Views: User Editor (roster + policy editor) and Access Matrix (household grid).
  * Core modules: HubCardBase, HubUI, HubModal, HubAccess, HubCore.
  */
 (() => {
-  const ADMIN_HUB_VER = 6;
+  const ADMIN_HUB_VER = 8;
 
   // === Dashboard Group Metadata, Feature Toggles & Scoped Styles ===
 
@@ -447,6 +448,11 @@
       padding-top: 12px;
       border-top: 1px solid rgba(148, 163, 184, 0.16);
     }
+    .adm-bday-row {
+      display: grid;
+      grid-template-columns: 1.25fr 0.85fr;
+      gap: 6px;
+    }
     .adm-preview-strip {
       display: flex;
       flex-wrap: wrap;
@@ -533,6 +539,66 @@
 
   // === Pure Policy & Display Helpers ===
 
+  const BIRTHDAY_MONTHS = [
+    { v: '01', short: 'Jan', label: 'January', days: 31 },
+    { v: '02', short: 'Feb', label: 'February', days: 29 },
+    { v: '03', short: 'Mar', label: 'March', days: 31 },
+    { v: '04', short: 'Apr', label: 'April', days: 30 },
+    { v: '05', short: 'May', label: 'May', days: 31 },
+    { v: '06', short: 'Jun', label: 'June', days: 30 },
+    { v: '07', short: 'Jul', label: 'July', days: 31 },
+    { v: '08', short: 'Aug', label: 'August', days: 31 },
+    { v: '09', short: 'Sep', label: 'September', days: 30 },
+    { v: '10', short: 'Oct', label: 'October', days: 31 },
+    { v: '11', short: 'Nov', label: 'November', days: 30 },
+    { v: '12', short: 'Dec', label: 'December', days: 31 },
+  ];
+
+  function maxDaysForMonth(monthStr) {
+    const hit = BIRTHDAY_MONTHS.find((m) => m.v === monthStr);
+    return hit ? hit.days : 31;
+  }
+
+  function parseBirthdayParts(raw) {
+    const m = String(raw || '').trim().match(/^(?:\d{4}[-/])?(\d{1,2})[-/](\d{1,2})$/);
+    if (!m) return { month: '', day: '' };
+    const mo = Number.parseInt(m[1], 10);
+    const dy = Number.parseInt(m[2], 10);
+    if (mo < 1 || mo > 12) return { month: '', day: '' };
+    const month = String(mo).padStart(2, '0');
+    const maxD = maxDaysForMonth(month);
+    if (dy < 1 || dy > maxD) return { month: '', day: '' };
+    return { month, day: String(dy).padStart(2, '0') };
+  }
+
+  function formatBirthdayLabel(raw) {
+    const { month, day } = parseBirthdayParts(raw);
+    if (!month || !day) return '';
+    const hit = BIRTHDAY_MONTHS.find((m) => m.v === month);
+    return hit ? `${hit.short} ${Number.parseInt(day, 10)}` : '';
+  }
+
+  function buildBirthdayMonthOptions(selectedMonth) {
+    return `<option value="" ${!selectedMonth ? 'selected' : ''}>Not set</option>` +
+      BIRTHDAY_MONTHS.map(
+        (m) => `<option value="${m.v}" ${selectedMonth === m.v ? 'selected' : ''}>${m.label}</option>`
+      ).join('');
+  }
+
+  function buildBirthdayDayOptions(selectedMonth, selectedDay) {
+    if (!selectedMonth) {
+      return '<option value="" selected>Day</option>';
+    }
+    const maxD = maxDaysForMonth(selectedMonth);
+    const curDay = Math.min(Math.max(1, Number.parseInt(selectedDay, 10) || 1), maxD);
+    const opts = [];
+    for (let d = 1; d <= maxD; d += 1) {
+      const val = String(d).padStart(2, '0');
+      opts.push(`<option value="${val}" ${curDay === d ? 'selected' : ''}>${d}</option>`);
+    }
+    return opts.join('');
+  }
+
   // Deep-clone and normalize a policy object with safe defaults so draft edits
   // never mutate the cached server policy.
   function clonePolicy(pol) {
@@ -549,6 +615,7 @@
       games_admin_controls: pol ? pol.games_admin_controls !== false : true,
       security_admin_controls: pol ? pol.security_admin_controls !== false : true,
       notes: String((pol && pol.notes) || ''),
+      birthday: String((pol && pol.birthday) || ''),
       preset: String((pol && pol.preset) || 'custom'),
     };
   }
@@ -718,6 +785,7 @@
       }
       const next = clonePolicy(preset.policy);
       next.notes = this._draft.notes || '';
+      next.birthday = this._draft.birthday || '';
       if (user.is_admin) {
         if (!next.allowed_dashboards.includes('dashboard-admin')) {
           next.allowed_dashboards.push('dashboard-admin');
@@ -835,6 +903,12 @@
 
     // === Persistence, Reset & User Lifecycle Modals ===
 
+    _syncThemeBirthdays() {
+      if (window.HubTheme && typeof window.HubTheme.syncFromServer === 'function') {
+        void window.HubTheme.syncFromServer();
+      }
+    }
+
     // Persist the draft policy via WS service (with REST fallback) and trigger a
     // live hub-access-refresh if the admin edited their own account.
     async _saveSelectedUser() {
@@ -860,6 +934,7 @@
         }
         this._toast(`✅ Saved & applied access settings for ${user.name}`, 'success', 3400);
         await this._fetchStatus(true);
+        this._syncThemeBirthdays();
         if (callerUid && callerUid === user.user_id) {
           window.dispatchEvent(new Event('hub-access-refresh'));
         }
@@ -925,6 +1000,7 @@
         }
         this._toast(`↩️ Reset ${user.name} back to default policy`, 'success', 3200);
         await this._fetchStatus(true);
+        this._syncThemeBirthdays();
       } catch (err) {
         this._toast(`❌ ${(err && err.message) || 'Reset failed'}`, 'error', 4200);
       } finally {
@@ -977,12 +1053,18 @@
       let userEditedUsername = false;
       let busy = false;
 
-      const suggestSlug = (rawName) => String(rawName || '')
-        .trim()
-        .toLowerCase()
-        .replace(/[^a-z0-9._-]+/g, '_')
-        .replace(/^[._-]+|[._-]+$/g, '')
-        .slice(0, 64);
+      const suggestSlug = (rawName) => {
+        const clean = String(rawName || '')
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9._-]+/g, '_');
+        let start = 0;
+        let end = clean.length;
+        const isEdge = (ch) => ch === '.' || ch === '_' || ch === '-';
+        while (start < end && isEdge(clean[start])) start += 1;
+        while (end > start && isEdge(clean[end - 1])) end -= 1;
+        return clean.slice(start, end).slice(0, 64);
+      };
 
       const renderPresetPills = (isAdmin) => {
         const host = portal.bodyEl.querySelector('#admCuPresets');
@@ -1056,6 +1138,14 @@
           </div>
 
           <div class="hub-field">
+            <label for="admCuBdayMonth">🎂 Birthday (Optional · Triggers Confetti Theme)</label>
+            <div style="display:grid;grid-template-columns:1.25fr 0.85fr;gap:8px;">
+              <select id="admCuBdayMonth" class="hub-select">${buildBirthdayMonthOptions('')}</select>
+              <select id="admCuBdayDay" class="hub-select" disabled>${buildBirthdayDayOptions('', '')}</select>
+            </div>
+          </div>
+
+          <div class="hub-field">
             <label for="admCuNotes">Admin Note (Optional)</label>
             <input id="admCuNotes" class="hub-input" type="text" maxlength="160" placeholder="e.g. Guest tablet account" />
           </div>
@@ -1081,10 +1171,21 @@
       const adminChk = portal.bodyEl.querySelector('#admCuIsAdmin');
       const localChk = portal.bodyEl.querySelector('#admCuLocalOnly');
       const personChk = portal.bodyEl.querySelector('#admCuCreatePerson');
+      const bdayMonthSel = portal.bodyEl.querySelector('#admCuBdayMonth');
+      const bdayDaySel = portal.bodyEl.querySelector('#admCuBdayDay');
       const notesInp = portal.bodyEl.querySelector('#admCuNotes');
       const errEl = portal.bodyEl.querySelector('#admCuErr');
       const cancelBtn = portal.bodyEl.querySelector('#admCuCancel');
       const submitBtn = portal.bodyEl.querySelector('#admCuSubmit');
+
+      if (bdayMonthSel && bdayDaySel) {
+        bdayMonthSel.addEventListener('change', () => {
+          const mo = String(bdayMonthSel.value || '');
+          const curDay = String(bdayDaySel.value || '01');
+          bdayDaySel.innerHTML = buildBirthdayDayOptions(mo, curDay);
+          bdayDaySel.disabled = !mo;
+        });
+      }
 
       if (nameInp && userInp) {
         nameInp.addEventListener('input', () => {
@@ -1161,6 +1262,8 @@
           }
           try {
             const callerUid = (this._hass && this._hass.user && this._hass.user.id) || '';
+            const bdayMo = String(bdayMonthSel ? bdayMonthSel.value : '');
+            const bdayDy = String(bdayDaySel ? bdayDaySel.value : '');
             const payload = {
               name,
               username: createLogin ? username : '',
@@ -1170,6 +1273,7 @@
               local_only: Boolean(localChk && localChk.checked),
               create_person: Boolean(personChk && personChk.checked),
               preset: selectedPreset,
+              birthday: bdayMo && bdayDy ? `${bdayMo}-${bdayDy}` : '',
               notes: String(notesInp ? notesInp.value : '').trim(),
               caller_user_id: callerUid,
             };
@@ -1188,6 +1292,7 @@
             const loginNote = createLogin ? ` (login: ${res.username || username})` : '';
             this._toast(`✅ Created user ${name}${loginNote}`, 'success', 3800);
             await this._fetchStatus(true);
+            this._syncThemeBirthdays();
           } catch (err) {
             if (errEl) errEl.textContent = (err && err.message) || 'Failed to create user.';
           } finally {
@@ -1272,6 +1377,7 @@
         this._selectedUid = '';
         this._toast(`🗑️ Deleted user ${user.name}`, 'success', 3400);
         await this._fetchStatus(false);
+        this._syncThemeBirthdays();
       } catch (err) {
         this._toast(`❌ ${(err && err.message) || 'Delete failed'}`, 'error', 4200);
       } finally {
@@ -1350,6 +1456,24 @@
         if (!el) return;
         if (el.id === 'admDefaultPanelSelect' && this._draft) {
           this._draft.default_panel = String(el.value || 'lovelace');
+          this._recomputeDirty();
+          this._render();
+        } else if (el.id === 'admBirthdayMonth' && this._draft) {
+          const mo = String(el.value || '');
+          if (!mo) {
+            this._draft.birthday = '';
+          } else {
+            const cur = parseBirthdayParts(this._draft.birthday);
+            const maxD = maxDaysForMonth(mo);
+            const dy = String(Math.min(Math.max(1, Number.parseInt(cur.day, 10) || 1), maxD)).padStart(2, '0');
+            this._draft.birthday = `${mo}-${dy}`;
+          }
+          this._recomputeDirty();
+          this._render();
+        } else if (el.id === 'admBirthdayDay' && this._draft) {
+          const cur = parseBirthdayParts(this._draft.birthday);
+          const dy = String(el.value || '');
+          this._draft.birthday = cur.month && dy ? `${cur.month}-${dy}` : '';
           this._recomputeDirty();
           this._render();
         }
@@ -1454,6 +1578,7 @@
         const avInner = u.entity_picture
           ? `<img src="${this._esc(u.entity_picture)}" alt="${this._esc(u.name)}" />`
           : this._esc(initialsFor(u.name));
+        const bdayLabel = formatBirthdayLabel(pol.birthday);
         return `
           <button type="button" class="adm-user-btn ${isSel ? 'active' : ''}" data-act="select-user" data-uid="${this._esc(u.user_id)}">
             <div class="adm-avatar ${avCls}" data-privacy-mask="${u.entity_picture ? 'blur' : 'initials'}">${avInner}</div>
@@ -1465,6 +1590,7 @@
               <div class="adm-user-sub">
                 ${this._buildUserBadgeHtml(u)}
                 <span>${enabledCnt}/${maxCnt} views</span>
+                ${bdayLabel ? `<span>· 🎂 ${this._esc(bdayLabel)}</span>` : ''}
               </div>
             </div>
           </button>
@@ -1553,6 +1679,9 @@
         `;
       }).join('');
 
+      const bdayParts = parseBirthdayParts(draft.birthday);
+      const bdayLabel = formatBirthdayLabel(draft.birthday);
+
       return `
         <div class="adm-editor">
           <!-- Selected User Header & Quick Presets -->
@@ -1564,6 +1693,7 @@
                   <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;">
                     <span data-privacy-mask="name" style="font-size:16px;font-weight:800;color:#f8fafc;">${this._esc(user.name)}</span>
                     ${this._buildUserBadgeHtml({ ...user, policy: draft }, this._detectDraftPreset(draft, user))}
+                    ${bdayLabel ? `<span class="hub-pill purple">🎂 ${this._esc(bdayLabel)}</span>` : ''}
                     ${this._dirty ? '<span class="hub-pill warn">● Unsaved</span>' : ''}
                     ${user.person_state ? `<span class="hub-pill muted">📍 ${this._esc(user.person_state)}</span>` : ''}
                   </div>
@@ -1625,6 +1755,13 @@
                     </option>
                   `).join('')}
                 </select>
+              </div>
+              <div class="hub-field">
+                <label for="admBirthdayMonth">🎂 Birthday (Optional · Auto Confetti)</label>
+                <div class="adm-bday-row">
+                  <select id="admBirthdayMonth" class="hub-select">${buildBirthdayMonthOptions(bdayParts.month)}</select>
+                  <select id="admBirthdayDay" class="hub-select" ${!bdayParts.month ? 'disabled' : ''}>${buildBirthdayDayOptions(bdayParts.month, bdayParts.day)}</select>
+                </div>
               </div>
               <div class="hub-field">
                 <label for="admNotesInput">Admin Note (Optional)</label>

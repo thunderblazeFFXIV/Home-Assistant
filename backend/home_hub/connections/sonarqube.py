@@ -55,9 +55,26 @@ __all__ = [
 
 
 async def async_get_sonar_config(hass: HomeAssistant) -> dict[str, Any]:
-    """Read SonarQube URLs from /config/.env and token from /config/secrets.yaml."""
+    """Read SonarQube server/runner URLs and API token from local config stores.
+
+    Offloads synchronous `/config/secrets.yaml` lookup to Home Assistant's
+    executor thread pool so the event loop is not blocked.
+
+    Args:
+        hass: Active Home Assistant instance used for executor offload and
+            config directory resolution.
+
+    Returns:
+        Configuration dict with keys:
+        - ``url``: Stripped SonarQube server base URL without trailing slash.
+        - ``runner_url``: Stripped ``sonar-runner`` sidecar base URL.
+        - ``api_key``: Stripped ``sonarqube_api_key`` token string.
+        - ``configured``: ``True`` when both ``url`` and ``api_key`` are set.
+        - ``api_key_configured``: ``True`` when ``api_key`` is non-empty.
+    """
     url = str(env_config.SONARQUBE_URL or "").strip().rstrip("/")
     runner_url = str(env_config.SONARQUBE_RUNNER_URL or "").strip().rstrip("/")
+    # Offload synchronous secrets.yaml I/O to HA's executor thread pool.
     token = await hass.async_add_executor_job(
         lambda: secrets_config.get_secret_sync("sonarqube_api_key", "", hass=hass)
     )
@@ -80,7 +97,29 @@ async def _sonar_request(
     require_key: bool = True,
     timeout: float = 12.0,
 ) -> tuple[bool, int, Any]:
-    """Execute an HTTP request directly against the SonarQube Web API."""
+    """Execute an HTTP request directly against the local SonarQube Web API.
+
+    Authenticates with HTTP Basic Auth (``username = token``, empty password),
+    prunes blank/``None`` query params, and parses SonarQube's structured
+    ``{"errors": [{"msg": "..."}]}`` error body before falling back to generic
+    HTTP error extraction.
+
+    Args:
+        hass: Active Home Assistant instance.
+        method: HTTP verb (e.g. ``"GET"``, ``"POST"``).
+        path: Web API path relative to ``SONARQUBE_URL``.
+        params: Optional query/form parameters; ``None`` and ``""`` values are omitted.
+        require_key: If ``True``, fail fast when ``sonarqube_api_key`` is unset.
+        timeout: Total request timeout in seconds.
+
+    Returns:
+        3-tuple ``(ok, status_code, payload_or_error)``:
+        - On 2xx responses: ``(True, status, parsed_json_or_dict_or_text)`` with
+          empty bodies returning ``{}``.
+        - On missing config, non-2xx status, timeout, or transport failure:
+          ``(False, status_or_0, error_message)``.
+    """
+    # Fail fast before making a network call if required configuration is missing.
     cfg = await async_get_sonar_config(hass)
     if not cfg["url"]:
         return False, 0, "SONARQUBE_URL is not configured in /config/.env"
@@ -92,6 +131,7 @@ async def _sonar_request(
     # SonarQube token auth uses the API token as HTTP Basic username with an empty password.
     auth = aiohttp.BasicAuth(cfg["api_key"], "") if cfg["api_key"] else None
     headers = {"Accept": "application/json"}
+    # Strip blank/None query values so optional SonarQube filters are not sent empty.
     clean_params = (
         {k: v for k, v in params.items() if v is not None and v != ""}
         if isinstance(params, dict)
@@ -116,6 +156,7 @@ async def _sonar_request(
                     try:
                         return True, status, json.loads(body_text)
                     except Exception:
+                        # Return raw text for 2xx endpoints that do not emit JSON.
                         return True, status, body_text
                 # Extract SonarQube {"errors": [{"msg": "..."}]} nicely if present
                 try:
@@ -138,7 +179,26 @@ async def _sonar_request(
 
 
 async def get_status(hass: HomeAssistant, *, timeout: float = 6.0) -> dict[str, Any]:
-    """GET /api/system/status — returns UP or offline/unreachable state."""
+    """Probe ``GET /api/system/status`` and return normalized SonarQube server health.
+
+    Does not require an API key (``require_key=False``) so unauthenticated
+    liveness checks still report ``STARTING``, ``UP``, or ``OFFLINE`` states.
+
+    Args:
+        hass: Active Home Assistant instance.
+        timeout: Request timeout in seconds.
+
+    Returns:
+        Status dict with keys:
+        - ``online``: ``True`` only when SonarQube reports status ``"UP"``.
+        - ``status``: Uppercase server state string (or ``"OFFLINE"``).
+        - ``status_code``: HTTP status code (``0`` on connection/config error).
+        - ``version``: SonarQube server version string.
+        - ``id``: SonarQube server instance ID string.
+        - ``url``: Configured SonarQube base URL.
+        - ``api_key_configured``: Whether ``sonarqube_api_key`` is set.
+        - ``error``: Error string (``""`` when status is ``"UP"``).
+    """
     cfg = await async_get_sonar_config(hass)
     ok, code, payload = await _sonar_request(
         hass, "GET", "/api/system/status", require_key=False, timeout=timeout
@@ -155,6 +215,7 @@ async def get_status(hass: HomeAssistant, *, timeout: float = 6.0) -> dict[str, 
             "error": str(payload),
         }
 
+    # Treat non-UP states (e.g. STARTING, DB_MIGRATION_NEEDED) as reachable but not yet online.
     raw_status = str((payload.get("status") if isinstance(payload, dict) else "") or "UNKNOWN").strip().upper()
     return {
         "online": raw_status == "UP",
@@ -169,13 +230,26 @@ async def get_status(hass: HomeAssistant, *, timeout: float = 6.0) -> dict[str, 
 
 
 async def list_projects(hass: HomeAssistant, *, timeout: float = 10.0) -> list[dict[str, Any]]:
-    """GET /api/projects/search?ps=100 — returns projects with key, name, lastAnalysisDate."""
+    """Fetch up to 100 SonarQube projects from ``GET /api/projects/search``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        timeout: Request timeout in seconds.
+
+    Returns:
+        List of normalized project dicts (each having a non-empty ``key``),
+        sorted descending by ``lastAnalysisDate`` and ``name``.
+
+    Raises:
+        RuntimeError: If the SonarQube API request fails or returns a non-dict body.
+    """
     ok, _code, payload = await _sonar_request(
         hass, "GET", "/api/projects/search", params={"ps": 100}, require_key=True, timeout=timeout
     )
     if not ok or not isinstance(payload, dict):
         raise RuntimeError(str(payload or "Failed to list SonarQube projects"))
 
+    # Normalize components, discard malformed records without keys, and sort most-recently analyzed first.
     comps = payload.get("components") or []
     projects = [normalize_sonar_project(c) for c in comps if isinstance(c, dict)]
     projects = [p for p in projects if p.get("key")]
@@ -190,7 +264,21 @@ async def create_project(
     *,
     timeout: float = 12.0,
 ) -> dict[str, Any]:
-    """POST /api/projects/create with project={project_key}&name={name}."""
+    """Provision a new SonarQube project via ``POST /api/projects/create``.
+
+    Validates ``project_key`` before calling the API and caps display ``name``
+    at 200 characters (falling back to the validated key when blank).
+
+    Args:
+        hass: Active Home Assistant instance.
+        project_key: Desired SonarQube project key.
+        name: Human-readable project display name.
+        timeout: Request timeout in seconds.
+
+    Returns:
+        Dict ``{"ok": True, "project": normalized_project_dict}`` on success,
+        or ``{"ok": False, "error": error_message}`` on validation/API failure.
+    """
     valid, clean_key, err = validate_sonar_project_key(project_key)
     if not valid:
         return {"ok": False, "error": err}
@@ -207,6 +295,7 @@ async def create_project(
     if not ok:
         return {"ok": False, "error": str(payload)}
 
+    # Fall back to the submitted key/name if the server omits the nested "project" object.
     proj_raw = payload.get("project") if isinstance(payload, dict) else None
     proj = normalize_sonar_project(proj_raw if isinstance(proj_raw, dict) else {"key": clean_key, "name": clean_name})
     return {"ok": True, "project": proj}
@@ -218,11 +307,28 @@ async def get_project_summary(
     *,
     timeout: float = 12.0,
 ) -> dict[str, Any]:
-    """Fetch Quality Gate status and component measures for a SonarQube project."""
+    """Concurrently fetch Quality Gate status and metric measures for a project.
+
+    Issues ``/api/qualitygates/project_status`` and ``/api/measures/component``
+    in parallel via ``asyncio.gather`` and tolerates single-endpoint failure so
+    the dashboard still renders whichever half succeeded.
+
+    Args:
+        hass: Active Home Assistant instance.
+        project_key: SonarQube project key to inspect.
+        timeout: Per-request timeout in seconds.
+
+    Returns:
+        Dict with keys ``ok``, ``project_key``, ``name``, ``quality_gate``,
+        ``measures``, ``gate_error``, and ``measures_error`` on full or partial
+        success, or ``{"ok": False, "error": error_message}`` when validation
+        or both API calls fail.
+    """
     valid, clean_key, err = validate_sonar_project_key(project_key)
     if not valid:
         return {"ok": False, "error": err}
 
+    # Fetch Quality Gate and component metrics concurrently to minimize dashboard latency.
     gate_task = _sonar_request(
         hass,
         "GET",
@@ -274,7 +380,26 @@ async def get_project_issues_paged(
     *,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
-    """Fetch open issues across SonarQube pages (ps<=500) and return issues + paging total."""
+    """Page through open SonarQube issues (``ps <= 500``) and return issues with total.
+
+    Respects SonarQube's 500-item page size and 20-page (10,000-result) search
+    limit. If a subsequent page fails after earlier pages succeeded, returns
+    the already-collected issues instead of aborting the entire query.
+
+    Args:
+        hass: Active Home Assistant instance.
+        project_key: SonarQube project key to query.
+        limit: Maximum number of open issues to collect (clamped to ``1..2000``).
+        timeout: Per-page request timeout in seconds.
+
+    Returns:
+        Dict with keys:
+        - ``issues``: List of up to ``limit`` normalized open issue dicts.
+        - ``total``: Maximum of SonarQube's reported total and collected count.
+
+    Raises:
+        RuntimeError: If ``project_key`` is invalid or the first page request fails.
+    """
     valid, clean_key, err = validate_sonar_project_key(project_key)
     if not valid:
         raise RuntimeError(err)
@@ -307,6 +432,7 @@ async def get_project_issues_paged(
                 break
             raise RuntimeError(str(payload or "Failed to load SonarQube issues"))
 
+        # Support both modern nested paging.total and legacy top-level total fields.
         paging = payload.get("paging") if isinstance(payload.get("paging"), dict) else {}
         try:
             total_reported = int(paging.get("total") if paging.get("total") is not None else (payload.get("total") or 0))
@@ -319,6 +445,7 @@ async def get_project_issues_paged(
             break
         collected.extend(batch)
 
+        # Stop paging on a short page, once all reported items are fetched, or at the 20-page API cap.
         if len(raw_issues) < req_ps:
             break
         if total_reported and len(collected) >= total_reported:
@@ -340,7 +467,20 @@ async def get_project_issues(
     *,
     timeout: float = 12.0,
 ) -> list[dict[str, Any]]:
-    """GET /api/issues/search?componentKeys={project_key}&resolved=false&ps={limit}."""
+    """Fetch open SonarQube issues for a project as a flat normalized list.
+
+    Thin convenience wrapper over ``get_project_issues_paged`` when the caller
+    only needs the issue list and not the reported paging total.
+
+    Args:
+        hass: Active Home Assistant instance.
+        project_key: SonarQube project key to query.
+        limit: Maximum number of open issues to return (clamped to ``1..2000``).
+        timeout: Per-page request timeout in seconds.
+
+    Returns:
+        List of normalized open issue dicts.
+    """
     res = await get_project_issues_paged(hass, project_key, limit=limit, timeout=timeout)
     return list(res["issues"])
 
@@ -351,13 +491,29 @@ async def get_project_ncloc_breakdown(
     *,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
-    """Fetch per-file ncloc & issue metrics via /api/measures/component_tree and group by folder/language."""
+    """Fetch per-file ``ncloc``, issue, and coverage metrics grouped by folder/language.
+
+    Pages through ``/api/measures/component_tree`` restricted to leaf files
+    (``qualifiers=FIL``) up to 10 pages (5,000 files max) so directory rollups
+    are never double-counted. Preserves already-fetched pages on mid-stream errors.
+
+    Args:
+        hass: Active Home Assistant instance.
+        project_key: SonarQube project key to inspect.
+        timeout: Per-page request timeout in seconds.
+
+    Returns:
+        Dict ``{"ok": True, "project_key": str, ...}`` merged with the output
+        of ``build_sonar_ncloc_breakdown`` on success, or
+        ``{"ok": False, "error": error_message}`` on validation/first-page failure.
+    """
     valid, clean_key, err = validate_sonar_project_key(project_key)
     if not valid:
         return {"ok": False, "error": err}
 
     collected: list[dict[str, Any]] = []
     page = 1
+    # Cap at 10 pages (5,000 leaf files) to bound latency and memory on large repositories.
     while page <= 10:
         ok, _code, payload = await _sonar_request(
             hass,
@@ -375,6 +531,7 @@ async def get_project_ncloc_breakdown(
             timeout=timeout,
         )
         if not ok or not isinstance(payload, dict):
+            # Return partial file breakdown rather than failing if earlier pages succeeded.
             if collected:
                 break
             return {"ok": False, "error": str(payload or "Failed to load component tree")}
@@ -409,7 +566,24 @@ async def transition_issue(
     comment: str = "",
     timeout: float = 10.0,
 ) -> tuple[bool, str]:
-    """Apply a SonarQube issue workflow transition (falsepositive/accept/wontfix/reopen) + optional comment."""
+    """Apply a SonarQube issue workflow transition and optional Home Hub comment.
+
+    Cascades across transition aliases (``falsepositive``/``accept``/``wontfix``)
+    to maintain compatibility across SonarQube 9.x, 10.x, and 25.x workflows.
+    When ``comment`` is non-empty, appends a best-effort ``[Home Hub]`` comment
+    truncated to 280 characters after the transition succeeds.
+
+    Args:
+        hass: Active Home Assistant instance.
+        issue_key: SonarQube issue UUID/key to transition.
+        transition: Primary workflow transition name (e.g. ``"falsepositive"``,
+            ``"accept"``, ``"wontfix"``, ``"reopen"``).
+        comment: Optional justification comment attached after transitioning.
+        timeout: Per-request timeout in seconds.
+
+    Returns:
+        2-tuple ``(ok, error_message)`` where ``error_message`` is ``""`` on success.
+    """
     clean_key = str(issue_key or "").strip()
     if not clean_key:
         return False, "Missing SonarQube issue key"
@@ -440,6 +614,7 @@ async def transition_issue(
     if not succeeded:
         return False, last_err or f"Failed to transition issue {clean_key}"
 
+    # Attach an audit trail comment on a best-effort basis without failing the transition.
     clean_comment = str(comment or "").strip()
     if clean_comment:
         await _sonar_request(
@@ -460,11 +635,32 @@ async def sync_suppressions_to_project(
     *,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
-    """Push matching HA suppression rules directly to SonarQube via /api/issues/do_transition."""
+    """Push matching Home Hub suppression rules to SonarQube as false-positive transitions.
+
+    Filters ``suppressions`` to rules targeting ``"sonarqube"`` or ``"any"``
+    (short-circuiting with zero HTTP calls if none apply), fetches up to 2,000
+    open issues, and transitions every matching issue via ``transition_issue``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        project_key: SonarQube project key to synchronize.
+        suppressions: List of Home Hub suppression rule dicts.
+        timeout: Timeout in seconds for fetching open project issues.
+
+    Returns:
+        Summary dict with keys:
+        - ``ok``: ``True`` if the sync ran to completion, ``False`` on validation
+          or initial issue-fetch failure.
+        - ``project_key``: Validated project key (present when ``ok`` is ``True``).
+        - ``matched``: Count of open issues matching at least one suppression rule.
+        - ``transitioned``: Count of matched issues successfully transitioned.
+        - ``errors``: Up to 10 per-issue error strings (or ``error`` on top-level failure).
+    """
     valid, clean_key, err = validate_sonar_project_key(project_key)
     if not valid:
         return {"ok": False, "error": err, "matched": 0, "transitioned": 0}
 
+    # Skip network calls entirely when no suppression rules apply to SonarQube.
     relevant = [
         s for s in (suppressions or [])
         if isinstance(s, dict) and str(s.get("source") or "").lower() in ("sonarqube", "any")
@@ -478,6 +674,7 @@ async def sync_suppressions_to_project(
     except Exception as fetch_err:
         return {"ok": False, "error": str(fetch_err), "matched": 0, "transitioned": 0}
 
+    # Match each open issue against active rules and transition hits sequentially.
     matched = 0
     transitioned = 0
     errors: list[str] = []
@@ -517,13 +714,33 @@ async def reopen_suppressed_in_project(
     *,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
-    """Reopen SonarQube issues previously marked falsepositive/accepted when a suppression is deleted."""
+    """Reopen SonarQube issues previously suppressed by a deleted Home Hub rule.
+
+    Queries suppressed issues using SonarQube 10.4+/25.x ``issueStatuses``
+    (``FALSE_POSITIVE,ACCEPTED``) first and falls back to legacy
+    ``resolutions`` (``FALSE-POSITIVE,WONTFIX``) on older servers, then applies
+    the ``reopen`` transition to every issue matching ``removed_suppression``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        project_key: SonarQube project key to update.
+        removed_suppression: Deleted Home Hub suppression rule dict.
+        timeout: Timeout in seconds for the issue search query.
+
+    Returns:
+        Summary dict with keys:
+        - ``ok``: ``True`` on completion, ``False`` on validation or search failure.
+        - ``project_key``: Validated project key (when valid).
+        - ``reopened``: Count of matching issues successfully reopened.
+        - ``errors``: Up to 10 per-issue transition error strings (or ``error`` on failure).
+    """
     valid, clean_key, err = validate_sonar_project_key(project_key)
     if not valid or not isinstance(removed_suppression, dict):
         return {"ok": False, "error": err or "Invalid suppression", "reopened": 0}
     if str(removed_suppression.get("source") or "").lower() not in ("sonarqube", "any"):
         return {"ok": True, "project_key": clean_key, "reopened": 0}
 
+    # Try modern SonarQube issueStatuses filter first before falling back to legacy resolutions.
     ok, _code, payload = await _sonar_request(
         hass,
         "GET",
@@ -553,6 +770,7 @@ async def reopen_suppressed_in_project(
     if not ok or not isinstance(payload, dict):
         return {"ok": False, "error": str(payload), "reopened": 0}
 
+    # Reopen only suppressed issues that actually match the deleted rule's criteria.
     raw_issues = payload.get("issues") or []
     reopened = 0
     errors: list[str] = []
@@ -593,7 +811,26 @@ async def _runner_request(
     require_key: bool = True,
     timeout: float = 15.0,
 ) -> tuple[bool, int, Any]:
-    """Perform an HTTP request against SONARQUBE_RUNNER_URL using X-API-Key."""
+    """Perform an HTTP request against the companion ``sonar-runner`` sidecar.
+
+    Reuses ``sonarqube_api_key`` in the ``X-API-Key`` header and sets
+    ``Content-Type: application/zip`` whenever raw archive ``data`` is sent.
+
+    Args:
+        hass: Active Home Assistant instance.
+        method: HTTP verb (e.g. ``"GET"``, ``"POST"``).
+        path: Endpoint path relative to ``SONARQUBE_RUNNER_URL``.
+        params: Optional query parameters dict.
+        data: Optional raw ``.zip`` archive bytes for upload endpoints.
+        require_key: If ``True``, fail fast when ``sonarqube_api_key`` is unset.
+        timeout: Total request timeout in seconds.
+
+    Returns:
+        3-tuple ``(ok, status_code, payload_or_error)``:
+        - On 2xx responses: ``(True, status, parsed_json_or_dict_or_text)``.
+        - On missing config, non-2xx status, timeout, or transport error:
+          ``(False, status_or_0, error_message)``.
+    """
     cfg = await async_get_sonar_config(hass)
     r_url = cfg["runner_url"]
     if not r_url:
@@ -637,7 +874,24 @@ async def _runner_request(
 
 
 async def get_runner_health(hass: HomeAssistant, *, timeout: float = 4.0) -> dict[str, Any]:
-    """Check GET /health on SONARQUBE_RUNNER_URL."""
+    """Probe ``GET /health`` on the local ``sonar-runner`` sidecar.
+
+    Uses ``require_key=False`` and a short default timeout so an offline runner
+    does not stall Security Hub status refreshes.
+
+    Args:
+        hass: Active Home Assistant instance.
+        timeout: Request timeout in seconds.
+
+    Returns:
+        Health dict with keys:
+        - ``online``: ``True`` when the runner responds with ``status == "ok"``.
+        - ``url``: Configured ``SONARQUBE_RUNNER_URL``.
+        - ``status_code``: HTTP status code (``0`` on connection/config error).
+        - ``engine``: Reported scanner engine label (e.g. ``"docker"``/``"cli"``).
+        - ``active_jobs``: Number of currently running scan jobs.
+        - ``error``: Error message string (``""`` when healthy).
+    """
     cfg = await async_get_sonar_config(hass)
     ok, code, payload = await _runner_request(
         hass, "GET", "/health", require_key=False, timeout=timeout
@@ -662,7 +916,16 @@ async def get_runner_health(hass: HomeAssistant, *, timeout: float = 4.0) -> dic
 
 
 async def list_runner_jobs(hass: HomeAssistant, *, timeout: float = 6.0) -> list[dict[str, Any]]:
-    """Fetch recent sonar-runner jobs from GET /scans."""
+    """Fetch recent ``sonar-runner`` scan jobs from ``GET /scans``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        timeout: Request timeout in seconds.
+
+    Returns:
+        List of job status dicts from the runner's ``jobs`` array, or ``[]``
+        if the runner is unreachable or returns an unexpected response shape.
+    """
     ok, _code, payload = await _runner_request(
         hass, "GET", "/scans", require_key=True, timeout=timeout
     )
@@ -673,7 +936,19 @@ async def list_runner_jobs(hass: HomeAssistant, *, timeout: float = 6.0) -> list
 
 
 async def get_runner_job(hass: HomeAssistant, job_id: str, *, timeout: float = 6.0) -> dict[str, Any] | None:
-    """Fetch a single sonar-runner job from GET /scans/{job_id}."""
+    """Fetch a single ``sonar-runner`` job record from ``GET /scans/{job_id}``.
+
+    Rejects empty identifiers or path-traversal tokens (``/``, ``..``) before
+    interpolating ``job_id`` into the URL path.
+
+    Args:
+        hass: Active Home Assistant instance.
+        job_id: Runner job identifier.
+        timeout: Request timeout in seconds.
+
+    Returns:
+        Job detail dict on success, or ``None`` on invalid ``job_id`` or request failure.
+    """
     # Reject path-traversal segments before interpolating job_id into the URL.
     jid = str(job_id or "").strip()
     if not jid or "/" in jid or ".." in jid:
@@ -692,7 +967,24 @@ async def trigger_runner_scan(
     zip_bytes: bytes,
     timeout: float = 60.0,
 ) -> tuple[bool, dict[str, Any] | None, str]:
-    """Ensure the SonarQube project exists and submit a .zip archive to sonar-runner."""
+    """Ensure the SonarQube project exists and submit a ``.zip`` archive to ``sonar-runner``.
+
+    Performs best-effort project auto-provisioning via ``list_projects`` and
+    ``create_project`` before uploading; pre-provisioning errors are ignored so
+    the runner upload can still proceed against already-provisioned projects.
+
+    Args:
+        hass: Active Home Assistant instance.
+        project_key: Target SonarQube project key (validated before upload).
+        project_name: Display name for auto-provisioning (capped at 200 chars).
+        zip_bytes: Non-empty raw ``.zip`` source archive bytes.
+        timeout: Upload request timeout in seconds.
+
+    Returns:
+        3-tuple ``(ok, job_payload, error)`` where ``job_payload`` is the
+        runner's queued-job dict on success (``None`` on failure) and ``error``
+        is ``""`` on success.
+    """
     valid, clean_key, err = validate_sonar_project_key(project_key)
     if not valid:
         return False, None, err
@@ -709,6 +1001,7 @@ async def trigger_runner_scan(
     except Exception:
         pass
 
+    # Upload the raw .zip payload to the runner sidecar with project metadata in query params.
     ok, _code, payload = await _runner_request(
         hass,
         "POST",

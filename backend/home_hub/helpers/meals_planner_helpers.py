@@ -131,11 +131,21 @@ _MAX_TIME_RE = re.compile(
 
 
 def _split_csv_list(raw: Any) -> list[str]:
-    """Split a string or iterable into deduplicated lowercase non-empty tokens."""
+    """Split a string or iterable into normalized, lowercase, non-empty tokens.
+
+    Args:
+        raw: Comma/semicolon/newline-delimited string or list/tuple/set of values.
+
+    Returns:
+        List of trimmed, lowercase strings. Iterables are deduplicated while
+        preserving order; unsupported or empty inputs yield ``[]``.
+    """
     if not raw:
         return []
+    # Delimited string path: split on commas, semicolons, or newlines
     if isinstance(raw, str):
         return [p.strip().lower() for p in re.split(r"[,;\n]+", raw) if p.strip()]
+    # Sequence/set path: stringify, normalize, and preserve first-seen order
     if isinstance(raw, (list, tuple, set)):
         out: list[str] = []
         for item in raw:
@@ -147,8 +157,16 @@ def _split_csv_list(raw: Any) -> list[str]:
 
 
 def _extract_tools_from_phrase(phrase: str) -> list[str]:
-    """Return canonical kitchen tool IDs mentioned in a free-text phrase."""
+    """Extract canonical kitchen tool IDs mentioned in a free-text phrase.
+
+    Args:
+        phrase: Free-text clause to scan against ``_TOOL_ALIASES``.
+
+    Returns:
+        Deduplicated list of canonical tool IDs in alias-priority order.
+    """
     found: list[str] = []
+    # Check each canonical appliance alias regex and avoid duplicate IDs
     for tid, pat in _TOOL_ALIASES:
         if pat.search(phrase) and tid not in found:
             found.append(tid)
@@ -171,7 +189,36 @@ def parse_ai_plan_spec(
     max_minutes: Any = None,
     favorites_first: bool = False,
 ) -> dict[str, Any]:
-    """Parse free-text AI planner specifications + explicit UI filters into a normalized spec."""
+    """Parse free-text AI planner specifications and explicit UI filters into a normalized spec.
+
+    Combines explicit filter inputs with natural-language extraction for exclusive tool
+    constraints ("air fryer only"), avoidance clauses ("no dairy, avoid garlic"),
+    dietary tags, vegetarian/meatless rules, maximum cook durations, no-cook directives,
+    and on-hand equipment requests. Contradictory tool exclusions are pruned when a tool
+    is explicitly listed in ``only_tools``.
+
+    Args:
+        specs_text: Optional natural-language planner prompt from the user.
+        scope: Plan horizon (``"day"`` for 1 day, anything else defaults to ``"week"``).
+        slots: Requested meal slots (CSV string or iterable of ``VALID_MEAL_SLOTS``).
+        avoid_ingredients: Explicit ingredient names/families to exclude.
+        exclude_proteins: Protein IDs to forbid.
+        include_proteins: Protein IDs required (OR-matched).
+        only_tools: Exclusive tool IDs allowed for candidate recipes.
+        include_tools: Desired tool IDs (OR-matched when ``only_tools`` is empty).
+        exclude_tools: Tool IDs to forbid.
+        on_hand_tools: Truthy flag restricting recipes to Mealie on-hand tools only.
+        diets: Required diet tag IDs.
+        max_minutes: Optional upper bound on recipe ``total_minutes``.
+        favorites_first: Whether to boost favorite recipes during scoring/selection.
+
+    Returns:
+        Normalized specification dictionary containing keys:
+        ``scope``, ``slots``, ``specs_text``, ``avoid_ingredients``,
+        ``exclude_proteins``, ``include_proteins``, ``only_tools``,
+        ``include_tools``, ``exclude_tools``, ``on_hand_tools``, ``diets``,
+        ``max_minutes``, and ``favorites_first``.
+    """
     eff_scope = "day" if str(scope or "week").strip().lower() == "day" else "week"
 
     # Parse meal slots in canonical chronological order (breakfast -> lunch -> dinner -> side -> snack -> dessert)
@@ -180,6 +227,7 @@ def parse_ai_plan_spec(
     if not eff_slots:
         eff_slots = ["breakfast", "lunch", "dinner"] if eff_scope == "day" else ["dinner"]
 
+    # Seed structured filter lists from explicit UI inputs, validating against canonical ID sets
     av_ing: list[str] = []
     exc_prot: list[str] = [p for p in _split_csv_list(exclude_proteins) if p in _PROTEIN_ID_SET]
     inc_prot: list[str] = [p for p in _split_csv_list(include_proteins) if p in _PROTEIN_ID_SET]
@@ -188,10 +236,12 @@ def parse_ai_plan_spec(
     e_tools: list[str] = [t for t in _split_csv_list(exclude_tools) if t in _TOOL_ID_SET]
     req_diets: list[str] = [d for d in _split_csv_list(diets) if d in _DIET_ID_SET]
 
+    # Deduplicate explicit avoided ingredients while preserving order
     for ing in _split_csv_list(avoid_ingredients):
         if ing not in av_ing:
             av_ing.append(ing)
 
+    # Coerce explicit max_minutes into a positive integer when provided
     max_m: int | None = None
     if max_minutes is not None and str(max_minutes).strip() != "":
         try:
@@ -221,15 +271,18 @@ def parse_ai_plan_spec(
             # Protect "no-cook" from being misparsed as "avoid cook"
             if re.match(r"^-?cook\b", clause, re.IGNORECASE):
                 continue
+            # Split compound lists ("garlic, onions and peppers") into individual terms
             parts = [
                 p.strip(" .:-").lower()
                 for p in re.split(r"(?:,|\band\b|\bor\b|/|\+|&)+", clause, flags=re.IGNORECASE)
                 if p.strip(" .:-")
             ]
             for raw_term in parts:
+                # Strip leading determiners/freshness adjectives to isolate the base ingredient/entity
                 term = re.sub(r"^(?:any|all|the|fresh|raw|dried)\s+", "", raw_term).strip()
                 if not term or len(term) < 2:
                     continue
+                # Expand broad meat exclusions ("meat", "red meat") into canonical protein IDs
                 if term in ("meat", "meats", "red meat"):
                     if term == "red meat":
                         for mp in ("beef", "pork", "lamb"):
@@ -240,6 +293,7 @@ def parse_ai_plan_spec(
                             if mp not in exc_prot:
                                 exc_prot.append(mp)
                     continue
+                # Map direct protein aliases (e.g. "poultry", "fish") into exclude_proteins
                 if term in _PROTEIN_ALIASES:
                     pid = _PROTEIN_ALIASES[term]
                     if pid != "meatless" and pid not in exc_prot:
@@ -272,6 +326,7 @@ def parse_ai_plan_spec(
         for did, pat in diet_checks:
             if re.search(pat, text, re.IGNORECASE) and did not in req_diets:
                 req_diets.append(did)
+        # Treat vegetarian/meatless free text as excluding all meat protein IDs
         if re.search(r"\b(?:vegetarian|meatless)\b", text, re.IGNORECASE):
             for mp in sorted(MEAT_PROTEIN_IDS):
                 if mp not in exc_prot:
@@ -283,11 +338,13 @@ def parse_ai_plan_spec(
             if m_tm:
                 val = int(m_tm.group(1))
                 unit = m_tm.group(2).lower()
+                # Convert hour units into minutes
                 if unit.startswith("h"):
                     val *= 60
                 if val > 0:
                     max_m = val
             elif re.search(r"\b(?:quick|fast|weeknight)\b", text, re.IGNORECASE):
+                # Default heuristic ceiling for "quick/fast/weeknight" requests
                 max_m = 35
 
         # 5. Detect positive "no-cook" directive if not already in only_tools
@@ -300,6 +357,7 @@ def parse_ai_plan_spec(
     # Remove contradictions (if a tool is in only_tools, don't also exclude it)
     e_tools = [t for t in e_tools if t not in o_tools]
 
+    # Enable on-hand tool filtering from either explicit checkbox or natural-language cues
     eff_on_hand = bool(on_hand_tools)
     if not eff_on_hand and text and re.search(
         r"\b(?:only\s+)?tools\s+(?:we|i)\s+(?:have|own)\b|\bon[- ]?hand\s+tools?\b|\btools\s+on[- ]?hand\b",
@@ -326,7 +384,19 @@ def parse_ai_plan_spec(
 
 
 def _term_in_text(term: str, haystack: str) -> bool:
-    """Return True if an avoided ingredient term appears in haystack with clean word-boundary safety."""
+    """Return True if an avoided ingredient term appears in ``haystack`` with word-boundary safety.
+
+    Handles common English singular/plural inflections (``-y``/``-ies``, trailing ``-s``,
+    or optional ``-s``/``-es``) while preventing substring false positives such as
+    matching ``egg`` inside ``eggplant``.
+
+    Args:
+        term: Ingredient or family keyword to search for.
+        haystack: Combined recipe text corpus to inspect.
+
+    Returns:
+        ``True`` if a whole-word match is found (case-insensitive), else ``False``.
+    """
     t = str(term or "").strip().lower()
     if not t or not haystack:
         return False
@@ -343,7 +413,21 @@ def _term_in_text(term: str, haystack: str) -> bool:
 
 
 def recipe_avoids_ingredient(recipe: dict[str, Any], term: str) -> bool:
-    """Return True if a recipe cleanly AVOIDS the given ingredient term (and any family members)."""
+    """Return True if a recipe cleanly avoids an ingredient term and its expanded family members.
+
+    Expands allergen/category families via ``_INGREDIENT_FAMILY_EXPANSIONS`` (e.g.
+    ``dairy``, ``nuts``, ``shellfish``, ``nightshades``, ``alliums``) and shields
+    plant-based dairy alternatives (coconut milk, almond butter, etc.) from false
+    positives under ``dairy`` avoidance.
+
+    Args:
+        recipe: Indexed cookbook recipe dict containing ``name``, ``ingredient_lines``,
+            ``description``, ``has_detail``, and ``diets``.
+        term: Ingredient keyword or family name to avoid.
+
+    Returns:
+        ``True`` when the recipe does not contain the avoided term/family, else ``False``.
+    """
     t = str(term or "").strip().lower()
     if not t:
         return True
@@ -391,10 +475,23 @@ def filter_recipes_for_ai_plan(
 ) -> tuple[list[dict[str, Any]], list[str], dict[str, Any]]:
     """Deterministically filter indexed recipes to 100% comply with AI planner specifications.
 
-    Hard avoidance rules (avoid_ingredients, exclude_proteins, exclude_tools, diets, include_proteins)
-    are NEVER relaxed. ``only_tools`` tries strict exclusivity first and only widens to "uses any
-    selected tool" with a transparent ``relaxed_notes`` explanation if strict mode has fewer than
-    ``min_needed`` recipes.
+    Hard avoidance rules (``on_hand_tools``, ``avoid_ingredients``, ``exclude_proteins``,
+    ``exclude_tools``, ``diets``, ``include_proteins``) are NEVER relaxed. ``only_tools``
+    tries strict exclusivity first and only widens to "uses any selected tool" with a
+    transparent ``relaxed_notes`` explanation if strict mode has fewer than ``min_needed``
+    recipes. ``max_minutes`` likewise appends a relaxation note if zero timed recipes match.
+
+    Args:
+        recipes: Full list of indexed cookbook recipe dicts.
+        spec: Normalized planner spec returned by ``parse_ai_plan_spec``.
+        favorite_ids: Optional set of recipe IDs or slugs marked as favorites.
+        on_hand_tool_ids: Optional set of Mealie on-hand tool IDs for the household.
+        min_needed: Minimum desired recipe count before widening ``only_tools`` exclusivity.
+
+    Returns:
+        Tuple ``(compliant_recipes, relaxed_notes, constraint_summary)`` where each recipe
+        is a shallow copy with ``is_favorite`` set, ``relaxed_notes`` lists any soft
+        constraint widenings, and ``constraint_summary`` echoes the active filter criteria.
     """
     favs = favorite_ids or set()
     av_ings = list(spec.get("avoid_ingredients") or [])
@@ -408,6 +505,7 @@ def filter_recipes_for_ai_plan(
     req_diets = set(spec.get("diets") or [])
     max_m = spec.get("max_minutes")
 
+    # Pass 1: enforce all non-negotiable hard constraints
     hard_pool: list[dict[str, Any]] = []
     for rec in recipes:
         if not isinstance(rec, dict) or not rec.get("slug"):
@@ -453,7 +551,7 @@ def filter_recipes_for_ai_plan(
     relaxed_notes: list[str] = []
     pool = hard_pool
 
-    # Tool-only filtering (strict exclusivity first, graceful widening with transparent note if needed)
+    # Pass 2: tool-only filtering (strict exclusivity first, graceful widening with transparent note if needed)
     if only_tools:
         strict_only = [r for r in pool if set(r.get("tools") or []) and set(r.get("tools") or []).issubset(only_tools)]
         uses_selected = [r for r in pool if set(r.get("tools") or []) & only_tools]
@@ -477,7 +575,7 @@ def filter_recipes_for_ai_plan(
     elif inc_tools:
         pool = [r for r in pool if set(r.get("tools") or []) & inc_tools]
 
-    # Max cook time filter
+    # Pass 3: max cook time filter (gracefully preserve pool with a note if zero timed recipes match)
     if isinstance(max_m, int) and max_m > 0:
         timed = [r for r in pool if isinstance(r.get("total_minutes"), (int, float)) and 0 < r["total_minutes"] <= max_m]
         if timed or not pool:
@@ -485,7 +583,7 @@ def filter_recipes_for_ai_plan(
         else:
             relaxed_notes.append(f"No matching recipes had a recorded cook time ≤ {max_m} min.")
 
-    # Mark favorites on copies
+    # Mark favorites on shallow copies so caller input dicts are never mutated
     out: list[dict[str, Any]] = []
     for r in pool:
         rid = str(r.get("id") or "")
@@ -510,10 +608,21 @@ def filter_recipes_for_ai_plan(
 
 
 def build_ai_plan_dates(start_date_str: str = "", scope: str = "week", *, today: date | None = None) -> list[dict[str, str]]:
-    """Build ordered list of {date, weekday, label} dicts for a 1-day or 7-day meal plan."""
+    """Build an ordered date window for a 1-day or 7-day meal plan.
+
+    Args:
+        start_date_str: Optional ISO date string (``YYYY-MM-DD``); falls back to ``today``.
+        scope: ``"day"`` for 1 day, or any other value for a 7-day week.
+        today: Optional explicit reference date for deterministic testing.
+
+    Returns:
+        List of dicts each with keys ``date`` (ISO ``YYYY-MM-DD``), ``weekday`` (full
+        weekday name), and ``label`` (short display string such as ``"Mon, Jan 5"``).
+    """
     base = today or date.today()
     s = str(start_date_str or "").strip()
     if s:
+        # Parse leading YYYY-MM-DD slice; ignore invalid strings and keep fallback date
         try:
             base = date.fromisoformat(s[:10])
         except ValueError:
@@ -557,7 +666,22 @@ _NON_COMPLETE_LUNCH_TITLE_RE = re.compile(
 
 
 def is_complete_meal_for_slot(rec: dict[str, Any], slot: str) -> bool:
-    """Return True if a cookbook recipe is a genuine, complete dish suited for the target meal slot."""
+    """Return True if a cookbook recipe is a genuine, complete dish suited for ``slot``.
+
+    Enforces slot-specific quality guardrails: never schedules alcoholic drinks, rejects
+    1-2 ingredient condiments/preps for lunch/dinner, inspects only the title head before
+    ``"with"`` so entrees paired with sauces pass, and requires dinner candidates to carry
+    a dinner/soup course or a meat protein.
+
+    Args:
+        rec: Indexed recipe dict with ``courses``, ``name``, ``proteins``, and
+            ``ingredients_count``/``ingredient_lines``.
+        slot: Target meal slot (``breakfast``, ``lunch``, ``dinner``, ``side``,
+            ``snack``, or ``dessert``).
+
+    Returns:
+        ``True`` if the recipe qualifies as a complete meal for ``slot``, else ``False``.
+    """
     courses = set(rec.get("courses") or [])
     name = str(rec.get("name") or "").strip()
     # Inspect only the dish head before "with ..." so entrees like "Chicken with Herb Sauce" aren't rejected as sauces
@@ -578,6 +702,7 @@ def is_complete_meal_for_slot(rec: dict[str, Any], slot: str) -> bool:
             return False
         if "breakfast" in courses or "dessert" in courses or "drink" in courses:
             return False
+        # Accept explicit dinners, hearty soups, meat-bearing salads, or uncategorized meat entrees
         return bool(
             ("dinner" in courses)
             or ("soup" in courses)
@@ -586,6 +711,7 @@ def is_complete_meal_for_slot(rec: dict[str, Any], slot: str) -> bool:
         )
 
     if slot == "lunch":
+        # Require at least 3 ingredients when known and reject pure condiments/desserts/drinks
         if ing_cnt > 0 and ing_cnt < 3:
             return False
         if _NON_COMPLETE_LUNCH_TITLE_RE.search(title_head):
@@ -597,6 +723,7 @@ def is_complete_meal_for_slot(rec: dict[str, Any], slot: str) -> bool:
         return True
 
     if slot == "breakfast":
+        # Accept explicit breakfast dishes and smoothies; reject purely savory dinner/side courses
         if "breakfast" in courses or ("drink" in courses and "smoothie" in name.lower()):
             return True
         if courses and courses.issubset({"dinner", "soup", "sauce", "side", "dessert"}):
@@ -616,27 +743,55 @@ def is_complete_meal_for_slot(rec: dict[str, Any], slot: str) -> bool:
 
 
 def _slot_candidate_pool(candidates: list[dict[str, Any]], slot: str) -> list[dict[str, Any]]:
-    """Prefer complete-meal candidates for ``slot``, falling back to the full pool if none qualify."""
+    """Select complete-meal candidates for ``slot``, falling back to the full pool if none qualify.
+
+    Args:
+        candidates: Pre-filtered compliant recipe dicts.
+        slot: Target meal slot name.
+
+    Returns:
+        List of recipe dicts filtered by ``is_complete_meal_for_slot``, or a shallow copy
+        of ``candidates`` when no strict complete meals exist.
+    """
     strict = [r for r in candidates if is_complete_meal_for_slot(r, slot)]
     return strict if strict else list(candidates)
 
 
 def _score_recipe_for_slot(rec: dict[str, Any], slot: str, *, favorites_first: bool = False) -> float:
-    """Score a recipe's suitability for ``slot`` by course fit, completeness, favorites, imagery, and Walmart alignment."""
+    """Score a recipe's suitability for ``slot`` by completeness, course fit, favorites, imagery, and Walmart alignment.
+
+    Scoring breakdown:
+    - ``+14.0`` for passing ``is_complete_meal_for_slot``.
+    - ``+3.0`` to ``+12.0`` decaying bonus for matching preferred courses in ``_SLOT_PREFERRED_COURSES``.
+    - ``-8.0`` to ``-12.0`` penalty for mismatched course/title types (e.g. breakfast/condiment at dinner).
+    - ``+2.0``/``+4.0`` dinner boost for meat proteins, ``+5.0`` (or ``+1.5``) for favorites,
+      ``+0.8`` for cover photography, and up to ``+1.5`` for Walmart ingredient coverage.
+
+    Args:
+        rec: Indexed cookbook recipe dict.
+        slot: Target meal slot name.
+        favorites_first: When ``True``, amplifies the favorite recipe bonus.
+
+    Returns:
+        Composite suitability score as a ``float`` (higher is better).
+    """
     courses = set(rec.get("courses") or [])
     name_low = str(rec.get("name") or "").lower()
     pref = _SLOT_PREFERRED_COURSES.get(slot, ("dinner",))
     score = 0.0
+    # Strong primary bonus for recipes passing complete-meal guardrails
     if is_complete_meal_for_slot(rec, slot):
         score += 14.0
     if courses:
         matched_pref = False
+        # Reward highest-priority course match along the slot's preferred course order
         for idx, cid in enumerate(pref):
             if cid in courses:
                 score += max(3.0, 12.0 - idx * 3.0)
                 matched_pref = True
                 break
         if not matched_pref:
+            # Penalize dishes whose courses belong exclusively to incompatible meal categories
             if slot == "dinner" and courses.issubset({"sauce", "dessert", "drink", "breakfast", "side", "snack"}):
                 score -= 12.0
             elif slot == "lunch" and courses.issubset({"sauce", "dessert", "drink", "breakfast"}):
@@ -644,9 +799,11 @@ def _score_recipe_for_slot(rec: dict[str, Any], slot: str, *, favorites_first: b
             elif slot == "breakfast" and courses.issubset({"sauce", "dinner", "soup", "side"}):
                 score -= 10.0
     elif slot == "dinner":
+        # Uncategorized meat recipes receive a modest dinner affinity bonus
         if any(p in MEAT_PROTEIN_IDS for p in (rec.get("proteins") or [])):
             score += 4.0
 
+    # Extra slot-specific guardrails against breakfast/dessert bleed into lunch/dinner
     if slot == "dinner":
         if "breakfast" in courses or any(k in name_low for k in ("breakfast", "scrambled egg", "toast", "smoothie", "oatmeal", "pancake", "waffle", "muffin", "coleslaw", "marinade")):
             score -= 12.0
@@ -656,6 +813,7 @@ def _score_recipe_for_slot(rec: dict[str, Any], slot: str, *, favorites_first: b
         if "breakfast" in courses or "dessert" in courses:
             score -= 8.0
 
+    # Apply secondary quality tie-breakers: favorites, cover image, and Walmart grocery match %
     if rec.get("is_favorite"):
         score += 5.0 if favorites_first else 1.5
     if rec.get("image_url"):
@@ -674,7 +832,24 @@ def select_candidate_pool_for_prompt(
     max_candidates: int = 90,
     rng: random.Random | None = None,
 ) -> list[dict[str, Any]]:
-    """Select a stratified, diverse shortlist of complete-meal compliant recipes for Gemini curation."""
+    """Select a stratified, diverse shortlist of compliant recipes for LLM meal-plan curation.
+
+    Allocates an equal per-slot quota (at least 14 recipes per slot), ranks each slot's
+    pool by ``_score_recipe_for_slot`` plus bounded random jitter so repeated runs vary
+    within top-scoring tiers, deduplicates across slots by slug, and backfills any
+    remaining capacity with shuffled candidates up to ``max_candidates``.
+
+    Args:
+        candidates: Pre-filtered compliant cookbook recipes.
+        slots: Ordered list of requested meal slots.
+        num_days: Number of days in the target plan (reserved for caller parity).
+        favorites_first: Whether to boost favorites during slot scoring.
+        max_candidates: Maximum shortlist size to send in the prompt.
+        rng: Optional ``random.Random`` instance for deterministic sampling in tests.
+
+    Returns:
+        Deduplicated shortlist of up to ``max_candidates`` recipe dicts.
+    """
     if not candidates:
         return []
 
@@ -683,6 +858,7 @@ def select_candidate_pool_for_prompt(
     seen_slugs: set[str] = set()
     per_slot = max(14, max_candidates // max(1, len(slots)))
 
+    # Stratify top-scoring recipes per requested slot so every slot is well represented
     for slot in slots:
         slot_pool = _slot_candidate_pool(candidates, slot)
         # Add bounded jitter so repeated plan generations vary within top-scoring cookbook tiers
@@ -702,6 +878,7 @@ def select_candidate_pool_for_prompt(
             if added >= per_slot or len(chosen) >= max_candidates:
                 break
 
+    # Backfill remaining prompt budget with shuffled leftover candidates for extra variety
     if len(chosen) < min(max_candidates, len(candidates)):
         rem = [r for r in candidates if str(r.get("slug") or "") not in seen_slugs]
         rand.shuffle(rem)
@@ -711,7 +888,19 @@ def select_candidate_pool_for_prompt(
 
 
 def _hydrate_meal_entry(rec: dict[str, Any], slot: str, reason: str = "") -> dict[str, Any]:
-    """Project an indexed cookbook recipe into a UI-ready meal plan entry dict."""
+    """Project an indexed cookbook recipe into a UI-ready meal plan entry dict.
+
+    Args:
+        rec: Indexed cookbook recipe dict.
+        slot: Meal slot name this recipe is assigned to.
+        reason: Optional short explanation for why the recipe was chosen (truncated to 180 chars).
+
+    Returns:
+        Hydrated meal entry dict with keys: ``slot``, ``recipe_id``, ``slug``, ``name``,
+        ``image_url``, ``totalTime``, ``total_minutes``, ``tools``, ``proteins``,
+        ``courses``, ``walmart_matched``, ``walmart_total``, ``walmart_pct``,
+        ``is_favorite``, and ``reason``.
+    """
     return {
         "slot": slot,
         "recipe_id": str(rec.get("id") or ""),
@@ -739,7 +928,23 @@ def build_fallback_ai_meal_plan(
     favorites_first: bool = False,
     rng: random.Random | None = None,
 ) -> list[dict[str, Any]]:
-    """Deterministic fallback planner when Gemini is unavailable or returns partial results."""
+    """Build a deterministic fallback meal plan when the LLM is unavailable or returns partial results.
+
+    Fills each ``(date, slot)`` sequentially while avoiding duplicate recipe slugs across
+    the plan and applying a variety penalty when the primary meat protein matches the
+    immediately preceding selection.
+
+    Args:
+        candidates: Pre-filtered compliant cookbook recipes.
+        dates: Ordered list of date dicts from ``build_ai_plan_dates``.
+        slots: Ordered list of meal slots to populate per day.
+        favorites_first: Whether to boost favorites during selection.
+        rng: Optional ``random.Random`` instance for deterministic jitter.
+
+    Returns:
+        List of day dicts, each containing ``date``, ``weekday``, ``label``, and
+        ``meals`` (list of hydrated meal entry dicts).
+    """
     rand = rng or random.Random()
     used_slugs: set[str] = set()
     used_prots_recent: list[str] = []
@@ -748,6 +953,7 @@ def build_fallback_ai_meal_plan(
     for d_info in dates:
         day_meals: list[dict[str, Any]] = []
         for slot in slots:
+            # Prefer unused slot-appropriate recipes; widen to unused general candidates or repeats if exhausted
             slot_pool = _slot_candidate_pool(candidates, slot)
             pool = [r for r in slot_pool if str(r.get("slug") or "") not in used_slugs]
             if not pool:
@@ -756,6 +962,14 @@ def build_fallback_ai_meal_plan(
                 continue
 
             def _pick_key(r: dict[str, Any]) -> float:
+                """Compute jittered slot score with a repeat-protein penalty for consecutive variety.
+
+                Args:
+                    r: Candidate recipe dict from the current slot pool.
+
+                Returns:
+                    Adjusted selection score used by ``max()``.
+                """
                 base = _score_recipe_for_slot(r, slot, favorites_first=favorites_first) + rand.uniform(0.0, 1.8)
                 # Penalize back-to-back repeats of the same primary meat protein to encourage variety
                 r_prots = [p for p in (r.get("proteins") or []) if p in MEAT_PROTEIN_IDS]
@@ -766,6 +980,7 @@ def build_fallback_ai_meal_plan(
             best = max(pool, key=_pick_key)
             slug = str(best.get("slug") or "")
             used_slugs.add(slug)
+            # Record primary meat protein to discourage consecutive repeats on the next slot
             b_prots = [p for p in (best.get("proteins") or []) if p in MEAT_PROTEIN_IDS]
             if b_prots:
                 used_prots_recent.append(b_prots[0])
@@ -788,18 +1003,35 @@ def validate_and_hydrate_ai_plan(
     favorites_first: bool = False,
     rng: random.Random | None = None,
 ) -> list[dict[str, Any]]:
-    """Strictly validate Gemini's meal plan against pre-filtered compliant candidates and hydrate metadata."""
+    """Strictly validate an LLM meal plan against pre-filtered compliant candidates and hydrate metadata.
+
+    Every LLM pick must resolve by slug or exact lowercase name into ``candidates``; any
+    hallucinated, non-compliant, missing, or duplicate pick (when unused recipes remain)
+    is replaced deterministically from the slot's candidate pool.
+
+    Args:
+        raw_days: Raw list of day dicts parsed from LLM output.
+        candidates: Pre-filtered compliant cookbook recipes allowed in the plan.
+        dates: Target ordered date window from ``build_ai_plan_dates``.
+        slots: Ordered meal slots required for each day.
+        favorites_first: Whether to boost favorites when backfilling rejected/missing slots.
+        rng: Optional ``random.Random`` instance for deterministic backfill jitter.
+
+    Returns:
+        List of hydrated day dicts with keys ``date``, ``weekday``, ``label``, and ``meals``.
+    """
     # Only allow recipes from the pre-filtered pool so LLM hallucinations or constraint drifts are rejected
     by_slug = {str(r.get("slug") or "").strip().lower(): r for r in candidates if r.get("slug")}
     by_name = {str(r.get("name") or "").strip().lower(): r for r in candidates if r.get("name")}
     rand = rng or random.Random()
 
-    # Index raw Gemini picks by (date, slot)
+    # Index valid raw LLM picks by (date, slot)
     ai_picks: dict[tuple[str, str], tuple[dict[str, Any], str]] = {}
     if isinstance(raw_days, list):
         for idx, raw_day in enumerate(raw_days):
             if not isinstance(raw_day, dict):
                 continue
+            # Fall back to positional date alignment if the LLM omitted the ISO date string
             d_str = str(raw_day.get("date") or "").strip()
             if not d_str and idx < len(dates):
                 d_str = dates[idx]["date"]
@@ -821,6 +1053,7 @@ def validate_and_hydrate_ai_plan(
     used_slugs: set[str] = set()
     days_out: list[dict[str, Any]] = []
 
+    # Hydrate each target (date, slot), backfilling any missing or duplicate LLM picks
     for d_info in dates:
         d_str = d_info["date"]
         day_meals: list[dict[str, Any]] = []
@@ -831,10 +1064,12 @@ def validate_and_hydrate_ai_plan(
             if pick is not None:
                 cand_rec, cand_reason = pick
                 c_slug = str(cand_rec.get("slug") or "")
+                # Accept the LLM's pick unless it repeats a slug while unused candidates still exist
                 if c_slug not in used_slugs or len(candidates) <= len(used_slugs):
                     chosen_rec = cand_rec
                     reason = cand_reason
 
+            # Deterministic backfill when LLM pick was absent, hallucinated, or deduplicated out
             if chosen_rec is None and candidates:
                 slot_pool = _slot_candidate_pool(candidates, slot)
                 avail = [r for r in slot_pool if str(r.get("slug") or "") not in used_slugs] or list(slot_pool)
@@ -865,10 +1100,25 @@ def build_alternatives_by_slot(
     favorites_first: bool = False,
     limit_per_slot: int = 16,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Build per-slot complete-meal swap candidates so the UI can 1-tap swap meals instantly."""
+    """Build per-slot complete-meal swap candidates so the UI can one-tap swap meals instantly.
+
+    Ranks each slot's pool by unused-first, descending slot suitability score, and
+    alphabetical recipe name.
+
+    Args:
+        candidates: Pre-filtered compliant cookbook recipes.
+        slots: Meal slots to generate swap lists for.
+        used_slugs: Set of recipe slugs already placed in the active meal plan.
+        favorites_first: Whether to boost favorites in the swap ranking.
+        limit_per_slot: Maximum number of alternative entries returned per slot.
+
+    Returns:
+        Dict mapping each slot name to a ranked list of hydrated meal entry dicts.
+    """
     out: dict[str, list[dict[str, Any]]] = {}
     for slot in slots:
         slot_pool = _slot_candidate_pool(candidates, slot)
+        # Rank unused recipes ahead of already-scheduled ones, then by descending slot score and name
         ranked = sorted(
             slot_pool,
             key=lambda r: (

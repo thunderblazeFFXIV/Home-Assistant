@@ -16,15 +16,18 @@ from __future__ import annotations
 from typing import Any
 
 # --- Curated Staple Catalog ---
-# Entry contract (mirrors the Shopping Hub history item schema consumed by
+# Read-only tuple of baseline grocery SKUs aligned to Walmart.com product pages.
+# Entry schema (mirrors the Shopping Hub purchase-history item dict consumed by
 # ``meals_helpers.build_walmart_catalog_index(..., include_staples=True)``):
-#   - us_item_id (str): Verified numeric Walmart.com product ID.
-#   - name (str): Canonical product title used for token-similarity matching.
-#   - brand (str): Brand or generic department label (e.g. "Fresh Produce").
-#   - aisle (str): Normalized store department ("produce", "meat", "dairy", "pantry").
+#   - us_item_id (str): Verified numeric Walmart.com product ID for ``/ip/<slug>/<id>`` links.
+#   - name (str): Canonical product title tokenized during recipe-ingredient similarity matching.
+#   - brand (str): Brand label or generic department tag (e.g. ``"Fresh Produce"``).
+#   - aisle (str): Normalized store department (``"produce"``, ``"meat"``, ``"dairy"``, ``"pantry"``).
 #   - is_gf (bool): True when the referenced SKU is naturally or certified gluten-free.
+# Entries are grouped below by department/pantry category for maintainability;
+# consumers treat ``WALMART_GROCERY_STAPLES`` as a flat iterable.
 WALMART_GROCERY_STAPLES: tuple[dict[str, Any], ...] = (
-    # --- Produce & Fresh Herbs ---
+    # --- Produce & Fresh Herbs (aisle="produce") ---
     {"us_item_id": "44391100", "name": "Garlic Bulb Fresh Whole, Each", "brand": "Fresh Produce", "aisle": "produce", "is_gf": True},
     {"us_item_id": "51259212", "name": "Fresh Whole Yellow Onion, Each", "brand": "Fresh Produce", "aisle": "produce", "is_gf": True},
     {"us_item_id": "51259361", "name": "Fresh Whole Green Onion, 1 Bunch", "brand": "Fresh Produce", "aisle": "produce", "is_gf": True},
@@ -50,12 +53,12 @@ WALMART_GROCERY_STAPLES: tuple[dict[str, Any], ...] = (
     {"us_item_id": "44390957", "name": "Fresh Raspberries, 12 oz Container", "brand": "Fresh Produce", "aisle": "produce", "is_gf": True},
     {"us_item_id": "508140158", "name": "Natural Delights Pitted Medjool Dates, 8 oz", "brand": "Natural Delights", "aisle": "produce", "is_gf": True},
 
-    # --- Meat & Seafood ---
+    # --- Meat & Seafood (aisle="meat") ---
     {"us_item_id": "51259017", "name": "Great Value Boneless Skinless Chicken Thighs, 3 lb", "brand": "Great Value", "aisle": "meat", "is_gf": True},
     {"us_item_id": "564272494", "name": "Great Value Raw Jumbo Tail-Off Shrimp, 16 oz", "brand": "Great Value", "aisle": "meat", "is_gf": True},
     {"us_item_id": "21656993", "name": "Great Value Wild Caught Pink Salmon Fillets, 2 lb", "brand": "Great Value", "aisle": "meat", "is_gf": True},
 
-    # --- Dairy & Refrigerated ---
+    # --- Dairy & Refrigerated (aisle="dairy") ---
     {"us_item_id": "10315054", "name": "Great Value Unsalted Sweet Cream Butter, 16 oz, 4 Sticks", "brand": "Great Value", "aisle": "dairy", "is_gf": True},
     {"us_item_id": "10450339", "name": "Great Value Heavy Whipping Cream, 16 oz Carton", "brand": "Great Value", "aisle": "dairy", "is_gf": True},
     {"us_item_id": "12335111", "name": "Great Value Original Sour Cream, 16 oz Tub", "brand": "Great Value", "aisle": "dairy", "is_gf": True},
@@ -65,7 +68,7 @@ WALMART_GROCERY_STAPLES: tuple[dict[str, Any], ...] = (
     {"us_item_id": "46400590", "name": "Athenos Traditional Crumbled Feta Cheese, 6 oz", "brand": "Athenos", "aisle": "dairy", "is_gf": True},
     {"us_item_id": "21291501", "name": "Chobani Non-Fat Plain Greek Yogurt, 5.3 oz Cup", "brand": "Chobani", "aisle": "dairy", "is_gf": True},
 
-    # --- Salt, Spices & Dried Herbs ---
+    # --- Salt, Spices & Dried Herbs (aisle="pantry") ---
     {"us_item_id": "10318925", "name": "Morton Kosher Salt Flakes, 3 lb", "brand": "Morton", "aisle": "pantry", "is_gf": True},
     {"us_item_id": "10849552", "name": "Morton All-Natural Fine Sea Salt, 17.6 oz", "brand": "Morton", "aisle": "pantry", "is_gf": True},
     {"us_item_id": "44662573", "name": "Great Value Ground Black Pepper, 3 oz", "brand": "Great Value", "aisle": "pantry", "is_gf": True},
@@ -84,7 +87,7 @@ WALMART_GROCERY_STAPLES: tuple[dict[str, Any], ...] = (
     {"us_item_id": "637648335", "name": "Great Value Italian Seasoning, 0.95 oz", "brand": "Great Value", "aisle": "pantry", "is_gf": True},
     {"us_item_id": "226488899", "name": "Great Value Nutritional Yeast Flakes, 5 oz", "brand": "Great Value", "aisle": "pantry", "is_gf": True},
 
-    # --- Oils, Vinegars, Condiments & Sauces ---
+    # --- Oils, Vinegars, Condiments & Sauces (aisle="pantry") ---
     {"us_item_id": "10315102", "name": "Great Value Extra Virgin Olive Oil, 17 fl oz", "brand": "Great Value", "aisle": "pantry", "is_gf": True},
     {"us_item_id": "535864229", "name": "Great Value Refined Avocado Oil, 25.5 fl oz", "brand": "Great Value", "aisle": "pantry", "is_gf": True},
     {"us_item_id": "146408163", "name": "Great Value Organic Unrefined Virgin Coconut Oil, 14 fl oz", "brand": "Great Value", "aisle": "pantry", "is_gf": True},
@@ -100,7 +103,7 @@ WALMART_GROCERY_STAPLES: tuple[dict[str, Any], ...] = (
     {"us_item_id": "12512024", "name": "Great Value Lemon 100% Juice, 32 fl oz", "brand": "Great Value", "aisle": "pantry", "is_gf": True},
     {"us_item_id": "942620427", "name": "Great Value Lime 100% Juice, 15 fl oz", "brand": "Great Value", "aisle": "pantry", "is_gf": True},
 
-    # --- Canned Goods, Broths, Grains & Legumes ---
+    # --- Canned Goods, Broths, Grains & Legumes (aisle="pantry") ---
     {"us_item_id": "10449227", "name": "Swanson 100% Natural Chicken Broth, 32 oz Carton", "brand": "Swanson", "aisle": "pantry", "is_gf": True},
     {"us_item_id": "12018528", "name": "Swanson Beef Broth, 14.5 oz Can", "brand": "Swanson", "aisle": "pantry", "is_gf": True},
     {"us_item_id": "54258473", "name": "Great Value Vegetable Broth, 32 oz Carton, Gluten-Free", "brand": "Great Value", "aisle": "pantry", "is_gf": True},
@@ -113,7 +116,7 @@ WALMART_GROCERY_STAPLES: tuple[dict[str, Any], ...] = (
     {"us_item_id": "545884744", "name": "Great Value Lentils, 1 lb", "brand": "Great Value", "aisle": "pantry", "is_gf": True},
     {"us_item_id": "10314925", "name": "Great Value Whole Grain Old Fashioned Rolled Oats, 42 oz", "brand": "Great Value", "aisle": "pantry", "is_gf": True},
 
-    # --- Gluten-Free Baking, Nuts, Seeds & Nut Butters ---
+    # --- Gluten-Free Baking, Nuts, Seeds & Nut Butters (aisle="pantry") ---
     {"us_item_id": "350880676", "name": "Great Value Superfine Blanched Almond Flour, 16 oz", "brand": "Great Value", "aisle": "pantry", "is_gf": True},
     {"us_item_id": "225301474", "name": "Great Value Organic Coconut Flour, 36 oz", "brand": "Great Value", "aisle": "pantry", "is_gf": True},
     {"us_item_id": "10314950", "name": "Great Value Pure Vanilla Extract, 2 fl oz", "brand": "Great Value", "aisle": "pantry", "is_gf": True},

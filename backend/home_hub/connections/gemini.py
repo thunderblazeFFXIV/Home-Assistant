@@ -46,7 +46,20 @@ __all__ = [
 
 
 async def get_gemini_api_key(hass: HomeAssistant) -> str:
-    """Discover Gemini API key from HA's google_generative_ai_conversation entry or .storage fallback."""
+    """Discover Gemini API key from HA's ``google_generative_ai_conversation`` entry or ``.storage`` fallback.
+
+    Args:
+        hass: Active Home Assistant instance used to inspect loaded config entries
+            and resolve the ``.storage/core.config_entries`` path.
+
+    Returns:
+        Stripped Gemini API key string, or ``""`` if no configured key is found.
+
+    Notes:
+        Checks in-memory config entries first (``data`` then ``options``) before
+        offloading the ``.storage/core.config_entries`` disk fallback to HA's executor.
+    """
+    # Primary path: inspect live google_generative_ai_conversation config entries in memory.
     try:
         for entry in hass.config_entries.async_entries("google_generative_ai_conversation"):
             key = str(entry.data.get("api_key") or entry.options.get("api_key") or "").strip()
@@ -56,7 +69,16 @@ async def get_gemini_api_key(hass: HomeAssistant) -> str:
         pass
 
     def _read_from_storage() -> str:
-        """Fallback reader for .storage/core.config_entries when the entry is not loaded in memory."""
+        """Fallback reader for ``.storage/core.config_entries`` when the entry is not loaded in memory.
+
+        Returns:
+            Stripped Gemini API key string found in persisted config entries, or
+            ``""`` if the file is missing, unreadable, or lacks a matching entry.
+
+        Notes:
+            Runs synchronously inside HA's executor thread pool and uses ``utf-8-sig``
+            to tolerate files written with a UTF-8 BOM.
+        """
         fp = hass.config.path(".storage", "core.config_entries")
         if not os.path.isfile(fp):
             return ""
@@ -91,7 +113,31 @@ async def async_gemini_generate(
     response_mime_type: str | None = None,
     extra_parts: list[dict[str, Any]] | None = None,
 ) -> tuple[str | None, str | None]:
-    """Call Gemini generateContent across fallback models and return (raw_text, error)."""
+    """Call Gemini ``generateContent`` across fallback models and return ``(raw_text, error)``.
+
+    Args:
+        hass: Active Home Assistant instance for API key discovery and pooled HTTP session.
+        prompt: Primary text prompt sent to Gemini.
+        image_b64: Optional Base64-encoded inline image payload for multimodal prompts.
+        mime_type: MIME type for ``image_b64`` (defaults to ``"image/jpeg"``).
+        models: Ordered sequence of Gemini model IDs to try; defaults to ``GEMINI_MODELS``.
+        timeout: Per-model HTTP request timeout in seconds.
+        temperature: Sampling temperature passed in ``generationConfig``.
+        max_output_tokens: Optional positive token cap for ``generationConfig.maxOutputTokens``.
+        response_mime_type: Optional structured output MIME type (e.g. ``"application/json"``).
+        extra_parts: Optional additional Gemini content parts appended via
+            ``build_gemini_content_parts``.
+
+    Returns:
+        Tuple ``(raw_text, error)`` where ``(str, None)`` indicates the first non-empty
+        candidate text from the fallback chain, and ``(None, str)`` indicates failure
+        across all candidate models or missing configuration.
+
+    Notes:
+        Advances to the next fallback model on HTTP 404 (retired alias), non-200 HTTP
+        status, empty candidates (such as safety blocks), blank text, or network errors.
+    """
+    # Fail fast when no API key is configured or no content parts can be built.
     api_key = await get_gemini_api_key(hass)
     if not api_key:
         return None, "Gemini API key not configured in google_generative_ai_conversation"
@@ -105,6 +151,7 @@ async def async_gemini_generate(
     if not parts:
         return None, "Gemini prompt is empty"
 
+    # Assemble generationConfig with optional token limit and response MIME constraints.
     gen_cfg: dict[str, Any] = {"temperature": temperature}
     if max_output_tokens is not None and int(max_output_tokens) > 0:
         gen_cfg["maxOutputTokens"] = int(max_output_tokens)
@@ -118,6 +165,7 @@ async def async_gemini_generate(
     model_list = tuple(models) if models else GEMINI_MODELS
     last_err = "Gemini request failed"
     async with _pooled_session(hass) as session:
+        # Walk the fallback model list until one produces non-empty candidate text.
         for model in model_list:
             url = f"{GEMINI_API_BASE}/{model}:generateContent?key={api_key}"
             try:
@@ -140,6 +188,7 @@ async def async_gemini_generate(
                         # Empty candidates (e.g. safety block) also fall through to the next model.
                         last_err = "Gemini returned no candidates"
                         continue
+                    # Concatenate all text parts from the top candidate and reject whitespace-only replies.
                     c_parts = (candidates[0].get("content") or {}).get("parts") or []
                     raw_text = "".join(str(p.get("text") or "") for p in c_parts if isinstance(p, dict))
                     if not raw_text.strip():
@@ -164,7 +213,29 @@ async def async_gemini_generate_json(
     max_output_tokens: int | None = None,
     extra_parts: list[dict[str, Any]] | None = None,
 ) -> tuple[Any | None, str | None]:
-    """Call Gemini with JSON output mode and parse the response, falling back across models."""
+    """Call Gemini with JSON output mode and parse the response, falling back across models.
+
+    Args:
+        hass: Active Home Assistant instance.
+        prompt: Primary text prompt requesting JSON output.
+        image_b64: Optional Base64-encoded inline image payload.
+        mime_type: MIME type for ``image_b64`` (defaults to ``"image/jpeg"``).
+        models: Ordered sequence of Gemini model IDs to try; defaults to ``GEMINI_MODELS``.
+        timeout: Per-model HTTP request timeout in seconds.
+        temperature: Sampling temperature passed in ``generationConfig``.
+        max_output_tokens: Optional positive output token cap.
+        extra_parts: Optional additional Gemini content parts.
+
+    Returns:
+        Tuple ``(parsed_json, error)`` where ``(Any, None)`` holds the decoded Python
+        value from ``extract_gemini_json`` on success, and ``(None, str)`` holds the
+        final failure reason if all models fail or return unparseable JSON.
+
+    Notes:
+        Calls ``async_gemini_generate`` one model at a time with
+        ``response_mime_type="application/json"`` so truncated or malformed JSON from
+        one model cleanly falls through to the next fallback model.
+    """
     api_key = await get_gemini_api_key(hass)
     if not api_key:
         return None, "Gemini API key not configured in google_generative_ai_conversation"
@@ -188,6 +259,7 @@ async def async_gemini_generate_json(
         if err or raw_text is None:
             last_err = err or last_err
             continue
+        # Parse strict/fenced JSON; fall through to the next model if decoding fails.
         try:
             return extract_gemini_json(raw_text), None
         except Exception as parse_err:

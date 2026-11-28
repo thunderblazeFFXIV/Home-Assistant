@@ -217,21 +217,44 @@ _MEALIE_TOOL_EMOJI_MAP: dict[str, str] = {
 
 
 def slugify_taxonomy_id(name: Any) -> str:
-    """Convert any Mealie organizer name (e.g. 'Muffin Tin', \"Chef's Knife\") into a clean snake_case ID."""
+    """Convert a Mealie organizer name into a clean snake_case filter identifier.
+
+    Normalizes punctuation, spaces, and casing (e.g., ``"Muffin Tin"`` -> ``"muffin_tin"``,
+    ``"Chef's Knife"`` -> ``"chef_s_knife"``).
+
+    Args:
+        name: Raw organizer name or slug value from Mealie.
+
+    Returns:
+        Lowercase ASCII snake_case identifier string, or ``""`` when empty.
+    """
     return re.sub(r"[^a-z0-9]+", "_", str(name or "").strip().lower()).strip("_")
 
 
 def extract_tool_ids_from_mealie_tools(mealie_tools: list[str]) -> list[str]:
-    """Derive canonical + dynamic snake_case tool filter IDs directly from Mealie's recipe.tools list."""
+    """Derive canonical and dynamic snake_case tool filter IDs directly from Mealie's recipe tools.
+
+    Emits both the mapped core appliance ID (when a Mealie tool matches
+    ``MEALIE_TOOL_ALIAS_TO_CORE_ID``) and its normalized snake_case ID so core appliance
+    chips and granular tool chips both match the recipe.
+
+    Args:
+        mealie_tools: List of tool names/slugs from a Mealie recipe's ``tools`` field.
+
+    Returns:
+        Deduplicated list of lowercase tool filter IDs preserving discovery order.
+    """
     out: list[str] = []
     for raw_t in mealie_tools or []:
         clean = str(raw_t or "").strip()
         if not clean:
             continue
         low = clean.lower()
+        # Map known Mealie appliance aliases (e.g. "Immersion Blender" -> "blender") into core bucket IDs
         core_id = MEALIE_TOOL_ALIAS_TO_CORE_ID.get(low)
         if core_id and core_id not in out:
             out.append(core_id)
+        # Always include the granular slug ID so specific tools (e.g. "muffin_tin") remain filterable
         slug_id = slugify_taxonomy_id(clean)
         if slug_id and slug_id not in out:
             out.append(slug_id)
@@ -239,9 +262,22 @@ def extract_tool_ids_from_mealie_tools(mealie_tools: list[str]) -> list[str]:
 
 
 def is_mealie_tool_on_hand(tool_obj: dict[str, Any], household_keys: set[str] | list[str] | None = None) -> bool:
-    """Return True if a Mealie /api/organizers/tools record is marked On Hand for the household."""
+    """Return True if a Mealie ``/api/organizers/tools`` record is marked On Hand for the household.
+
+    Supports both Mealie's boolean ``onHand`` flag and its ``householdsWithTool`` list
+    (matching household dicts by ``slug``/``id``/``name`` or plain strings).
+
+    Args:
+        tool_obj: Raw tool organizer dictionary from Mealie.
+        household_keys: Optional collection of household slugs, IDs, or names to scope the check.
+
+    Returns:
+        ``True`` if the tool is on hand for the target household (or any household when
+        ``household_keys`` is empty), else ``False``.
+    """
     if not isinstance(tool_obj, dict):
         return False
+    # Fast-path explicit Mealie boolean flag
     if tool_obj.get("onHand") is True:
         return True
     hwt = tool_obj.get("householdsWithTool")
@@ -251,6 +287,7 @@ def is_mealie_tool_on_hand(tool_obj: dict[str, Any], household_keys: set[str] | 
     # Single-household fallback: when caller didn't scope by household, any non-empty assignment counts as on-hand
     if not norm_keys:
         return True
+    # Match against household dicts (slug/id/name) or plain household identifier strings
     for entry in hwt:
         if isinstance(entry, dict):
             vals = (entry.get("slug"), entry.get("id"), entry.get("name"))
@@ -289,7 +326,20 @@ def extract_on_hand_tool_ids(
     raw_tools: list[dict[str, Any]] | None,
     household_keys: set[str] | list[str] | None = None,
 ) -> tuple[set[str], list[str]]:
-    """Return ``(on_hand_ids, sorted_on_hand_names)`` parsed directly from Mealie's /api/organizers/tools."""
+    """Extract on-hand tool IDs and display names directly from Mealie's ``/api/organizers/tools``.
+
+    Includes both slugified granular IDs and mapped core appliance IDs (via
+    ``_APPLIANCE_ON_HAND_CORE_MAP``) so recipes can be checked against either representation.
+
+    Args:
+        raw_tools: List of Mealie tool organizer dicts.
+        household_keys: Optional household slugs/IDs/names to scope on-hand status.
+
+    Returns:
+        Tuple ``(on_hand_ids, sorted_on_hand_names)`` where ``on_hand_ids`` is a ``set[str]``
+        of canonical/slug IDs and ``sorted_on_hand_names`` is a case-insensitively sorted
+        list of unique display names.
+    """
     ids: set[str] = set()
     names: list[str] = []
     seen_names: set[str] = set()
@@ -300,12 +350,14 @@ def extract_on_hand_tool_ids(
         if not clean:
             continue
         low = clean.lower()
+        # Preserve original display casing while deduplicating case-insensitively
         if low not in seen_names:
             seen_names.add(low)
             names.append(clean)
         sid = slugify_taxonomy_id(clean)
         if sid:
             ids.add(sid)
+        # Also record core appliance alias so owning e.g. "Hand Mixer" satisfies "mixer"
         core_id = _APPLIANCE_ON_HAND_CORE_MAP.get(low)
         if core_id:
             ids.add(core_id)
@@ -314,7 +366,19 @@ def extract_on_hand_tool_ids(
 
 
 def recipe_uses_only_on_hand_tools(rec: dict[str, Any], on_hand_ids: set[str] | None) -> bool:
-    """Return True if every Mealie tool required by ``rec`` is marked On Hand."""
+    """Return True if every Mealie tool required by ``rec`` is marked On Hand.
+
+    Prefers Mealie's explicit ``mealie_tools`` list over inferred core ``tools`` buckets
+    so Mealie remains the single source of truth for equipment requirements.
+
+    Args:
+        rec: Indexed cookbook recipe dict.
+        on_hand_ids: Set of tool IDs marked On Hand for the household.
+
+    Returns:
+        ``True`` if ``on_hand_ids`` is non-empty and all required recipe tools are present
+        (or the recipe requires zero listed tools), else ``False``.
+    """
     if not on_hand_ids:
         return False
     # Prefer Mealie's explicit recipe.tools over inferred core tool buckets when available
@@ -335,7 +399,20 @@ def compute_top_missing_on_hand_tools(
     *,
     limit: int = 8,
 ) -> list[dict[str, Any]]:
-    """Return the top Mealie tools NOT marked On Hand that exclude the most recipes."""
+    """Return the top Mealie tools not marked On Hand that exclude the most recipes.
+
+    Counts each missing tool at most once per recipe so UI nudges highlight which
+    equipment additions unlock the largest share of the cookbook.
+
+    Args:
+        recipes: List of indexed cookbook recipe dicts.
+        on_hand_ids: Set of tool IDs currently marked On Hand.
+        limit: Maximum number of missing tools to return (clamped to at least 1).
+
+    Returns:
+        List of dicts sorted by descending frequency, each with keys ``id``, ``name``,
+        and ``recipe_count``. Returns ``[]`` if ``on_hand_ids`` is empty.
+    """
     oh_set = set(on_hand_ids or ())
     if not oh_set:
         return []
@@ -345,6 +422,7 @@ def compute_top_missing_on_hand_tools(
         if not isinstance(rec, dict):
             continue
         raw_mt = rec.get("mealie_tools") or []
+        # Deduplicate per recipe so repeated tool mentions don't inflate recipe_count
         seen_rec: set[str] = set()
         for raw_t in raw_mt:
             clean = str(raw_t or "").strip()
@@ -365,11 +443,26 @@ def build_dynamic_mealie_taxonomies(
     *,
     on_hand_tool_ids: set[str] | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """Build live frontend filter taxonomies strictly from what exists in Mealie's recipes & tools."""
+    """Build live frontend filter taxonomies strictly from what exists in Mealie's recipes and tools.
+
+    Prevents ghost filter chips (such as appliances with zero recipes) while surfacing
+    dynamic Mealie tools (tiered under ``"more"``) and custom Mealie categories ordered
+    by cookbook frequency. ``gluten_free`` is always retained in the dietary taxonomy.
+
+    Args:
+        recipes: Indexed cookbook recipe dicts from Mealie.
+        on_hand_tool_ids: Optional set of tool IDs currently marked On Hand.
+
+    Returns:
+        Dict with keys ``tools``, ``proteins``, ``courses``, and ``diets``, each mapping
+        to a list of chip descriptor dicts (``id``, ``label``, ``emoji``, plus ``tier``
+        and ``on_hand`` on tool descriptors).
+    """
     oh_set = set(on_hand_tool_ids or ())
     core_tool_ids = {t["id"] for t in KITCHEN_TOOLS}
     valid_recs = [r for r in (recipes or []) if isinstance(r, dict)]
 
+    # Fall back to canonical baseline taxonomies when the cookbook index is empty
     if not valid_recs:
         return {
             "tools": [dict(t, tier="core", on_hand=(t["id"] in oh_set)) for t in KITCHEN_TOOLS],
@@ -378,6 +471,7 @@ def build_dynamic_mealie_taxonomies(
             "diets": [dict(d) for d in DIET_TAGS],
         }
 
+    # Seed tool visibility with on-hand tools and always keep gluten_free available
     seen_tool_ids: set[str] = set(oh_set)
     seen_protein_ids: set[str] = set()
     seen_course_ids: set[str] = set()
@@ -387,6 +481,7 @@ def build_dynamic_mealie_taxonomies(
     extra_cat_counts: Counter[str] = Counter()
     extra_cat_labels: dict[str, str] = {}
 
+    # Tally active core IDs and discover non-core Mealie tools and custom categories
     for rec in valid_recs:
         for tid in rec.get("tools") or []:
             if tid:
@@ -435,6 +530,7 @@ def build_dynamic_mealie_taxonomies(
         for t in KITCHEN_TOOLS
         if t["id"] in seen_tool_ids
     ]
+    # Append non-core Mealie tools sorted by recipe frequency
     for sid, _cnt in extra_tool_counts.most_common():
         tools_out.append({
             "id": sid,
@@ -444,6 +540,7 @@ def build_dynamic_mealie_taxonomies(
             "on_hand": sid in oh_set,
         })
 
+    # Keep canonical lists as fallback when no recipes have proteins/courses populated yet
     proteins_out = [dict(p) for p in PROTEIN_TYPES if p["id"] in seen_protein_ids] or [dict(p) for p in PROTEIN_TYPES]
     courses_out: list[dict[str, Any]] = [dict(c) for c in COURSE_TYPES if c["id"] in seen_course_ids] or [dict(c) for c in COURSE_TYPES]
     known_course_ids = {c["id"] for c in courses_out}
@@ -882,10 +979,22 @@ _SALT_AND_PEPPER_SHARED_RE = re.compile(
 
 
 def is_non_recipe_howto_url(url: Any) -> bool:
-    """Return True if a URL slug represents a non-recipe how-to / technique / single-item prep tutorial."""
+    """Return True if a URL slug represents a non-recipe how-to, technique, or single-item prep tutorial.
+
+    Used by sitemap discovery and pre-import guards to prevent kitchen tutorials (e.g.
+    carving, freezing, boiling eggs) from polluting the Mealie cookbook.
+
+    Args:
+        url: Full recipe URL or bare path/slug string.
+
+    Returns:
+        ``True`` if the final path segment matches ``_HOWTO_TECHNIQUE_RE`` or
+        ``_NON_RECIPE_SINGLE_ITEM_RE``, else ``False``.
+    """
     raw = str(url or "").strip()
     if not raw:
         return False
+    # Extract URL path safely whether given a full http(s) URL or a bare path/slug
     try:
         path = (urlparse(raw).path or "").strip("/") if raw.startswith(("http://", "https://")) else raw.strip("/")
     except Exception:
@@ -902,7 +1011,20 @@ def is_non_recipe_howto_recipe(
     url: Any = "",
     ingredients_count: int | None = None,
 ) -> bool:
-    """Return True if a recipe title/URL is a pure kitchen how-to guide rather than a real recipe."""
+    """Return True if a recipe title/URL is a pure kitchen how-to guide rather than a real recipe.
+
+    Checks the URL slug first, then tests the normalized title against technique and
+    single-item regexes, and finally flags ``"How to ..."`` guides that have at most 2
+    ingredients.
+
+    Args:
+        name: Recipe display title.
+        url: Optional source URL to evaluate via ``is_non_recipe_howto_url``.
+        ingredients_count: Optional count of recipe ingredients for low-ingredient heuristic.
+
+    Returns:
+        ``True`` if the entry should be excluded as a non-recipe how-to guide, else ``False``.
+    """
     if is_non_recipe_howto_url(url):
         return True
     title = re.sub(r"\s+", " ", str(name or "").strip())
@@ -910,6 +1032,7 @@ def is_non_recipe_howto_recipe(
         return False
     if _HOWTO_TECHNIQUE_RE.search(title) or _NON_RECIPE_SINGLE_ITEM_RE.search(title):
         return True
+    # Catch generic "How to cook/prep ..." tutorials when ingredient list is trivial (<= 2 items)
     if (
         ingredients_count is not None
         and ingredients_count <= 2
@@ -920,23 +1043,40 @@ def is_non_recipe_howto_recipe(
 
 
 def _clean_ing_spacing(text: str) -> str:
-    """Collapse redundant whitespace and tighten spacing around parentheses and commas."""
+    """Collapse redundant whitespace and tighten spacing around parentheses and commas.
+
+    Args:
+        text: Raw ingredient line or fragment.
+
+    Returns:
+        Cleaned single-spaced string with normalized punctuation spacing.
+    """
     s = " ".join(str(text or "").split())
     s = s.replace("( ", "(").replace(" )", ")").replace(" ,", ",")
     return s.strip()
 
 
 def split_salt_and_pepper_line(line: Any) -> list[str]:
-    """Split a consolidated 'salt and pepper' ingredient line into separate ingredient lines.
+    """Split a consolidated ``salt and pepper`` ingredient line into separate ingredient lines.
 
-    Preserves quantities, modifiers (kosher/sea/flaky salt, freshly ground black/white pepper),
-    and trailing notes ('(to taste)', ', to taste', 'for garnish'). Returns ``[cleaned_line]``
-    untouched when the line is not a consolidated table salt + pepper line.
+    Enforces the Mealie data-hygiene rule that table salt and table pepper must be stored
+    as distinct ingredient rows. Preserves quantities (both two-quantity and shared-quantity
+    forms), modifiers (kosher/sea/flaky salt, freshly ground black/white pepper), optional
+    prefixes, comma-prefixed lead items, and trailing notes (``(to taste)``, ``, divided``).
+    Guards against false splits on non-table peppers (bell pepper, chili pepper, etc.).
+
+    Args:
+        line: Raw ingredient text line.
+
+    Returns:
+        List of 2+ split ingredient strings when the line is a consolidated table salt +
+        pepper line, ``[cleaned_line]`` untouched otherwise, or ``[]`` for empty input.
     """
     orig = _clean_ing_spacing(str(line or ""))
     if not orig:
         return []
     low = orig.lower()
+    # Require both "salt" and "pepper" as whole words and exclude culinary/vegetable peppers
     if not (re.search(r"\bsalt\b", low) and re.search(r"\bpepper\b", low)):
         return [orig]
     if _NON_TABLE_PEPPER_RE.search(low):
@@ -990,6 +1130,14 @@ def split_salt_and_pepper_line(line: Any) -> list[str]:
     tail_sep = "" if (not tail or tail.startswith(",")) else " "
 
     def _finish(body: str) -> str:
+        """Assemble a split ingredient line with any shared ``optional:`` prefix and trailing note.
+
+        Args:
+            body: Core ingredient text (optional quantity plus salt/pepper/lead item).
+
+        Returns:
+            Normalized ingredient string ready for Mealie storage.
+        """
         base = f"{opt_prefix} {body}".strip() if opt_prefix else body
         return _clean_ing_spacing(f"{base}{tail_sep}{tail}" if tail else base)
 
@@ -1002,15 +1150,31 @@ def split_salt_and_pepper_line(line: Any) -> list[str]:
 
 
 def _norm_mealie_line(raw: Any) -> str:
-    """Normalize a Mealie ingredient or instruction string for exact duplicate comparison."""
+    """Normalize a Mealie ingredient or instruction string for exact duplicate comparison.
+
+    Args:
+        raw: Raw ingredient or instruction text value.
+
+    Returns:
+        Single-spaced, trimmed, lowercase comparison key.
+    """
     return re.sub(r"\s+", " ", str(raw or "").strip()).lower()
 
 
 def dedupe_paired_mealie_ingredients(raw_ingredients: Any) -> tuple[list[dict[str, Any]], int]:
-    """Collapse scraper-duplicated Mealie ingredient lists where every item is repeated twice in a row ([A, A, B, B, ...]).
+    """Collapse scraper-duplicated Mealie ingredient lists where every item is repeated twice in a row.
 
-    Preserves legitimate non-adjacent repeats across recipe sections (e.g. onion used in two omelette fillings).
-    Returns ``(cleaned_ingredients, removed_count)``.
+    Triggers strictly on full paired-duplicate sequences (``[A, A, B, B, ...]``) so
+    legitimate non-adjacent repeats across recipe sections (e.g., onion used in two
+    different recipe sections) are preserved untouched. Salvages section ``title`` if
+    attached only to the second entry of a pair.
+
+    Args:
+        raw_ingredients: Raw ``recipeIngredient`` list from a Mealie v3 recipe payload.
+
+    Returns:
+        Tuple ``(cleaned_ingredients, removed_count)`` containing the deduplicated list of
+        ingredient dicts and the number of removed duplicate rows.
     """
     if not isinstance(raw_ingredients, list):
         return [], 0
@@ -1020,6 +1184,15 @@ def dedupe_paired_mealie_ingredients(raw_ingredients: Any) -> tuple[list[dict[st
         return items, 0
 
     def _ing_key(ing: dict[str, Any]) -> str:
+        """Build a normalized text key for a single Mealie ingredient dict.
+
+        Args:
+            ing: Mealie ``recipeIngredient`` dictionary.
+
+        Returns:
+            Lowercase single-spaced key derived from ``originalText``, ``display``,
+            ``note``, or ``food.name`` (in fallback order).
+        """
         disp = str(ing.get("display") or "").strip()
         orig = str(ing.get("originalText") or "").strip()
         note = str(ing.get("note") or "").strip()
@@ -1043,9 +1216,18 @@ def dedupe_paired_mealie_ingredients(raw_ingredients: Any) -> tuple[list[dict[st
 
 
 def dedupe_paired_mealie_instructions(raw_instructions: Any) -> tuple[list[dict[str, Any]], int]:
-    """Collapse scraper-duplicated Mealie instruction lists where every step is repeated twice in a row ([S1, S1, S2, S2, ...]).
+    """Collapse scraper-duplicated Mealie instruction lists where every step is repeated twice in a row.
 
-    Returns ``(cleaned_instructions, removed_count)``.
+    Applies the same strict paired-duplicate check (``[S1, S1, S2, S2, ...]``) as
+    ``dedupe_paired_mealie_ingredients`` and preserves section ``title`` metadata from
+    either entry in each pair.
+
+    Args:
+        raw_instructions: Raw ``recipeInstructions`` list from a Mealie v3 recipe payload.
+
+    Returns:
+        Tuple ``(cleaned_instructions, removed_count)`` with the deduplicated step dicts
+        and the number of removed duplicate steps.
     """
     if not isinstance(raw_instructions, list):
         return [], 0
@@ -1054,6 +1236,7 @@ def dedupe_paired_mealie_instructions(raw_instructions: Any) -> tuple[list[dict[
     if n < 2 or n % 2 != 0:
         return items, 0
 
+    # Require every adjacent pair (0,1), (2,3), ... to have identical non-empty step text
     keys = [_norm_mealie_line(st.get("text")) for st in items]
     if not all(keys[i] and keys[i] == keys[i + 1] for i in range(0, n, 2)):
         return items, 0
@@ -1061,6 +1244,7 @@ def dedupe_paired_mealie_instructions(raw_instructions: Any) -> tuple[list[dict[
     cleaned: list[dict[str, Any]] = []
     for i in range(0, n, 2):
         first = dict(items[i])
+        # Salvage section heading if the scraper placed it only on the duplicate copy
         if not first.get("title") and items[i + 1].get("title"):
             first["title"] = items[i + 1]["title"]
         cleaned.append(first)
@@ -1070,9 +1254,18 @@ def dedupe_paired_mealie_instructions(raw_instructions: Any) -> tuple[list[dict[
 def split_mealie_recipe_ingredients(raw_ingredients: Any) -> tuple[list[dict[str, Any]], int]:
     """Split any consolidated salt-and-pepper rows in a Mealie v3 ``recipeIngredient`` list.
 
-    Leaves all other ingredient dicts completely untouched (preserving structured food/unit/quantity
-    fields). Preserves section ``title`` on the first split row only.
-    Returns ``(updated_ingredients, split_line_count)``.
+    Leaves all other ingredient dicts completely untouched (preserving structured
+    ``food``/``unit``/``quantity`` fields). For each split row, preserves the section
+    ``title`` and original ``referenceId`` on the first child row, clears ``originalText``
+    so Mealie renders the split ``note``/``display``, and mints fresh UUID ``referenceId``
+    values for added rows.
+
+    Args:
+        raw_ingredients: Raw ``recipeIngredient`` list from a Mealie recipe.
+
+    Returns:
+        Tuple ``(updated_ingredients, split_line_count)`` where ``split_line_count`` is
+        the number of consolidated rows that were expanded into separate items.
     """
     if not isinstance(raw_ingredients, list):
         return [], 0
@@ -1082,6 +1275,7 @@ def split_mealie_recipe_ingredients(raw_ingredients: Any) -> tuple[list[dict[str
     for ing in raw_ingredients:
         if not isinstance(ing, dict):
             continue
+        # Resolve best available text representation to test for consolidated salt & pepper
         disp = str(ing.get("display") or "").strip()
         orig = str(ing.get("originalText") or "").strip()
         note = str(ing.get("note") or "").strip()
@@ -1118,7 +1312,18 @@ def split_mealie_recipe_ingredients(raw_ingredients: Any) -> tuple[list[dict[str
 # ---------------------------------------------------------------------------
 
 def normalize_source_url(raw_url: Any) -> str:
-    """Normalize a recipe URL into a canonical dedupe key (lowercase host without www, trimmed path)."""
+    """Normalize a recipe URL into a canonical deduplication key.
+
+    Lowercases the hostname, strips any leading ``www.``, collapses duplicate slashes,
+    drops trailing slashes and query/fragment parts, and requires ``http://`` or
+    ``https://``.
+
+    Args:
+        raw_url: Raw recipe URL string.
+
+    Returns:
+        Canonical ``"<host><path>"`` key string, or ``""`` for invalid/non-HTTP inputs.
+    """
     s = str(raw_url or "").strip()
     if not s:
         return ""
@@ -1129,6 +1334,7 @@ def normalize_source_url(raw_url: Any) -> str:
         host = (parsed.hostname or "").lower()
         if host.startswith("www."):
             host = host[4:]
+        # Collapse redundant slashes and strip trailing slash for stable dedupe keys
         path = re.sub(r"/+", "/", (parsed.path or "").strip()).rstrip("/").lower()
         if not host:
             return ""
@@ -1138,7 +1344,18 @@ def normalize_source_url(raw_url: Any) -> str:
 
 
 def extract_source_domain(raw_url: Any) -> tuple[str, str]:
-    """Return (domain, friendly_source_name) from a recipe orgURL."""
+    """Extract a normalized domain and human-friendly publisher name from a recipe ``orgURL``.
+
+    Maps popular recipe publishers via an explicit lookup table and falls back to
+    title-casing the root hostname label.
+
+    Args:
+        raw_url: Raw source URL from Mealie's ``orgURL`` field.
+
+    Returns:
+        Tuple ``(domain, friendly_source_name)``, or ``("", "")`` if ``raw_url`` is not a
+        valid HTTP(S) URL.
+    """
     s = str(raw_url or "").strip()
     if not s.startswith(("http://", "https://")):
         return "", ""
@@ -1169,6 +1386,7 @@ def extract_source_domain(raw_url: Any) -> tuple[str, str]:
         }
         if host in known:
             return host, known[host]
+        # Fallback: humanize the first hostname label (e.g. "my-food-blog.com" -> "My Food Blog")
         base = host.split(".")[0].replace("-", " ").replace("_", " ").strip()
         return host, base.title() if base else host
     except Exception:
@@ -1176,7 +1394,17 @@ def extract_source_domain(raw_url: Any) -> tuple[str, str]:
 
 
 def parse_duration_minutes(raw: Any) -> int | None:
-    """Parse ISO-8601 ('PT1H15M') or human duration ('45 mins', '1 hr 20 min') into integer minutes."""
+    """Parse an ISO-8601 duration, human duration string, or numeric value into integer minutes.
+
+    Supports numeric minutes, ISO-8601 durations (``PT1H15M``, ``P0DT45M``), multi-unit
+    human strings (``"1 hr 20 min"``), and bare integer strings (``"35"``).
+
+    Args:
+        raw: Duration value from Mealie or scraped schema.org metadata.
+
+    Returns:
+        Positive integer minute count, or ``None`` if unparseable or non-positive.
+    """
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
@@ -1197,9 +1425,11 @@ def parse_duration_minutes(raw: Any) -> int | None:
         hours = int(m_iso.group(2) or 0)
         mins = int(m_iso.group(3) or 0)
         secs = int(m_iso.group(4) or 0)
+        # Round seconds >= 30 up to the nearest minute
         total = days * 1440 + hours * 60 + mins + (1 if secs >= 30 else 0)
         return total if total > 0 else None
 
+    # Human duration string: accumulate all matched day/hour/minute tokens
     total_mins = 0.0
     matched = False
     for m in re.finditer(r"(\d+(?:\.\d+)?)\s*(days?|d|hours?|hrs?|h|minutes?|mins?|m)\b", s, re.IGNORECASE):
@@ -1223,7 +1453,14 @@ def parse_duration_minutes(raw: Any) -> int | None:
 
 
 def format_minutes_label(minutes: int | None) -> str:
-    """Format integer minutes into a concise display label ('25 min', '1h 15m')."""
+    """Format integer minutes into a concise display label (e.g., ``"25 min"``, ``"1h 15m"``).
+
+    Args:
+        minutes: Duration in minutes, or ``None``.
+
+    Returns:
+        Formatted duration label string, or ``""`` when ``minutes`` is falsy or ``<= 0``.
+    """
     if not minutes or minutes <= 0:
         return ""
     if minutes < 60:
@@ -1233,7 +1470,18 @@ def format_minutes_label(minutes: int | None) -> str:
 
 
 def parse_mealie_time_minutes(str_val: Any, seconds_val: Any = None) -> int | None:
-    """Parse a Mealie v3 duration from native ``*TimeSeconds`` (int seconds) or legacy string."""
+    """Parse a Mealie v3 duration from native ``*TimeSeconds`` or a legacy duration string.
+
+    Prefers Mealie's numeric ``seconds_val`` when positive (clamping sub-minute values up
+    to 1 minute) and falls back to ``parse_duration_minutes(str_val)``.
+
+    Args:
+        str_val: Legacy duration string (e.g. ``prepTime``/``totalTime``).
+        seconds_val: Optional Mealie v3 integer/float seconds value.
+
+    Returns:
+        Positive integer minutes, or ``None`` if neither source provides a valid duration.
+    """
     if seconds_val is not None and not isinstance(seconds_val, bool):
         try:
             secs = float(seconds_val)
@@ -1245,10 +1493,18 @@ def parse_mealie_time_minutes(str_val: Any, seconds_val: Any = None) -> int | No
 
 
 def parse_sitemap_xml(xml_text: str) -> tuple[str, list[str]]:
-    """Parse XML sitemap into ('index'|'urlset', [urls]).
+    """Parse an XML sitemap or sitemap index into ``(kind, urls)``.
 
-    Returns clean, deduplicated http(s) URLs. For 'urlset', filters out obvious
-    root archive pages (e.g. '/recipes/', '/category/', '/tag/').
+    Handles arbitrary XML namespaces via Clark-notation stripping and includes a regex
+    fallback for malformed XML. For ``"urlset"`` documents, filters out archive, asset,
+    and non-recipe how-to URLs and deduplicates by normalized source URL.
+
+    Args:
+        xml_text: Raw XML response body from a sitemap URL.
+
+    Returns:
+        Tuple ``(kind, urls)`` where ``kind`` is ``"index"`` or ``"urlset"`` and ``urls``
+        is a deduplicated list of HTTP(S) URLs.
     """
     text = str(xml_text or "").strip()
     if not text:
@@ -1272,6 +1528,7 @@ def parse_sitemap_xml(xml_text: str) -> tuple[str, list[str]]:
                         urls.append(u)
             return kind, urls
 
+        # Standard urlset: keep only probable individual recipe pages deduplicated by normalized key
         for el in root.iter():
             if el.tag.rsplit("}", 1)[-1].lower() == "loc" and el.text:
                 u = el.text.strip()
@@ -1302,7 +1559,15 @@ def parse_sitemap_xml(xml_text: str) -> tuple[str, list[str]]:
 
 
 def _is_probable_recipe_url(url: str) -> bool:
-    """Return True if a sitemap URL looks like an individual recipe page rather than an index/archive."""
+    """Return True if a sitemap URL looks like an individual recipe page rather than an archive or tutorial.
+
+    Args:
+        url: Candidate HTTP(S) URL extracted from a sitemap ``<loc>`` element.
+
+    Returns:
+        ``True`` if the URL path passes archive, root-listing, media-extension, and
+        how-to exclusions, else ``False``.
+    """
     try:
         parsed = urlparse(url)
         path = (parsed.path or "").strip()
@@ -1327,15 +1592,28 @@ def _is_probable_recipe_url(url: str) -> bool:
 
 
 def choose_recipe_child_sitemaps(child_urls: list[str]) -> list[str]:
-    """Given sitemapindex child URLs, select the recipe-focused sitemaps first (fallback to post sitemaps)."""
+    """Select the most relevant child sitemap URLs from a sitemap index.
+
+    Prioritizes child sitemaps containing ``"recipe"``, falls back to ``"post"`` sitemaps,
+    and otherwise returns all non-taxonomy/non-media child sitemaps.
+
+    Args:
+        child_urls: List of child sitemap URLs extracted from a ``<sitemapindex>``.
+
+    Returns:
+        Filtered list of child sitemap URLs to crawl for recipes.
+    """
     if not child_urls:
         return []
+    # Tier 1: dedicated recipe sitemaps (e.g. recipes-sitemap.xml)
     recipe_maps = [u for u in child_urls if "recipe" in u.lower()]
     if recipe_maps:
         return recipe_maps
+    # Tier 2: general blog post sitemaps
     post_maps = [u for u in child_urls if "post" in u.lower()]
     if post_maps:
         return post_maps
+    # Tier 3: exclude obvious taxonomy/static sitemaps
     return [u for u in child_urls if not any(k in u.lower() for k in ("author", "category", "tag", "page", "video"))]
 
 
@@ -1349,7 +1627,19 @@ def detect_kitchen_tools(
     mealie_tools: list[str] | None = None,
     has_instructions: bool = False,
 ) -> list[str]:
-    """Detect normalized kitchen tool IDs from recipe text and Mealie tool names."""
+    """Detect canonical core kitchen tool IDs from recipe text and Mealie tool names.
+
+    Appends ``"no_cook"`` only when no heat-producing tool in ``HEAT_TOOL_IDS`` was
+    detected and either instructions exist or explicit no-cook/no-bake wording appears.
+
+    Args:
+        text: Combined recipe title, description, tags, ingredients, and instructions text.
+        mealie_tools: Optional existing Mealie tool names to include in the scan corpus.
+        has_instructions: Whether the recipe has parsed instruction steps.
+
+    Returns:
+        List of canonical core tool IDs matching ``KITCHEN_TOOLS``.
+    """
     combined = " ".join(
         p for p in [str(text or ""), " ".join(str(t) for t in (mealie_tools or []))] if p
     ).strip()
@@ -1357,6 +1647,7 @@ def detect_kitchen_tools(
         return []
 
     found: list[str] = []
+    # Match each core appliance regex in canonical declaration order
     for tool_id, pat in _TOOL_PATTERNS:
         if pat.search(combined):
             found.append(tool_id)
@@ -1377,7 +1668,23 @@ def detect_proteins(
     *,
     has_ingredients: bool = False,
 ) -> list[str]:
-    """Detect primary meat/protein IDs (filtering out broth/stock false positives)."""
+    """Detect primary protein IDs while filtering out broth/stock/sauce false positives.
+
+    Strips phrases matching ``_NON_MEAT_BROTH_RE`` (e.g. ``"chicken broth"``,
+    ``"fish sauce"``, ``"eggplant"``) before scanning. Tags ``"eggs"`` only when
+    egg-focused in title/tags or when 3+ eggs/egg whites appear without meat, and adds
+    ``"meatless"`` when no ``MEAT_PROTEIN_IDS`` match.
+
+    Args:
+        title: Recipe display title.
+        ingredients_text: Flattened ingredient lines string.
+        tags_text: Flattened description, tags, and categories string.
+        has_ingredients: Whether the recipe includes parsed ingredient lines.
+
+    Returns:
+        List of canonical protein IDs from ``PROTEIN_TYPES``.
+    """
+    # Strip broth/stock/sauce/false-friend phrases so veggie dishes with stock stay meatless
     cleaned_ing = _NON_MEAT_BROTH_RE.sub(" ", str(ingredients_text or ""))
     cleaned_title = _NON_MEAT_BROTH_RE.sub(" ", str(title or ""))
     cleaned_tags = _NON_MEAT_BROTH_RE.sub(" ", str(tags_text or ""))
@@ -1399,6 +1706,7 @@ def detect_proteins(
         elif pat.search(meat_corpus):
             found.append(pid)
 
+    # Mark meatless whenever no meat protein matched and the recipe has text/ingredients
     has_meat = any(p in MEAT_PROTEIN_IDS for p in found)
     if not has_meat and (has_ingredients or bool(meat_corpus)):
         found.append("meatless")
@@ -1414,7 +1722,24 @@ def detect_courses(
     *,
     ingredients_count: int = 0,
 ) -> list[str]:
-    """Detect meal course IDs (breakfast, salad, soup, dinner, side, snack, sauce, dessert, drink)."""
+    """Detect meal course IDs from recipe title, categories, tags, and description.
+
+    Prioritizes matches in title/categories/tags before falling back to description.
+    Applies a title-head guardrail (before ``"with"``) so sauces, sides, breakfasts,
+    snacks, drinks, and desserts are not double-tagged as ``"dinner"``, and defaults
+    unclassified meat dishes (with ``ingredients_count == 0`` or ``>= 3``) to ``"dinner"``.
+
+    Args:
+        title: Recipe title.
+        description: Optional recipe summary/description.
+        categories: Optional list of existing Mealie category names.
+        tags: Optional list of existing Mealie tag names.
+        proteins: Optional detected protein IDs for dinner fallback inference.
+        ingredients_count: Number of parsed ingredients (0 if detail not yet fetched).
+
+    Returns:
+        List of canonical course IDs from ``COURSE_TYPES``.
+    """
     title_str = str(title or "").strip()
     primary = " ".join(
         p
@@ -1468,7 +1793,21 @@ def detect_diets(
     tags: list[str] | None = None,
     org_url: str = "",
 ) -> list[str]:
-    """Detect dietary/style badges (all downshiftology.com recipes are automatically Gluten-Free)."""
+    """Detect dietary and cooking-style badge IDs from recipe metadata and source domain.
+
+    Automatically tags all ``downshiftology.com`` recipes as ``"gluten_free"`` per
+    cookbook source convention.
+
+    Args:
+        title: Recipe title.
+        description: Optional recipe description.
+        categories: Optional list of category names.
+        tags: Optional list of tag names.
+        org_url: Optional original recipe URL.
+
+    Returns:
+        Deduplicated list of canonical diet IDs from ``DIET_TAGS``.
+    """
     combined = " ".join(
         p
         for p in [
@@ -1480,6 +1819,7 @@ def detect_diets(
         if p
     )
     found: list[str] = []
+    # Publisher rule: Downshiftology publishes exclusively gluten-free recipes
     domain, _ = extract_source_domain(org_url)
     if domain == "downshiftology.com":
         found.append("gluten_free")
@@ -1491,7 +1831,14 @@ def detect_diets(
 
 
 def _extract_names(raw: Any) -> list[str]:
-    """Extract deduplicated organizer names/slugs from a Mealie tag, category, or tool list."""
+    """Extract deduplicated organizer names or slugs from a Mealie tag, category, or tool list.
+
+    Args:
+        raw: List of Mealie organizer dicts (with ``name``/``slug``) or plain strings.
+
+    Returns:
+        Order-preserving list of non-empty unique organizer strings.
+    """
     if not isinstance(raw, list):
         return []
     out: list[str] = []
@@ -1506,7 +1853,14 @@ def _extract_names(raw: Any) -> list[str]:
 
 
 def _extract_ingredient_texts(raw_ings: Any) -> list[str]:
-    """Extract normalized display text lines from a Mealie ``recipeIngredient`` list."""
+    """Extract normalized display text lines from a Mealie ``recipeIngredient`` list.
+
+    Args:
+        raw_ings: List of Mealie ingredient dicts or raw strings.
+
+    Returns:
+        List of single-spaced non-empty ingredient text lines.
+    """
     if not isinstance(raw_ings, list):
         return []
     out: list[str] = []
@@ -1516,6 +1870,7 @@ def _extract_ingredient_texts(raw_ings: Any) -> list[str]:
             if s:
                 out.append(s)
         elif isinstance(ing, dict):
+            # Prefer display/originalText/note, falling back to structured food.name
             food = ing.get("food")
             food_name = str(food.get("name") or "").strip() if isinstance(food, dict) else str(food or "").strip()
             disp = str(ing.get("display") or ing.get("originalText") or ing.get("note") or "").strip()
@@ -1526,7 +1881,14 @@ def _extract_ingredient_texts(raw_ings: Any) -> list[str]:
 
 
 def _extract_instruction_texts(raw_inst: Any) -> list[str]:
-    """Extract non-empty instruction step strings from a Mealie ``recipeInstructions`` list."""
+    """Extract non-empty instruction step strings from a Mealie ``recipeInstructions`` list.
+
+    Args:
+        raw_inst: List of Mealie instruction step dicts (with ``text``) or strings.
+
+    Returns:
+        List of trimmed, non-empty instruction strings.
+    """
     if not isinstance(raw_inst, list):
         return []
     out: list[str] = []
@@ -1563,10 +1925,23 @@ _COOKED_FOOD_NOT_DRINK_RE = re.compile(
 
 
 def detect_alcohol(title: str, ingredients_text: str = "", tags_text: str = "") -> bool:
-    """Return True if a recipe is an alcoholic beverage/cocktail (excludes cooked entrees/desserts)."""
+    """Return True if a recipe is an alcoholic beverage or cocktail.
+
+    Excludes cooked food dishes that use wine/spirits (e.g. chicken marsala, tiramisu,
+    bourbon glaze) and non-alcoholic mocktail/virgin variants.
+
+    Args:
+        title: Recipe title.
+        ingredients_text: Optional flattened ingredient text for spirit inspection.
+        tags_text: Optional flattened tags text for drink/mocktail context.
+
+    Returns:
+        ``True`` if classified as an alcoholic drink, else ``False``.
+    """
     t = str(title or "").strip()
     if not t:
         return False
+    # Never classify savory entrees, sauces, or baked desserts cooked with alcohol as drinks
     if _COOKED_FOOD_NOT_DRINK_RE.search(t):
         return False
     if _ALCOHOL_TITLE_RE.search(t):
@@ -1574,6 +1949,7 @@ def detect_alcohol(title: str, ingredients_text: str = "", tags_text: str = "") 
         if re.search(r"\b(?:mocktail|non[- ]?alcoholic|virgin|alcohol[- ]?free)\b", f"{t} {tags_text}", re.IGNORECASE):
             return False
         return True
+    # Generic drink/punch titles qualify only when a spirit/sparkling wine appears in ingredients
     if re.search(r"\b(?:drink|beverage|punch|sangria|spritz|cooler|slush)\b", f"{t} {tags_text}", re.IGNORECASE):
         if _ALCOHOL_SPIRIT_ING_RE.search(str(ingredients_text or "")):
             return True
@@ -1705,7 +2081,18 @@ _MEALIE_OVEN_BAKEWARE_NAMES: frozenset[str] = frozenset({
 
 
 def canonicalize_mealie_tool_name(raw_name: Any) -> str:
-    """Normalize duplicate/synonym Mealie tool names into one canonical Title Case name."""
+    """Normalize duplicate or synonym Mealie tool names into one canonical Title Case name.
+
+    Uses ``_MEALIE_TOOL_CANONICAL_NAME`` to collapse synonyms (e.g. ``"baking sheet"`` ->
+    ``"Sheet Pan"``, ``"crockpot"`` -> ``"Slow Cooker"``) while preserving already
+    canonical names.
+
+    Args:
+        raw_name: Raw Mealie tool name string.
+
+    Returns:
+        Canonical Title Case tool name, or ``""`` when input is blank.
+    """
     clean = re.sub(r"\s+", " ", str(raw_name or "").strip())
     if not clean:
         return ""
@@ -1713,9 +2100,24 @@ def canonicalize_mealie_tool_name(raw_name: Any) -> str:
 
 
 def resolve_tool_alternatives(tools: list[str], instructions_text: str = "") -> list[str]:
-    """Deduplicate canonical Mealie tools and collapse 'or'/'alternatively' pairs to the simpler common tool."""
+    """Deduplicate canonical Mealie tools and collapse alternative pairs to the simpler common tool.
+
+    Prevents recipes from requiring redundant/exotic duplicates when a standard tool is
+    also listed (e.g., drops ``Immersion Blender`` when ``Blender`` is present), checks
+    instruction text for explicit ``"or"``/``"alternatively"`` pairings, drops false
+    ``Oven`` matches triggered solely by stovetop ``Dutch oven`` references, and enforces
+    mutual exclusion between ``No-Cook`` and heat appliances.
+
+    Args:
+        tools: Raw or detected Mealie tool names for a recipe.
+        instructions_text: Flattened recipe instruction text for context-aware checks.
+
+    Returns:
+        Deduplicated list of canonical Mealie tool display names.
+    """
     out: list[str] = []
     seen_low: set[str] = set()
+    # Canonicalize and deduplicate incoming tool names while preserving order
     for raw in tools or []:
         canon = canonicalize_mealie_tool_name(raw)
         if canon and canon.lower() not in seen_low:
@@ -1725,9 +2127,25 @@ def resolve_tool_alternatives(tools: list[str], instructions_text: str = "") -> 
     inst = str(instructions_text or "")
 
     def _has(name: str) -> bool:
+        """Return True if canonical tool ``name`` is currently present (case-insensitive).
+
+        Args:
+            name: Canonical tool display name to check.
+
+        Returns:
+            ``True`` when present in ``seen_low``, else ``False``.
+        """
         return name.lower() in seen_low
 
     def _drop(name: str) -> None:
+        """Remove canonical tool ``name`` from ``out`` and ``seen_low`` if present.
+
+        Args:
+            name: Canonical tool display name to drop.
+
+        Returns:
+            ``None``. Mutates enclosing ``out`` list and ``seen_low`` set.
+        """
         nonlocal out
         nl = name.lower()
         if nl in seen_low:
@@ -1817,7 +2235,21 @@ def detect_all_mealie_tools(
     *,
     mealie_tools: list[str] | None = None,
 ) -> list[str]:
-    """Deterministically detect appliances, cookware/bakeware, AND prep/measuring utensils for Mealie."""
+    """Deterministically detect appliances, cookware/bakeware, and prep/measuring utensils for Mealie.
+
+    Scans instructions (plus ingredients for ``Can Opener``, measuring cups/spoons, and
+    knife-prep cues), preserves any existing Mealie tools, resolves alternative tool pairs
+    via ``resolve_tool_alternatives``, and adds ``"No-Cook"`` when instructions exist
+    without any heat appliance.
+
+    Args:
+        instructions_text: Flattened recipe instruction steps.
+        ingredients_text: Optional flattened recipe ingredient lines.
+        mealie_tools: Optional existing Mealie tool names to merge with detected tools.
+
+    Returns:
+        Deduplicated list of canonical Mealie tool display names.
+    """
     inst_str = str(instructions_text or "").strip()
     ing_str = str(ingredients_text or "").strip()
     # Strip 'Dutch oven' only when testing Oven pattern, while keeping full instructions for Stovetop/Dutch Oven
@@ -1826,11 +2258,20 @@ def detect_all_mealie_tools(
     seen_low: set[str] = set()
 
     def _add(name: str) -> None:
+        """Canonicalize and append a detected tool name if not already recorded.
+
+        Args:
+            name: Raw or canonical tool name to record.
+
+        Returns:
+            ``None``. Mutates enclosing ``found`` list and ``seen_low`` set.
+        """
         clean = canonicalize_mealie_tool_name(name)
         if clean and clean.lower() not in seen_low:
             seen_low.add(clean.lower())
             found.append(clean)
 
+    # Seed with existing Mealie tools so manual curation is preserved
     for existing_t in mealie_tools or []:
         _add(existing_t)
 
@@ -1852,6 +2293,7 @@ def detect_all_mealie_tools(
         _add("Cutting Board")
         _add("Chef's Knife")
 
+    # Collapse redundant/alternative tools and tag No-Cook if no heat appliance is required
     found = resolve_tool_alternatives(found, inst_str)
     if not any(t in _MEALIE_HEAT_TOOL_NAMES for t in found) and inst_str:
         _add("No-Cook")
@@ -1859,7 +2301,23 @@ def detect_all_mealie_tools(
 
 
 def build_deterministic_mealie_enrichment(raw_rec: dict[str, Any]) -> dict[str, list[str]]:
-    """Build canonical Mealie ``categories``, ``tags``, and ``tools`` from a raw Mealie recipe."""
+    """Build canonical Mealie ``categories``, ``tags``, and ``tools`` from a raw Mealie recipe.
+
+    Enforces Mealie taxonomy conventions:
+    - Categories use the meant-for meal categories (``MEALIE_MEANT_FOR_CATEGORIES``);
+      salads and soups map to ``Lunch`` (plus ``Dinner`` for soups and meat salads) while
+      retaining ``Salad``/``Soup`` as Mealie tags.
+    - Alcoholic beverages receive ``["Drink", "Alcohol"]``.
+    - Tags mirror categories plus ``Salad``/``Soup``, canonical diet tags, and protein tags.
+    - Tools are derived deterministically via ``detect_all_mealie_tools``.
+
+    Args:
+        raw_rec: Raw Mealie v3 recipe dictionary.
+
+    Returns:
+        Dict with keys ``categories``, ``tags``, and ``tools``, each a ``list[str]`` of
+        canonical Mealie organizer display names.
+    """
     name = str(raw_rec.get("name") or "").strip()
     desc = str(raw_rec.get("description") or "").strip()
     org_url = str(raw_rec.get("orgURL") or "").strip()
@@ -1872,11 +2330,13 @@ def build_deterministic_mealie_enrichment(raw_rec: dict[str, Any]) -> dict[str, 
     ing_str = " ".join(ing_texts)
     inst_str = " ".join(inst_texts)
 
+    # Run pure classifiers across title, ingredients, tags, categories, and source domain
     proteins = detect_proteins(name, ingredients_text=ing_str, tags_text=" ".join([desc, *existing_tags, *existing_cats]), has_ingredients=bool(ing_texts))
     courses = detect_courses(name, description=desc, categories=existing_cats, tags=existing_tags, proteins=proteins, ingredients_count=len(ing_texts))
     diets = detect_diets(name, description=desc, categories=existing_cats, tags=existing_tags, org_url=org_url)
     is_alc = detect_alcohol(name, ing_str, " ".join(existing_tags))
 
+    # Build meant-for categories strictly aligned to MEALIE_MEANT_FOR_CATEGORIES
     categories: list[str] = []
     if is_alc:
         categories = ["Drink", "Alcohol"]
@@ -1897,6 +2357,7 @@ def build_deterministic_mealie_enrichment(raw_rec: dict[str, Any]) -> dict[str, 
         if not categories:
             categories = ["Dinner"] if any(p in MEAT_PROTEIN_IDS for p in proteins) else ["Side"]
 
+    # Assemble canonical tags: categories + Salad/Soup style tags + diets + proteins
     tags: list[str] = list(categories)
     if "salad" in courses and "Salad" not in tags:
         tags.append("Salad")
@@ -1916,16 +2377,26 @@ def build_deterministic_mealie_enrichment(raw_rec: dict[str, Any]) -> dict[str, 
 
 
 def recipe_needs_mealie_enrichment(raw_rec: dict[str, Any]) -> bool:
-    """Return True if a Mealie recipe lacks canonical meant-for categories, tools, or Downshiftology Gluten-Free tag."""
+    """Return True if a Mealie recipe lacks canonical categories, tools, or the Downshiftology Gluten-Free tag.
+
+    Args:
+        raw_rec: Raw Mealie recipe summary or detail dict.
+
+    Returns:
+        ``True`` if enrichment should run on ``raw_rec``, else ``False``.
+    """
     if not isinstance(raw_rec, dict) or not raw_rec.get("slug"):
         return False
+    # Check 1: at least one canonical meant-for category
     cats = {c.strip().lower() for c in _extract_names(raw_rec.get("recipeCategory") or raw_rec.get("categories"))}
     has_canonical_cat = any(c in MEALIE_CATEGORY_TO_COURSE_ID for c in cats)
     if not has_canonical_cat:
         return True
+    # Check 2: non-empty Mealie tools list
     tools = _extract_names(raw_rec.get("tools"))
     if not tools:
         return True
+    # Check 3: Downshiftology source recipes must carry the Gluten-Free tag in Mealie
     domain, _ = extract_source_domain(raw_rec.get("orgURL") or "")
     if domain == "downshiftology.com":
         tags = {t.strip().lower() for t in _extract_names(raw_rec.get("tags"))}
@@ -1940,7 +2411,15 @@ def recipe_needs_mealie_enrichment(raw_rec: dict[str, Any]) -> bool:
 
 
 def build_meals_image_url(recipe_id: Any, image_field: Any) -> str:
-    """Build Home Hub proxy URL for a Mealie recipe photo."""
+    """Build the Home Hub proxy URL for a Mealie recipe photo.
+
+    Args:
+        recipe_id: Mealie recipe UUID string.
+        image_field: Raw ``image`` field value from Mealie (empty/sentinel values yield ``""``).
+
+    Returns:
+        Relative Home Hub image proxy URL string, or ``""`` if the recipe has no image.
+    """
     rid = str(recipe_id or "").strip()
     if not rid:
         return ""
@@ -1951,7 +2430,17 @@ def build_meals_image_url(recipe_id: Any, image_field: Any) -> str:
 
 
 def normalize_mealie_timestamp(raw: Any) -> str:
-    """Normalize Mealie ISO-8601 timestamps so summary ('+00:00') and detail ('Z') match identically."""
+    """Normalize Mealie ISO-8601 timestamps into canonical UTC ``YYYY-MM-DDTHH:MM:SSZ``.
+
+    Ensures Mealie summary endpoints (``+00:00``) and detail endpoints (``Z``) compare
+    identically during incremental cache-sync checks.
+
+    Args:
+        raw: Raw ISO-8601 timestamp string from Mealie.
+
+    Returns:
+        UTC timestamp string ending in ``Z``, or ``""`` for empty input.
+    """
     s = str(raw or "").strip()
     if not s:
         return ""
@@ -1970,7 +2459,26 @@ def build_indexed_recipe(
     *,
     existing: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Build a compact, richly classified Recipe Book index entry from a Mealie recipe summary or detail."""
+    """Build a compact, richly classified Recipe Book index entry from a Mealie summary or detail payload.
+
+    Follows the Mealie-first rule across all 4 filter taxonomies (tools, proteins, courses,
+    diets), falling back to local text heuristics only when Mealie has not populated a
+    group yet. When refreshing from a summary payload while full detail is already cached
+    in ``existing``, preserves cached ingredient lines while still honoring freshly updated
+    Mealie categories, tags, and tools.
+
+    Args:
+        raw: Raw Mealie recipe summary or detail dict.
+        existing: Optional previously indexed recipe dict for incremental merge.
+
+    Returns:
+        Normalized cookbook index dict containing keys: ``id``, ``slug``, ``name``,
+        ``description``, ``rating``, ``totalTime``, ``prepTime``, ``cookTime``,
+        ``total_minutes``, ``recipeServings``, ``tags``, ``categories``, ``mealie_tools``,
+        ``tools``, ``proteins``, ``courses``, ``diets``, ``orgURL``, ``source_domain``,
+        ``source_name``, ``image_url``, ``ingredient_lines``, ``ingredients_count``,
+        ``instructions_count``, ``has_detail``, ``updated_at``, and ``created_at``.
+    """
     rid = str(raw.get("id") or (existing or {}).get("id") or "").strip()
     slug = str(raw.get("slug") or (existing or {}).get("slug") or "").strip()
     name = str(raw.get("name") or (existing or {}).get("name") or slug or "Untitled Recipe").strip()
@@ -1983,6 +2491,7 @@ def build_indexed_recipe(
         raw.get("createdAt") or raw.get("dateAdded") or (existing or {}).get("created_at") or ""
     )
 
+    # Prefer freshly provided organizer lists from raw; otherwise retain cached values
     tags = _extract_names(raw.get("tags")) if "tags" in raw else list((existing or {}).get("tags") or [])
     categories = (
         _extract_names(raw.get("recipeCategory") or raw.get("categories"))
@@ -1991,7 +2500,7 @@ def build_indexed_recipe(
     )
     mealie_tools = _extract_names(raw.get("tools")) if "tools" in raw else list((existing or {}).get("mealie_tools") or [])
 
-    # Servings
+    # Parse servings from numeric recipeServings first, then extract leading number from recipeYield
     servings_raw = raw.get("recipeServings")
     servings_out: int | float | None = None
     if isinstance(servings_raw, (int, float)) and not isinstance(servings_raw, bool) and servings_raw > 0:
@@ -2009,6 +2518,7 @@ def build_indexed_recipe(
     if servings_out is None and existing:
         servings_out = existing.get("recipeServings")
 
+    # Parse prep/cook/total times from Mealie v3 *TimeSeconds or legacy strings, summing prep+cook if total missing
     raw_prep_str = str(raw.get("prepTime") or "").strip()
     raw_cook_str = str(raw.get("cookTime") or raw.get("performTime") or "").strip()
     raw_total_str = str(raw.get("totalTime") or "").strip()
@@ -2038,6 +2548,7 @@ def build_indexed_recipe(
     cook_time = format_minutes_label(cook_mins) or raw_cook_str or str((existing or {}).get("cookTime") or "").strip()
     total_time = format_minutes_label(total_mins) or raw_total_str or str((existing or {}).get("totalTime") or "").strip()
 
+    # Determine whether this payload includes full ingredient/instruction arrays or is a lightweight summary
     has_detail_in_raw = ("recipeIngredient" in raw and isinstance(raw.get("recipeIngredient"), list)) or (
         "recipeInstructions" in raw and isinstance(raw.get("recipeInstructions"), list)
     )
@@ -2223,7 +2734,14 @@ def build_indexed_recipe(
 # ---------------------------------------------------------------------------
 
 def _parse_filter_list(raw: Any) -> list[str]:
-    """Normalize a comma-separated string or iterable of filter IDs into lowercase tokens."""
+    """Normalize a comma-separated string or iterable of filter IDs into lowercase tokens.
+
+    Args:
+        raw: Comma-delimited string or list/tuple/set of filter identifiers.
+
+    Returns:
+        List of trimmed lowercase non-empty filter tokens.
+    """
     if not raw:
         return []
     if isinstance(raw, str):
@@ -2251,10 +2769,33 @@ def filter_and_sort_recipes(
     favorite_ids: set[str] | None = None,
     sort: str = "name",
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, int]]]:
-    """Filter and sort indexed recipes with multi-token search and live facet counts.
+    """Filter and sort indexed recipes with tiered multi-token search and cross-filtered facets.
 
-    Returns ``(matched_recipes, facets)`` where ``facets`` maps each dimension
-    (``tools``, ``proteins``, ``courses``, ``diets``, ``sources``, ``quick``) to ``{id: count}``.
+    Applies base criteria (favorites, source domain, max minutes, multi-token search with
+    4-tier relevance ranking) first, then computes cross-filtered facet counts so each
+    filter dimension reflects all other active selections, and sorts matched recipes.
+
+    Args:
+        recipes: List of indexed cookbook recipe dicts.
+        q: Optional whitespace-tokenized search query (all tokens must match).
+        tools: Required tool IDs (CSV string or iterable).
+        exclude_tools: Excluded tool IDs (CSV string or iterable).
+        tools_mode: ``"all"`` (AND) or ``"any"`` (OR) matching for ``tools``.
+        on_hand_only: When ``True``, restrict to recipes whose tools are all in ``on_hand_tool_ids``.
+        on_hand_tool_ids: Set of household on-hand Mealie tool IDs.
+        proteins: Protein filter IDs (OR-matched).
+        courses: Course filter IDs (OR-matched).
+        diets: Diet filter IDs (AND-matched).
+        max_minutes: Optional positive integer ceiling on ``total_minutes``.
+        source: Optional exact ``source_domain`` filter.
+        favorites_only: When ``True``, restrict to favorite recipes.
+        favorite_ids: Optional set of favorite recipe IDs or slugs.
+        sort: Sort mode (``"name"``, ``"quickest"``, ``"newest"``, ``"favorites"``, ``"rating"``).
+
+    Returns:
+        Tuple ``(matched_recipes, facets)`` where ``matched_recipes`` contains shallow
+        recipe copies with ``is_favorite`` set and ``facets`` maps ``tools``, ``proteins``,
+        ``courses``, ``diets``, ``sources``, and ``quick`` to ``{id: count}`` dicts.
     """
     favs = favorite_ids or set()
     req_tools = _parse_filter_list(tools)
@@ -2266,6 +2807,7 @@ def filter_and_sort_recipes(
     src_f = str(source or "").strip().lower()
     t_mode = "any" if str(tools_mode or "all").strip().lower() == "any" else "all"
 
+    # Coerce optional max_minutes into a positive integer ceiling
     max_m: int | None = None
     if max_minutes is not None and str(max_minutes).strip() != "":
         try:
@@ -2380,6 +2922,7 @@ def filter_and_sort_recipes(
                 facets["sources"][sdom] = facets["sources"].get(sdom, 0) + 1
             matched.append((tier, rec))
 
+    # Apply requested sort mode while keeping search relevance tiers primary when q is active
     sort_key = str(sort or "name").strip().lower()
     if sort_key == "quickest":
         matched.sort(
@@ -2806,7 +3349,14 @@ _CONFLICT_PAIRS: tuple[tuple[frozenset[str], frozenset[str]], ...] = (
 
 
 def _singularize_token(tok: str) -> str:
-    """Singularize a lowercase food token using an explicit irregular map plus safe suffix rules."""
+    """Singularize a lowercase food token using an explicit irregular map plus safe suffix rules.
+
+    Args:
+        tok: Lowercase alphanumeric token.
+
+    Returns:
+        Singularized token string (preserving words ending in ``ss``, ``us``, ``is``).
+    """
     if tok in _SINGULAR_MAP:
         return _SINGULAR_MAP[tok]
     if len(tok) > 4 and tok.endswith("ies"):
@@ -2817,7 +3367,15 @@ def _singularize_token(tok: str) -> str:
 
 
 def _tokenize_food_text(text: str) -> list[str]:
-    """Tokenize food/product text into deduplicated, stop-word-filtered singular tokens."""
+    """Tokenize food or Walmart product text into deduplicated, stop-word-filtered singular tokens.
+
+    Args:
+        text: Raw or pre-cleaned ingredient or product title string.
+
+    Returns:
+        Order-preserving list of lowercase singular tokens (length >= 2, non-numeric,
+        excluding ``_STOP_TOKENS``).
+    """
     cleaned = re.sub(r"[^a-z0-9\s]+", " ", str(text or "").lower())
     out: list[str] = []
     for raw in cleaned.split():
@@ -2832,7 +3390,19 @@ def _tokenize_food_text(text: str) -> list[str]:
 
 
 def normalize_ingredient_for_walmart(raw_name: Any) -> str:
-    """Normalize a recipe ingredient string into a clean grocery matching key."""
+    """Normalize a recipe ingredient string into a clean grocery matching key.
+
+    Strips HTML entities, parentheticals, trailing comma prep notes, leading quantities
+    and units, and generic prep adjectives while shielding meaningful product forms
+    (e.g., ``ground beef``, ``diced tomatoes``, ``crushed red pepper``) via temporary
+    sentinels, then maps common culinary aliases through ``_ING_SYNONYM_MAP``.
+
+    Args:
+        raw_name: Raw recipe ingredient text or food name.
+
+    Returns:
+        Canonical lowercase grocery key string, or ``""`` when blank.
+    """
     s = html.unescape(str(raw_name or "")).strip()
     if not s:
         return ""
@@ -2875,7 +3445,14 @@ def normalize_ingredient_for_walmart(raw_name: Any) -> str:
 
 
 def is_skip_walmart_ingredient(norm_name: str) -> bool:
-    """Return True for tap water / ice ingredients that shouldn't be added to a Walmart cart."""
+    """Return True for non-purchasable pantry/tap items (water, ice, generic garnish) skipped from Walmart carts.
+
+    Args:
+        norm_name: Normalized ingredient key from ``normalize_ingredient_for_walmart``.
+
+    Returns:
+        ``True`` if empty or in ``_SKIP_WALMART_INGREDIENTS``, else ``False``.
+    """
     s = str(norm_name or "").strip().lower()
     if not s:
         return True
@@ -2883,7 +3460,17 @@ def is_skip_walmart_ingredient(norm_name: str) -> bool:
 
 
 def is_edible_walmart_candidate(entry: dict[str, Any]) -> bool:
-    """Return True if a Shopping Hub catalog entry is a valid edible Walmart product with us_item_id."""
+    """Return True if a Shopping Hub catalog entry is a valid edible Walmart product with ``us_item_id``.
+
+    Filters out non-food aisles (``_NON_FOOD_AISLES``) and household/personal-care items
+    matching ``_NON_FOOD_PRODUCT_RE`` (such as water-softener salt or aluminum foil).
+
+    Args:
+        entry: Raw Shopping Hub purchase-history item dict.
+
+    Returns:
+        ``True`` if eligible for recipe ingredient alignment, else ``False``.
+    """
     if not isinstance(entry, dict):
         return False
     uid = re.sub(r"\D+", "", str(entry.get("us_item_id") or entry.get("usItemId") or ""))
@@ -2901,13 +3488,29 @@ def is_edible_walmart_candidate(entry: dict[str, Any]) -> bool:
 
 
 def _build_catalog_entry(raw: dict[str, Any], *, source: str = "catalog") -> dict[str, Any] | None:
-    """Convert a single edible Walmart item dict into a pre-tokenized catalog candidate."""
+    """Convert a single edible Walmart item dict into a pre-tokenized catalog candidate.
+
+    Strips brand prefixes, negative claims (e.g., ``"No Salt Added"``), marketing filler,
+    and pack-size quantities before tokenizing ``core_text``/``tokens``, while retaining
+    unstripped ``raw_tokens`` for conflict-pair safety checks.
+
+    Args:
+        raw: Raw Shopping Hub history item or verified staple dict.
+        source: Origin label (``"catalog"`` for household history or ``"staple"`` for curated staples).
+
+    Returns:
+        Pre-tokenized candidate dict with keys ``us_item_id``, ``name``, ``brand``, ``aisle``,
+        ``price``, ``image_url``, ``is_staple``, ``count``, ``is_gf``, ``is_ready_trap``,
+        ``is_chip_trap``, ``is_snack_trap``, ``source``, ``core_text``, ``tokens``,
+        ``raw_tokens``, and ``product_url``; or ``None`` if invalid/empty.
+    """
     uid = re.sub(r"\D+", "", str(raw.get("us_item_id") or raw.get("usItemId") or ""))
     if not (5 <= len(uid) <= 15):
         return None
 
     name = re.sub(r"\s+", " ", html.unescape(str(raw.get("name") or "")).replace("\xa0", " ")).strip()
     brand = str(raw.get("brand") or "").strip()
+    # Extract Walmart-specific price from store_prices when present, falling back to top-level price
     sp = raw.get("store_prices") if isinstance(raw.get("store_prices"), dict) else {}
     wm_sp = sp.get("walmart")
     wm_price_raw = (wm_sp.get("price") if isinstance(wm_sp, dict) else wm_sp) or raw.get("price")
@@ -2930,6 +3533,7 @@ def _build_catalog_entry(raw: dict[str, Any], *, source: str = "catalog") -> dic
     if not tokens:
         return None
 
+    # Precompute gluten-free status and ready-meal/snack trap flags for fast matching
     claims = [str(c).lower() for c in (raw.get("nutrient_claims") or [])]
     is_gf = bool(raw.get("is_gf")) or any("gluten" in c for c in claims) or bool(re.search(r"\bgluten[- ]?free\b", name, re.IGNORECASE))
     is_ready_trap = bool(_READY_MEAL_TRAP_RE.search(name))
@@ -2961,10 +3565,24 @@ def build_walmart_catalog_index(
     *,
     include_staples: bool = False,
 ) -> list[dict[str, Any]]:
-    """Build a pre-tokenized list of edible Walmart products from Shopping Hub history (+ optional verified staples)."""
+    """Build a deduplicated, pre-tokenized list of edible Walmart products for ingredient alignment.
+
+    Household Shopping Hub history entries are indexed first (``source="catalog"``) and
+    take deduplication precedence by ``us_item_id`` over optional ``WALMART_GROCERY_STAPLES``
+    entries (``source="staple"``).
+
+    Args:
+        history_map: Mapping of item keys to Shopping Hub history item dicts.
+        include_staples: When ``True``, append curated ``WALMART_GROCERY_STAPLES`` items not
+            already present in ``history_map``.
+
+    Returns:
+        List of pre-tokenized catalog candidate dicts from ``_build_catalog_entry``.
+    """
     catalog: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
 
+    # Pass 1: household Shopping Hub catalog items (higher priority than generic staples)
     if isinstance(history_map, dict):
         for _key, raw in history_map.items():
             if not is_edible_walmart_candidate(raw):
@@ -2977,6 +3595,7 @@ def build_walmart_catalog_index(
                 seen_ids.add(uid)
                 catalog.append(entry)
 
+    # Pass 2: optional curated Walmart grocery staples for items not yet purchased in history
     if include_staples:
         for raw_st in WALMART_GROCERY_STAPLES:
             uid = re.sub(r"\D+", "", str(raw_st.get("us_item_id") or ""))
@@ -2991,7 +3610,17 @@ def build_walmart_catalog_index(
 
 
 def build_walmart_cart_url(entries: list[dict[str, Any]]) -> str:
-    """Build canonical Walmart Express Cart URL (https://www.walmart.com/sc/cart/addToCart?items=...)."""
+    """Build a canonical Walmart Express Cart deep link from item entries.
+
+    Encodes each entry's numeric ``us_item_id`` (with ``|<qty>`` suffix when ``qty > 1``,
+    clamped to ``1..99``) into ``https://www.walmart.com/sc/cart/addToCart?items=...``.
+
+    Args:
+        entries: List of dicts containing ``us_item_id`` (or ``usItemId``) and optional ``qty``.
+
+    Returns:
+        Walmart Express Cart URL string, or ``""`` if no valid item IDs were supplied.
+    """
     parts: list[str] = []
     for e in entries:
         if not isinstance(e, dict):
@@ -2999,6 +3628,7 @@ def build_walmart_cart_url(entries: list[dict[str, Any]]) -> str:
         uid = re.sub(r"\D+", "", str(e.get("us_item_id") or e.get("usItemId") or ""))
         if not uid:
             continue
+        # Clamp quantity safely to Walmart's 1..99 cart bounds
         try:
             q = max(1, min(99, int(e.get("qty") or 1)))
         except (TypeError, ValueError):
@@ -3009,7 +3639,19 @@ def build_walmart_cart_url(entries: list[dict[str, Any]]) -> str:
 
 
 def estimate_walmart_purchase_qty(ing_qty: Any, wm_product_name: str = "") -> int:
-    """Estimate integer Walmart package quantity from a recipe ingredient qty string."""
+    """Estimate integer Walmart package quantity from a recipe ingredient quantity string.
+
+    Maps small culinary measures (tsp/tbsp/cup/clove/pinch) to ``1`` package, rounds up
+    explicit container counts (cans/jars/bags/boxes, capped at 12), and scales pound
+    quantities only when ``wm_product_name`` explicitly denotes a ``1 lb`` pack (capped at 10).
+
+    Args:
+        ing_qty: Parsed ingredient quantity string (e.g. ``"2 cans"``, ``"1.5 lbs"``).
+        wm_product_name: Matched Walmart product title for pack-weight inspection.
+
+    Returns:
+        Positive integer package count (at least ``1``).
+    """
     s = str(ing_qty or "").strip().lower()
     if not s:
         return 1
@@ -3044,7 +3686,28 @@ def match_ingredient_to_walmart(
     overrides: dict[str, dict[str, Any]] | None = None,
     min_score: float = 0.72,
 ) -> dict[str, Any] | None:
-    """Match a single recipe ingredient to its best Walmart catalog item (or persisted override)."""
+    """Match a single recipe ingredient to its best Walmart catalog item or persisted override.
+
+    Matching pipeline:
+    1. Return ``None`` immediately for empty or skipped items (water/ice/garnish).
+    2. Check persisted user ``overrides`` (by normalized key, then token-joined key) and
+       return a ``confidence=1.0`` ``match_source="pinned"`` match if present.
+    3. Score every ``wm_catalog`` candidate using recall (100% required for 1-2 tokens,
+       >= 66% for 3+ tokens), precision, contiguous phrase bonus, ready-meal/chip traps,
+       ``_CONFLICT_PAIRS`` checked against unstripped ``raw_tokens``, and household/meat/GF
+       tie-breakers.
+
+    Args:
+        raw_name: Raw recipe ingredient text or food name.
+        wm_catalog: Pre-tokenized Walmart candidate list from ``build_walmart_catalog_index``.
+        overrides: Optional persisted user pin map ``{walmart_key: product_dict}``.
+        min_score: Minimum composite score required to accept an automatic match.
+
+    Returns:
+        Match dict with keys ``us_item_id``, ``name``, ``brand``, ``price``, ``image_url``,
+        ``confidence``, ``match_source`` (``"pinned"``, ``"auto"``, or ``"staple"``), and
+        ``product_url``; or ``None`` if no candidate meets ``min_score``.
+    """
     norm = normalize_ingredient_for_walmart(raw_name)
     if not norm or is_skip_walmart_ingredient(norm):
         return None
@@ -3085,6 +3748,7 @@ def match_ingredient_to_walmart(
     best_item: dict[str, Any] | None = None
 
     for cand in wm_catalog:
+        # Skip prepared meals/snacks unless the ingredient explicitly asks for them
         if cand.get("is_ready_trap") and not ing_wants_ready:
             continue
         if cand.get("is_chip_trap") and not ing_wants_chip:
@@ -3161,7 +3825,19 @@ def align_ingredients_to_walmart(
     *,
     overrides: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Enrich parsed ingredient dicts with aligned Walmart items and aggregate summary stats."""
+    """Enrich parsed ingredient dicts with aligned Walmart items and aggregate summary stats.
+
+    Args:
+        ingredients: List of parsed ingredient dicts containing ``name``/``raw`` and optional ``qty``.
+        wm_catalog: Pre-tokenized Walmart candidate list from ``build_walmart_catalog_index``.
+        overrides: Optional persisted user pin map ``{walmart_key: product_dict}``.
+
+    Returns:
+        Tuple ``(enriched_ingredients, summary)`` where each enriched dict gains
+        ``walmart_key``, ``skip_walmart``, ``walmart``, and ``walmart_qty`` (plus backfilled
+        ``price``), and ``summary`` contains ``total``, ``buyable``, ``matched``,
+        ``unmatched``, ``skipped``, ``pct``, and ``est_total``.
+    """
     enriched: list[dict[str, Any]] = []
     matched_cnt = 0
     unmatched_cnt = 0
@@ -3188,6 +3864,7 @@ def align_ingredients_to_walmart(
                 wqty = estimate_walmart_purchase_qty(row.get("qty"), wm.get("name", ""))
                 row["walmart_qty"] = wqty
                 matched_cnt += 1
+                # Accumulate estimated cart cost and backfill missing unit price on the row
                 if wm.get("price"):
                     est_total += float(wm["price"]) * wqty
                 if not row.get("price") and wm.get("price"):
@@ -3216,7 +3893,18 @@ def compute_recipe_walmart_stats(
     *,
     overrides: dict[str, dict[str, Any]] | None = None,
 ) -> tuple[int, int, int]:
-    """Return (matched_count, buyable_count, pct) for a recipe's ingredient_lines."""
+    """Compute Walmart ingredient alignment coverage for a recipe's ``ingredient_lines``.
+
+    Deduplicates normalized ingredient keys per recipe and skips water/ice/garnish entries.
+
+    Args:
+        ingredient_lines: List of ingredient text lines from an indexed recipe.
+        wm_catalog: Pre-tokenized Walmart catalog list.
+        overrides: Optional persisted user override map.
+
+    Returns:
+        Tuple ``(matched_count, buyable_count, pct)`` where ``pct`` is an integer ``0..100``.
+    """
     matched = 0
     buyable = 0
     seen_keys: set[str] = set()
@@ -3251,13 +3939,25 @@ _WM_CHALLENGE_RE = re.compile(
 
 
 def parse_walmart_product_url(raw_input: Any) -> dict[str, str]:
-    """Extract ``us_item_id``, canonical ``product_url``, and slug-derived ``slug_name`` from a Walmart link or ID."""
+    """Extract ``us_item_id``, canonical ``product_url``, and slug-derived ``slug_name`` from a Walmart link or ID.
+
+    Handles ``/ip/<slug>/<id>``, ``/ip/<id>``, query parameters (``usItemId``/``itemId``/``id``),
+    and bare 5-15 digit IDs. Restores hyphen-encoded decimal pack sizes in URL slugs
+    (e.g., ``14-5-oz`` -> ``14.5 oz``).
+
+    Args:
+        raw_input: Raw Walmart product URL or numeric item ID string.
+
+    Returns:
+        Dict with keys ``us_item_id``, ``slug_name``, ``product_url``, and ``raw_url``.
+    """
     raw = str(raw_input or "").strip()
     if not raw:
         return {"us_item_id": "", "slug_name": "", "product_url": "", "raw_url": ""}
 
     uid = ""
     raw_slug = ""
+    # Priority 1: canonical /ip/[<slug>/]<id> path pattern
     m = _WM_IP_SLUG_RE.search(raw)
     if m:
         uid = m.group("id") or ""
@@ -3274,6 +3974,7 @@ def parse_walmart_product_url(raw_input: Any) -> dict[str, str]:
             elif not raw.startswith(("http://", "https://")) and 5 <= len(digits) <= 15:
                 uid = digits
 
+    # Decode human-readable product title hint from the URL slug (skipping generic placeholders)
     slug_name = ""
     if raw_slug and raw_slug.lower() not in ("seort", "product", "item"):
         decoded = url_unquote(raw_slug)
@@ -3295,9 +3996,18 @@ def parse_walmart_product_url(raw_input: Any) -> dict[str, str]:
 
 
 class _WalmartHtmlParser(HTMLParser):
-    """Linear-time HTML parser for Walmart JSON-LD, __NEXT_DATA__, and OpenGraph tags."""
+    """Linear-time HTML parser for Walmart JSON-LD, ``__NEXT_DATA__``, and OpenGraph tags.
+
+    Avoids backtracking regexes over large HTML pages by streaming ``<script>`` bodies
+    and ``<meta property="og:*">`` attributes in a single pass.
+    """
 
     def __init__(self) -> None:
+        """Initialize parser buffers and extracted metadata attributes.
+
+        Returns:
+            ``None``.
+        """
         super().__init__(convert_charrefs=False)
         self.ld_json_blocks: list[str] = []
         self.next_data_block: str = ""
@@ -3307,6 +4017,15 @@ class _WalmartHtmlParser(HTMLParser):
         self._script_buf: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        """Capture JSON-LD/``__NEXT_DATA__`` script start tags and OpenGraph meta tags.
+
+        Args:
+            tag: Lowercase or mixed-case HTML tag name.
+            attrs: List of ``(attr_name, attr_value)`` pairs from the start tag.
+
+        Returns:
+            ``None``.
+        """
         t = tag.lower()
         if t == "script":
             attr_map = {k.lower(): (v or "") for k, v in attrs}
@@ -3326,6 +4045,14 @@ class _WalmartHtmlParser(HTMLParser):
                 self.og_image = content
 
     def handle_endtag(self, tag: str) -> None:
+        """Flush buffered script text when closing a tracked ``<script>`` block.
+
+        Args:
+            tag: Closing HTML tag name.
+
+        Returns:
+            ``None``.
+        """
         if tag.lower() == "script" and self._script_kind:
             raw = "".join(self._script_buf)
             if self._script_kind == "ld":
@@ -3336,6 +4063,14 @@ class _WalmartHtmlParser(HTMLParser):
             self._script_buf = []
 
     def handle_data(self, data: str) -> None:
+        """Accumulate text chunks while inside a tracked JSON-LD or ``__NEXT_DATA__`` script.
+
+        Args:
+            data: Raw character data slice emitted by ``HTMLParser``.
+
+        Returns:
+            ``None``.
+        """
         if self._script_kind:
             self._script_buf.append(data)
 
@@ -3343,7 +4078,21 @@ class _WalmartHtmlParser(HTMLParser):
 def extract_walmart_html_metadata(html_text: Any, us_item_id: str = "") -> dict[str, Any]:
     """Purely extract product ``name``, ``brand``, ``price``, and ``image_url`` from a Walmart HTML page.
 
-    Returns an empty dict immediately if the page is empty or an anti-bot/challenge page.
+    Checks three structured sources in descending fidelity order:
+    1. Schema.org ``application/ld+json`` Product blocks.
+    2. Next.js ``__NEXT_DATA__`` initial product payload.
+    3. OpenGraph ``og:title`` / ``og:image`` fallback tags.
+
+    Returns an empty dict immediately if the page is empty or triggers ``_WM_CHALLENGE_RE``
+    (anti-bot / PerimeterX challenge pages).
+
+    Args:
+        html_text: Raw HTML document string.
+        us_item_id: Optional Walmart item ID echoed back in the returned metadata dict.
+
+    Returns:
+        Dict with keys ``us_item_id``, ``name``, ``brand``, ``price``, and ``image_url``,
+        or ``{}`` if no valid metadata was extracted.
     """
     text = str(html_text or "")
     if not text or _WM_CHALLENGE_RE.search(text[:6000]):
@@ -3422,7 +4171,7 @@ def extract_walmart_html_metadata(html_text: Any, us_item_id: str = "") -> dict[
         except Exception:
             pass
 
-    # 3. OpenGraph meta tag fallback
+    # 3. OpenGraph meta tag fallback (strip trailing " - Walmart.com" / " | Walmart.com" branding)
     if not name and parser.og_title:
         og_t = html.unescape(parser.og_title).strip()
         if og_t.lower().endswith("walmart.com"):
@@ -3452,13 +4201,32 @@ def aggregate_missing_walmart_ingredients(
     overrides: dict[str, dict[str, Any]] | None = None,
     q: str = "",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Aggregate all unmatched Walmart ingredients across the cookbook, sorted most-to-least recipes missing."""
+    """Aggregate all unmatched Walmart ingredients across the cookbook, sorted by impact.
+
+    Caches per-key matching results across recipes for speed, counts each normalized
+    ingredient key once per recipe, tracks the most common raw wording and up to 5 sample
+    recipes per missing key, optionally filters by search tokens ``q``, and ranks by
+    descending ``recipe_count`` then alphabetical ``walmart_key``.
+
+    Args:
+        recipes: List of indexed cookbook recipe dicts containing ``ingredient_lines``.
+        wm_catalog: Pre-tokenized Walmart catalog list.
+        overrides: Optional persisted user pin map ``{walmart_key: product_dict}``.
+        q: Optional whitespace-tokenized search filter over missing keys/samples.
+
+    Returns:
+        Tuple ``(missing_items, summary)`` where each item dict contains ``walmart_key``,
+        ``recipe_count``, ``sample_raw``, ``sample_recipes``, and ``walmart_search_url``,
+        and ``summary`` contains ``recipes_total``, ``unique_missing``, ``filtered_count``,
+        ``matched_occurrences``, ``missing_occurrences``, ``overall_pct``, and ``overrides_count``.
+    """
     missing_map: dict[str, dict[str, Any]] = {}
     match_cache: dict[str, bool] = {}
     matched_occurrences = 0
     missing_occurrences = 0
     recipes_total = 0
 
+    # Scan every recipe's unique normalized ingredients and bucket unmatched keys
     for rec in recipes or []:
         if not isinstance(rec, dict):
             continue
@@ -3476,6 +4244,7 @@ def aggregate_missing_walmart_ingredients(
                 continue
             seen_in_rec.add(nk)
 
+            # Memoize catalog matching per normalized key across the cookbook
             if nk not in match_cache:
                 match_cache[nk] = match_ingredient_to_walmart(nk, wm_catalog, overrides=overrides) is not None
 
@@ -3500,6 +4269,7 @@ def aggregate_missing_walmart_ingredients(
             if rec_name and len(bucket["sample_recipes"]) < 5:
                 bucket["sample_recipes"].append({"name": rec_name, "slug": rec_slug})
 
+    # Project buckets into UI rows, apply optional multi-token search filter, and sort by frequency
     q_toks = [t for t in str(q or "").strip().lower().split() if t]
     items: list[dict[str, Any]] = []
     for nk, b in missing_map.items():
@@ -3570,16 +4340,33 @@ _WPRM_MULTI_TITLE_RE = re.compile(
 
 
 def _clean_wprm_html_text(raw: str) -> str:
-    """Strip inline HTML tags, WPRM checkbox/bullet prefixes, and extra whitespace from a card line."""
+    """Strip inline HTML tags, WPRM checkbox/bullet prefixes, and extra whitespace from a card line.
+
+    Args:
+        raw: Raw inner text accumulated from a WPRM HTML element.
+
+    Returns:
+        Cleaned, single-spaced text string with leading checkbox/bullet glyphs removed.
+    """
     s = html.unescape(re.sub(r"<[^>]+>", " ", str(raw or "")))
     s = re.sub(r"^[\s\u25a2\u2610\u2611\u2713\u2714\u2022*-]+", "", s)
     return " ".join(s.split()).replace(" ,", ",").strip()
 
 
 class _WprmHtmlParser(HTMLParser):
-    """Linear-time HTML parser for WPRM multi-variation recipe cards."""
+    """Linear-time HTML parser for WordPress Recipe Maker (WPRM) multi-variation recipe cards.
+
+    Tracks nested ``<div>`` and ``<li>`` depth inside ``wprm-recipe-ingredient-group`` and
+    ``wprm-recipe-instruction-group`` containers so grouped ingredients, grouped steps,
+    recipe title, servings, and ``og:image`` are extracted cleanly in a single pass.
+    """
 
     def __init__(self) -> None:
+        """Initialize WPRM parser state, output collections, and active element buffers.
+
+        Returns:
+            ``None``.
+        """
         super().__init__(convert_charrefs=True)
         self.recipe_title: str = ""
         self.image_url: str = ""
@@ -3603,6 +4390,11 @@ class _WprmHtmlParser(HTMLParser):
         self._li_buf: list[str] = []
 
     def _flush_group(self) -> None:
+        """Commit the currently active ingredient or instruction group and reset group state.
+
+        Returns:
+            ``None``.
+        """
         if self._group_kind and self._group_items:
             entry = (self._group_title, list(self._group_items))
             if self._group_kind == "ing":
@@ -3619,6 +4411,14 @@ class _WprmHtmlParser(HTMLParser):
         self._li_buf = []
 
     def _handle_div_start(self, cls_tokens: set[str]) -> None:
+        """Update nested ``<div>`` depth or open a new WPRM ingredient/instruction group.
+
+        Args:
+            cls_tokens: Set of lowercase CSS class tokens on the opening ``<div>``.
+
+        Returns:
+            ``None``.
+        """
         # Track nested <div> depth inside an active WPRM group so we flush only when the outer group container closes
         if self._group_kind:
             self._group_div_depth += 1
@@ -3634,6 +4434,15 @@ class _WprmHtmlParser(HTMLParser):
             self._group_items = []
 
     def _handle_group_child_start(self, tag: str, cls_low: str) -> None:
+        """Detect group heading tags (``h3``-``h5``) and ingredient/instruction ``<li>`` items.
+
+        Args:
+            tag: Lowercase HTML tag name inside an active WPRM group.
+            cls_low: Lowercase ``class`` attribute string for the tag.
+
+        Returns:
+            ``None``.
+        """
         if tag in ("h3", "h4", "h5") and not self._group_title and not self._gtitle_tag:
             want_cls = (
                 "wprm-recipe-ingredient-group-name"
@@ -3646,6 +4455,7 @@ class _WprmHtmlParser(HTMLParser):
             return
         if tag != "li":
             return
+        # Track nested <li> depth so inner list items don't prematurely terminate the outer entry
         if self._li_depth > 0:
             self._li_depth += 1
             return
@@ -3655,10 +4465,20 @@ class _WprmHtmlParser(HTMLParser):
             self._li_buf = []
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        """Dispatch WPRM metadata tags, group containers, and inline spacing separators.
+
+        Args:
+            tag: HTML tag name encountered by ``HTMLParser``.
+            attrs: List of ``(attr_name, attr_value)`` pairs on the tag.
+
+        Returns:
+            ``None``.
+        """
         t = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs}
         cls_low = attr_map.get("class", "").lower()
 
+        # Insert space boundaries across inline child tags (e.g. <span>amount</span><span>unit</span>)
         if self._name_tag:
             self._name_buf.append(" ")
         if self._gtitle_tag:
@@ -3684,6 +4504,14 @@ class _WprmHtmlParser(HTMLParser):
             self._handle_group_child_start(t, cls_low)
 
     def handle_endtag(self, tag: str) -> None:
+        """Finalize captured titles, list items, and WPRM group containers on closing tags.
+
+        Args:
+            tag: Closing HTML tag name.
+
+        Returns:
+            ``None``.
+        """
         t = tag.lower()
         if self._name_tag and t == self._name_tag:
             self.recipe_title = _clean_wprm_html_text("".join(self._name_buf))
@@ -3698,6 +4526,7 @@ class _WprmHtmlParser(HTMLParser):
             if self._li_depth == 0:
                 cleaned = _clean_wprm_html_text("".join(self._li_buf))
                 self._li_buf = []
+                # Skip footnote lines ("*Note: ...") mistakenly embedded inside ingredient lists
                 if cleaned and (self._group_kind != "ing" or not cleaned.lower().startswith("*note:")):
                     self._group_items.append(cleaned)
         if t == "div" and self._group_kind:
@@ -3706,6 +4535,14 @@ class _WprmHtmlParser(HTMLParser):
                 self._flush_group()
 
     def handle_data(self, data: str) -> None:
+        """Capture text slices for servings, recipe title, group title, and active list items.
+
+        Args:
+            data: Text content emitted by ``HTMLParser``.
+
+        Returns:
+            ``None``.
+        """
         if self._await_servings:
             self._await_servings = False
             if self.servings is None:
@@ -3722,6 +4559,11 @@ class _WprmHtmlParser(HTMLParser):
             self._li_buf.append(data)
 
     def close(self) -> None:
+        """Finalize parsing and flush any unclosed WPRM group at end-of-document.
+
+        Returns:
+            ``None``.
+        """
         super().close()
         if self._group_kind:
             self._flush_group()
@@ -3735,10 +4577,26 @@ def extract_wprm_multi_recipes_from_html(
 ) -> list[dict[str, Any]]:
     """Detect bundled multi-variation WPRM recipe cards and split them into standalone recipe specs.
 
-    Returns an empty list ``[]`` for normal single recipes (including recipes with sauce/marinade/topping
-    sub-groups). Returns a list of ``>= 2`` recipe dicts ONLY when a single page bundles multiple distinct
-    recipes (e.g., ``Base Omelette Recipe`` + 3 omelette varieties, ``Easy Overnight Oats (6 Flavors)``,
-    ``5 Low Sugar Smoothies``, ``Easy Egg Muffins (3 Ways)``).
+    Returns an empty list ``[]`` for normal single recipes (including recipes with
+    sauce/marinade/topping sub-groups or serving-size variants). Returns a list of ``>= 2``
+    standalone recipe dicts only when strong multi-recipe evidence holds:
+    - An explicit base group plus ``>= 2`` distinct variation groups, OR
+    - A multi-recipe parent title (e.g. ``"3 Ways"``, ``"6 Flavors"``) plus ``>= 2`` variations, OR
+    - ``>= 3`` distinct non-subpart variation groups.
+
+    Each emitted variation merges any shared base ingredients and pairs matching
+    per-variation instructions (or shared base/default steps) while appending a derived
+    parent dish suffix when the variation title is only a flavor label.
+
+    Args:
+        html_text: Raw HTML page body containing a WPRM recipe card.
+        page_url: Source page URL persisted as ``org_url`` on each split recipe.
+        page_title: Fallback page title when ``wprm-recipe-name`` is absent.
+
+    Returns:
+        List of ``>= 2`` standalone recipe spec dicts (keys: ``name``, ``description``,
+        ``servings``, ``ingredients``, ``instructions``, ``org_url``, ``image_url``), or
+        ``[]`` for single recipes or unparseable HTML.
     """
     body = str(html_text or "")
     if not body or "wprm-recipe-ingredient-group" not in body:
@@ -3759,6 +4617,7 @@ def extract_wprm_multi_recipes_from_html(
         return []
     inst_groups = parser.inst_groups
 
+    # Partition ingredient groups into shared base ingredients vs distinct recipe variations
     base_ings: list[str] = []
     variations: list[tuple[str, list[str]]] = []
     has_named_base = False
@@ -3831,6 +4690,7 @@ def extract_wprm_multi_recipes_from_html(
             continue
         seen_names.add(nk)
 
+        # Pair variation-specific instruction group by substring match when present
         v_steps = list(base_steps)
         vl = v_title.lower()
         for ik, is_list in inst_by_key.items():

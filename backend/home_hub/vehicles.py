@@ -54,12 +54,33 @@ VEHICLE_META: dict[str, dict[str, Any]] = profile_config.get_vehicles_meta()
 
 
 def _active_vehicle_meta() -> dict[str, dict[str, Any]]:
-    """Return active vehicle metadata (supports runtime reload and monkeypatching VEHICLE_META)."""
+    """Return the active configured vehicle metadata mapping.
+
+    Provides an indirection over module-level ``VEHICLE_META`` so runtime
+    reloads and unit-test monkeypatching take effect consistently across alert
+    checks.
+
+    Returns:
+        Dict keyed by vehicle slug mapping to profile metadata dicts (``name``,
+        ``vin``, ``prefix``, ``device_id``, ``owner``, etc.).
+    """
     return VEHICLE_META
 
 
 def _load_snapshot_json(snap_path: str) -> Any:
-    """Synchronously load cached vehicle snapshots, geocode results, and routes from disk."""
+    """Synchronously load cached vehicle snapshots, geocode cache, and routes.
+
+    Intended for execution inside Home Assistant's executor thread pool via
+    ``hass.async_add_executor_job``.
+
+    Args:
+        snap_path: Absolute path to ``tesla_vehicle_snapshots.json`` in
+            domain-prefixed HA storage.
+
+    Returns:
+        Parsed JSON object (typically a dict) or ``None`` if the file is
+        missing or unreadable.
+    """
     return load_storage_json_sync(snap_path, lambda: None)
 
 
@@ -72,12 +93,37 @@ async def _run_tesla_tpms_check(
     notify_service: str | list[str] | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Check configured vehicles and send one separate alert per car with any tire below threshold_psi."""
+    """Check configured vehicles' TPMS readings and alert on low tire pressure.
+
+    Queries the local ``vehicle_hub`` status endpoint first so readings include
+    live Tesla Fleet coordinator telemetry plus sleep-safe fallbacks; if that
+    HTTP lookup fails, falls back directly to persisted
+    ``tesla_vehicle_snapshots.json``. Sends one independent push notification
+    per vehicle that has any valid tire reading (>5 PSI) below ``threshold_psi``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        threshold_psi: Minimum acceptable tire pressure in PSI (default ``42.0``).
+        notify_service: Optional target ``notify.*`` service name(s); resolved
+            via ``_normalize_notify_services`` when omitted.
+        dry_run: When True, evaluates pressure thresholds and builds alert
+            payloads without invoking HA ``notify`` services.
+
+    Returns:
+        Dict with keys ``ok`` (bool), ``threshold_psi``, ``dry_run``,
+        ``checked`` (per-vehicle readings and low-tire list), ``alerts`` (list
+        of alert payload dicts with delivery tracking), and ``errors``.
+
+    Side Effects:
+        When ``dry_run`` is False and low tires are detected, invokes
+        ``notify.<service>`` for each configured notification target.
+    """
     notify_services = _normalize_notify_services(notify_service, hass=hass)
     alerts_sent: list[dict[str, Any]] = []
     checked: dict[str, Any] = {}
     errors: list[str] = []
 
+    # Prefer live aggregated vehicle_hub status so awake coordinator data and snapshot merges are already applied.
     vehs: dict[str, Any] = {}
     try:
         session = async_get_clientsession(hass)
@@ -118,6 +164,7 @@ async def _run_tesla_tpms_check(
     tire_labels = (("fl", "FL"), ("fr", "FR"), ("rl", "RL"), ("rr", "RR"))
     thr_txt = f"{threshold_psi:g}"
 
+    # Evaluate each vehicle independently so each car with low pressure gets its own notification tag.
     veh_keys = list(meta_map.keys()) or list(vehs.keys())
     for vk in veh_keys:
         v = vehs.get(vk)
@@ -197,7 +244,33 @@ async def _run_tesla_unplugged_check(
     notify_service: str | list[str] | None = None,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Alert ONLY if no vehicle is plugged in AND at least one at-home vehicle is <= threshold_pct."""
+    """Check nightly charging readiness and alert if no car is plugged in when one needs charge.
+
+    Inspects both the shared garage Wall Connector telemetry (flags, power draw,
+    status string, and HA binary sensor) and each vehicle's charging state.
+    Fires a single notification ONLY when no vehicle is plugged in AND at least
+    one at-home vehicle is at or below ``threshold_pct`` battery SoC, sorting
+    multiple candidates by lowest SoC first.
+
+    Args:
+        hass: Active Home Assistant instance.
+        threshold_pct: Battery percentage threshold at or below which an
+            at-home vehicle should be plugged in (default ``65.0``).
+        notify_service: Optional target ``notify.*`` service name(s); resolved
+            via ``_normalize_notify_services`` when omitted.
+        dry_run: When True, evaluates state and returns the planned alert dict
+            without sending push notifications.
+
+    Returns:
+        Dict with keys ``ok``, ``threshold_pct``, ``dry_run``,
+        ``wall_connector_connected``, ``any_plugged_in``, ``plugged_cars``,
+        ``checked``, ``needing_charge``, ``alert`` (dict or None), and
+        ``errors``.
+
+    Side Effects:
+        When ``dry_run`` is False and an alert condition is met, invokes
+        ``notify.<service>`` for each configured notification target.
+    """
     notify_services = _normalize_notify_services(notify_service, hass=hass)
     errors: list[str] = []
     payload: dict[str, Any] = {}
@@ -236,6 +309,7 @@ async def _run_tesla_unplugged_check(
     needing_charge: list[dict[str, Any]] = []
     checked: dict[str, Any] = {}
 
+    # Inspect each configured vehicle for plugged-in status and low at-home battery level.
     meta_map = _active_vehicle_meta()
     veh_keys = list(meta_map.keys()) or list(vehs.keys())
     for vk in veh_keys:
@@ -281,6 +355,7 @@ async def _run_tesla_unplugged_check(
     any_plugged_in = wc_connected or len(plugged_cars) > 0
     alert_obj: dict[str, Any] | None = None
 
+    # Only remind to plug in when the single shared Wall Connector is idle and at least one home car is low.
     if not any_plugged_in and needing_charge:
         needing_charge.sort(key=lambda x: x["battery_level"])
         parts: list[str] = []
@@ -337,7 +412,21 @@ async def _run_tesla_unplugged_check(
 
 
 async def handle_check_tesla_tpms(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """HTTP handler for TPMS low-pressure checks (defaults to dry_run=1 for safe inspection)."""
+    """HTTP handler for on-demand or automated TPMS low-pressure checks.
+
+    Parses ``threshold_psi`` (default ``42``), ``notify_service``, and
+    ``dry_run`` (defaults to dry-run unless ``dry_run=0``) from query
+    parameters, delegates to ``_run_tesla_tpms_check``, and appends discovered
+    ``mobile_app_*`` notify services for UI/automation diagnostics.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming ``aiohttp.web.Request``.
+
+    Returns:
+        JSON ``aiohttp.web.Response`` containing the TPMS check result plus
+        ``available_mobile_notify``.
+    """
     try:
         thr = float(request.query.get("threshold_psi", "42"))
     except ValueError:
@@ -353,7 +442,21 @@ async def handle_check_tesla_tpms(hass: HomeAssistant, request: web.Request) -> 
 
 
 async def handle_check_tesla_unplugged(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """HTTP handler for nightly unplugged-vehicle checks (defaults to dry_run=1)."""
+    """HTTP handler for nightly unplugged-vehicle checks.
+
+    Parses ``threshold_pct`` (default ``65``), ``notify_service``, and
+    ``dry_run`` (defaults to dry-run unless ``dry_run=0``) from query
+    parameters, delegates to ``_run_tesla_unplugged_check``, and appends
+    available ``mobile_app_*`` notify services.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming ``aiohttp.web.Request``.
+
+    Returns:
+        JSON ``aiohttp.web.Response`` containing the unplugged-check result
+        plus ``available_mobile_notify``.
+    """
     try:
         thr = float(request.query.get("threshold_pct", "65"))
     except ValueError:
@@ -369,19 +472,62 @@ async def handle_check_tesla_unplugged(hass: HomeAssistant, request: web.Request
 
 
 async def handle_vehicle_hub(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Handle action=vehicle_hub commands (status, ping, set_destination, clear_destination, control)."""
+    """Handle ``action=vehicle_hub`` commands and return sleep-safe vehicle telemetry.
+
+    Supports ``cmd`` values ``status`` (default), ``ping`` (wake and refresh
+    vehicles), ``set_destination`` (geocode/plot preview route and optionally
+    push GPS destination to car), ``clear_destination``, and ``control`` (wake
+    and execute lock/climate/defrost/sentry/charge/lights/horn commands).
+    Always returns the latest merged vehicle, Wall Connector, Powerwall, and
+    zone state, falling back to persisted snapshots for sleeping vehicles so
+    polling ``status`` never wakes a car.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming ``aiohttp.web.Request`` carrying ``cmd``, ``vehicle``,
+            and command-specific query params (``q``, ``lat``, ``lon``,
+            ``name``, ``send_to_car``, ``op``, ``value``).
+
+    Returns:
+        JSON ``aiohttp.web.Response`` with keys ``ok``, ``action_result``,
+        ``server_time``, ``home_zone``, ``zones``, ``vehicles``,
+        ``wall_connector``, and ``powerwall`` (or a 400/404 error response for
+        invalid destination/control inputs).
+
+    Side Effects:
+        Ensures the Vehicles dashboard is registered, may wake vehicles and
+        invoke HA entity/Tesla Fleet services on mutation commands, and writes
+        updated snapshots/geocode/route caches to
+        ``tesla_vehicle_snapshots.json`` when dirty or after mutations.
+    """
     await _ensure_vehicle_dashboard(hass)
     cmd = request.query.get("cmd", "status").strip().lower()
     target_veh = request.query.get("vehicle", "both").strip().lower()
     snap_path = hub_storage_path(hass, "tesla_vehicle_snapshots.json")
 
     def _load_snapshots() -> dict[str, Any]:
+        """Synchronously load the vehicle snapshot/geocode/route cache file.
+
+        Returns:
+            Persisted dict if valid, otherwise a freshly initialized cache
+            structure with ``vehicles``, ``geocode_cache``, ``preview_routes``,
+            and ``route_cache``.
+        """
         data = load_storage_json_sync(snap_path, lambda: None)
         if isinstance(data, dict):
             return data
         return {"vehicles": {}, "geocode_cache": {}, "preview_routes": {}, "route_cache": {}}
 
     def _save_snapshots(data: dict[str, Any]) -> None:
+        """Synchronously persist updated snapshots and caches atomically to disk.
+
+        Args:
+            data: Snapshot store dict containing ``vehicles``,
+                ``geocode_cache``, ``preview_routes``, and ``route_cache``.
+
+        Returns:
+            None.
+        """
         save_storage_json_sync(snap_path, data)
 
     store = await hass.async_add_executor_job(_load_snapshots)
@@ -402,6 +548,21 @@ async def handle_vehicle_hub(hass: HomeAssistant, request: web.Request) -> web.R
                     fleet_objs[vin_str] = v_obj
 
     async def _wake_and_refresh_vehicle(v_key: str, max_wait_sec: int = 24) -> dict[str, Any]:
+        """Wake a sleeping Tesla via Tesla Fleet API, poll until online, and refresh its coordinator.
+
+        Checks the vehicle's current state first so already-online cars skip
+        ``wake_up()``. Polls every 2 seconds up to ``max_wait_sec`` before
+        refreshing the HA coordinator and recording ``last_ping_at`` /
+        ``last_ping_online`` in the vehicle snapshot.
+
+        Args:
+            v_key: Vehicle slug in ``VEHICLE_META``.
+            max_wait_sec: Maximum seconds to wait for the vehicle to come online.
+
+        Returns:
+            Dict with ``ok``, ``vehicle``, ``woke``, ``online``, and
+            ``pinged_at`` on success, or ``ok=False`` and ``error`` on failure.
+        """
         meta = VEHICLE_META.get(v_key)
         if not meta:
             return {"ok": False, "error": f"Unknown vehicle {v_key}"}
@@ -419,6 +580,7 @@ async def handle_vehicle_hub(hass: HomeAssistant, request: web.Request) -> web.R
                 if st_now == "online":
                     online_now = True
                 else:
+                    # Vehicle is asleep/offline: trigger wake_up and poll every 2s until online or budget expires.
                     await api.wake_up()
                     woke = True
                     loops = max(1, int(max_wait_sec // 2))
@@ -442,6 +604,7 @@ async def handle_vehicle_hub(hass: HomeAssistant, request: web.Request) -> web.R
 
     first_veh_key = next(iter(VEHICLE_META.keys()), "")
 
+    # Dispatch optional state-changing or wake commands before assembling the latest status snapshot.
     if cmd == "ping":
         targets = list(VEHICLE_META.keys()) if target_veh in ("both", "all", "") else [target_veh]
         ping_res = await asyncio.gather(*(_wake_and_refresh_vehicle(tk) for tk in targets if tk in VEHICLE_META))
@@ -474,6 +637,7 @@ async def handle_vehicle_hub(hass: HomeAssistant, request: web.Request) -> web.R
         d_name = name_arg or q_str
         d_addr = ""
 
+        # Accept explicit lat/lon coordinates first; otherwise resolve "home" shortcut or geocode via Nominatim.
         if lat_arg and lon_arg:
             try:
                 d_lat = float(lat_arg)
@@ -507,6 +671,7 @@ async def handle_vehicle_hub(hass: HomeAssistant, request: web.Request) -> web.R
         if d_lat is None or d_lon is None:
             return web.json_response({"ok": False, "error": f"Could not find location for '{q_str}'"}, status=404)
 
+        # When send_to_car=1, wake the vehicle and push GPS coordinates via Fleet API (or HA service fallback).
         sent_car_ok = False
         sent_car_err = None
         if send_to_car:
@@ -563,6 +728,7 @@ async def handle_vehicle_hub(hass: HomeAssistant, request: web.Request) -> web.R
         meta = VEHICLE_META[v_key]
         pfx = meta["prefix"]
 
+        # Wake target car first so HA entity / Fleet API control calls succeed reliably.
         await _wake_and_refresh_vehicle(v_key, max_wait_sec=22)
         v_obj = fleet_objs.get(meta["vin"])
         api = getattr(v_obj, "api", None) if v_obj else None
@@ -672,6 +838,15 @@ async def handle_vehicle_hub(hass: HomeAssistant, request: web.Request) -> web.R
     zones_payload.sort(key=lambda z: (0 if z["is_home"] else 1, z["name"].lower()))
 
     async def _reverse_geocode(lat_val: float, lon_val: float) -> str:
+        """Reverse-geocode coordinates into a street/place label using the shared cache.
+
+        Args:
+            lat_val: Latitude in decimal degrees.
+            lon_val: Longitude in decimal degrees.
+
+        Returns:
+            Human-readable address or label string (cached in ``geo_cache``).
+        """
         return await reverse_geocode_nominatim(
             hass,
             lat_val,
@@ -683,6 +858,18 @@ async def handle_vehicle_hub(hass: HomeAssistant, request: web.Request) -> web.R
         )
 
     async def _get_driving_route(lat1: float, lon1: float, lat2: float, lon2: float) -> dict[str, Any]:
+        """Fetch an OSRM driving route between two coordinate pairs using the shared cache.
+
+        Args:
+            lat1: Origin latitude in decimal degrees.
+            lon1: Origin longitude in decimal degrees.
+            lat2: Destination latitude in decimal degrees.
+            lon2: Destination longitude in decimal degrees.
+
+        Returns:
+            Route dict with ``distance_mi``, ``duration_min``, and ``geometry``
+            polyline coordinates (cached in ``route_cache``).
+        """
         return await fetch_driving_route(
             hass,
             lat1,
@@ -695,12 +882,31 @@ async def handle_vehicle_hub(hass: HomeAssistant, request: web.Request) -> web.R
 
     # Build Wall Connector status first so we can link it to vehicles
     def _st_val(eid: str, default: Any = None) -> Any:
+        """Read a Home Assistant entity state string, returning ``default`` when unavailable.
+
+        Args:
+            eid: Full HA entity ID (e.g. ``"sensor.tesla_wall_connector_status"``).
+            default: Fallback value if the entity is missing, empty, ``unknown``,
+                or ``unavailable``.
+
+        Returns:
+            Raw entity state string or ``default``.
+        """
         st = hass.states.get(eid)
         if not st or st.state in ("unknown", "unavailable", ""):
             return default
         return st.state
 
     def _st_float(eid: str, default: float = 0.0) -> float:
+        """Read a numeric Home Assistant entity state as ``float`` with safe fallback.
+
+        Args:
+            eid: Full HA entity ID.
+            default: Fallback float returned if missing or non-numeric.
+
+        Returns:
+            Parsed ``float`` value or ``default``.
+        """
         v = _st_val(eid)
         if v is None:
             return default
@@ -732,6 +938,7 @@ async def handle_vehicle_hub(hass: HomeAssistant, request: web.Request) -> web.R
         coord = getattr(v_obj, "coordinator", None) if v_obj else None
         live_data = (getattr(coord, "data", None) or {}) if coord else {}
 
+        # Persist any fresh non-sentinel coordinator fields into the sleep-safe snapshot.
         snap = veh_snaps.setdefault(v_key, {})
         for k, val in live_data.items():
             if val is not None and val != "<invalid>":
@@ -741,6 +948,20 @@ async def handle_vehicle_hub(hass: HomeAssistant, request: web.Request) -> web.R
 
         # Prefer live coordinator data, then HA entity state, then persisted snapshot so asleep cars keep telemetry
         def _get_field(key: str, ha_eid: str = "", default: Any = None) -> Any:
+            """Resolve a vehicle telemetry field across live, HA entity, and snapshot tiers.
+
+            Checks ``live_data[key]`` first, then the optional HA entity state
+            ``ha_eid``, then the persisted sleep-safe ``snap[key]``, ignoring
+            ``None`` and Tesla's ``"<invalid>"`` sentinel values.
+
+            Args:
+                key: Tesla Fleet coordinator/snapshot field name.
+                ha_eid: Optional fallback HA entity ID.
+                default: Default value returned when all three tiers lack data.
+
+            Returns:
+                Resolved telemetry value or ``default``.
+            """
             val = live_data.get(key)
             if val is not None and val != "<invalid>":
                 return val
@@ -863,6 +1084,7 @@ async def handle_vehicle_hub(hass: HomeAssistant, request: web.Request) -> web.R
             "geometry": [],
         }
 
+        # Prefer active in-car Tesla Navigation over a dashboard-plotted preview route, enriching either with OSRM geometry.
         if has_tesla_route:
             d_lat_f = float(nav_dest_lat)
             d_lon_f = float(nav_dest_lon)
@@ -889,6 +1111,7 @@ async def handle_vehicle_hub(hass: HomeAssistant, request: web.Request) -> web.R
                 "geometry": osrm_r["geometry"],
             }
         elif isinstance(prev_route, dict) and prev_route.get("latitude") is not None:
+            # Dashboard preview route fallback when Tesla Navigation has no active destination.
             d_lat_f = float(prev_route["latitude"])
             d_lon_f = float(prev_route["longitude"])
             d_addr_f = str(prev_route.get("address") or await _reverse_geocode(d_lat_f, d_lon_f))
@@ -1079,7 +1302,28 @@ async def handle_vehicle_hub(hass: HomeAssistant, request: web.Request) -> web.R
 
 
 async def handle_manage_zones(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """List or upsert Home Assistant zone.* entries via HA's live ZoneStorageCollection (or .storage/zone fallback)."""
+    """List or upsert Home Assistant ``zone.*`` entries via ``ZoneStorageCollection`` or file fallback.
+
+    Discovers HA's live ``ZoneStorageCollection`` in ``hass.data`` (or by
+    walking ``websocket_api["zone/create"]`` closures). For ``cmd=upsert``,
+    creates or updates the zone through the live collection when found;
+    otherwise atomically updates ``.storage/zone`` and calls ``zone.reload``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming ``aiohttp.web.Request`` supporting ``cmd`` (``list``
+            or ``upsert``) and zone fields ``name``, ``lat``, ``lon``,
+            ``radius``, ``icon``, and ``passive``.
+
+    Returns:
+        JSON ``aiohttp.web.Response`` with keys ``ok``, ``cmd``, ``method``,
+        ``results`` (list of created/updated ops), and ``live_zones``.
+
+    Side Effects:
+        When ``cmd=upsert`` with a ``name``, mutates HA's live
+        ``ZoneStorageCollection`` (or rewrites ``.storage/zone`` and reloads
+        the ``zone`` integration).
+    """
     cmd = str(request.query.get("cmd") or "list").strip().lower()
     results: list[dict[str, Any]] = []
     method_used = "inspect"
@@ -1143,6 +1387,7 @@ async def handle_manage_zones(hass: HomeAssistant, request: web.Request) -> web.
 
     if desired_zones:
         if zone_col is not None:
+            # Preferred path: mutate HA's in-memory StorageCollection so entities update immediately without reload.
             method_used = f"storage_collection:{type(zone_col).__name__}"
             existing_items = list(zone_col.async_items())
             for dz in desired_zones:
@@ -1162,6 +1407,16 @@ async def handle_manage_zones(hass: HomeAssistant, request: web.Request) -> web.
             method_used = "storage_file_fallback"
             zpath = hass.config.path(".storage", "zone")
             def _write_zone_store() -> list[dict[str, Any]]:
+                """Synchronously upsert desired zones into ``.storage/zone`` atomically.
+
+                Reads the existing HA storage envelope (if present), updates
+                matching zones by case-insensitive name or appends new UUID
+                entries, and writes the file via ``save_storage_json_sync``.
+
+                Returns:
+                    List of ``{"action": "updated"|"created", "item": ...}``
+                    operation summaries.
+                """
                 import uuid
                 data_obj: dict[str, Any] = {
                     "version": 1,
@@ -1214,8 +1469,25 @@ async def handle_manage_zones(hass: HomeAssistant, request: web.Request) -> web.
 
 
 async def handle_manage_persons(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Inspect live Home Assistant person.* entities and locate their backing storage collection."""
+    """Inspect live Home Assistant ``person.*`` entities and detect their storage collection.
+
+    Searches ``hass.data`` and ``websocket_api["person/create"]`` closures to
+    locate HA's ``PersonStorageCollection`` (diagnostic inspection only; does
+    not mutate person records) and returns every live ``person.*`` entity with
+    its tracked devices and current zone state.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming ``aiohttp.web.Request`` carrying optional ``cmd``
+            (default ``"list"``).
+
+    Returns:
+        JSON ``aiohttp.web.Response`` with keys ``ok``, ``cmd``, ``collection``
+        (discovered collection class name or None), ``ops``, and
+        ``live_persons``.
+    """
     cmd = str(request.query.get("cmd") or "list").strip().lower()
+    # Locate HA's live PersonStorageCollection in hass.data or via websocket_api closure traversal.
     person_col = None
     for dk, dv in list(hass.data.items()):
         dks = str(dk).lower()

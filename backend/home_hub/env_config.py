@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 from typing import Iterable
 
+# In-memory cache of key/value pairs parsed from the active .env file and its resolved path
 _ENV_VALUES: dict[str, str] = {}
 _ENV_LOADED_PATH: str = ""
 
@@ -26,7 +27,16 @@ _ENV_LOADED_PATH: str = ""
 # File Discovery & .env Parsing
 # ---------------------------------------------------------------------------
 def _candidate_env_paths() -> list[Path]:
-    """Return ordered candidate paths for locating the active ``.env`` file."""
+    """Return ordered candidate filesystem paths for locating the active ``.env`` file.
+
+    Search precedence:
+      1. ``HOME_HUB_ENV_PATH`` process environment variable override (when non-empty).
+      2. Home Assistant OS standard path ``/config/.env``.
+      3. Two levels above this module (``<config>/.env`` for custom_components layouts).
+
+    Returns:
+        Ordered list of ``Path`` candidates to probe for an existing file.
+    """
     paths: list[Path] = []
     override = os.environ.get("HOME_HUB_ENV_PATH", "").strip()
     if override:
@@ -42,7 +52,15 @@ def _candidate_env_paths() -> list[Path]:
 
 
 def _parse_env_file(path: Path) -> dict[str, str]:
-    """Parse a dotenv file into key->value pairs, stripping BOMs, quotes, and inline comments."""
+    """Parse a dotenv file into key-to-value pairs, stripping BOMs, quotes, and inline comments.
+
+    Args:
+        path: Filesystem path to the ``.env`` file to read.
+
+    Returns:
+        Dictionary mapping stripped setting names to their parsed string values,
+        or an empty dict if the file cannot be read.
+    """
     parsed: dict[str, str] = {}
     try:
         # utf-8-sig handles files saved with a UTF-8 BOM on Windows editors
@@ -51,8 +69,10 @@ def _parse_env_file(path: Path) -> dict[str, str]:
         return parsed
     for raw_line in raw_text.splitlines():
         line = raw_line.strip()
+        # Skip blank lines, full-line comments, and non-assignment lines
         if not line or line.startswith("#") or "=" not in line:
             continue
+        # Support shell-style "export KEY=VALUE" syntax
         if line.startswith("export "):
             line = line[7:].strip()
         key, val = line.split("=", 1)
@@ -61,6 +81,7 @@ def _parse_env_file(path: Path) -> dict[str, str]:
         if not key:
             continue
         if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            # Unwrap matching single or double quotes while preserving literal content inside
             val = val[1:-1]
         elif " #" in val:
             # Strip trailing inline comments only for unquoted values so quoted '#' survives
@@ -70,10 +91,21 @@ def _parse_env_file(path: Path) -> dict[str, str]:
 
 
 def reload_env() -> dict[str, str]:
-    """Re-read /config/.env from disk and refresh module-level specification constants."""
+    """Re-read ``/config/.env`` from disk and refresh all module-level specification constants.
+
+    Returns:
+        Shallow copy of the newly loaded ``_ENV_VALUES`` mapping (empty dict if
+        no candidate ``.env`` file exists).
+
+    Notes:
+        Updates module globals ``_ENV_VALUES`` and ``_ENV_LOADED_PATH``, then
+        invokes ``_refresh_constants()`` so importers reading module attributes
+        immediately see updated values after a ``?reload=1`` cycle.
+    """
     global _ENV_VALUES, _ENV_LOADED_PATH
     loaded: dict[str, str] = {}
     loaded_path = ""
+    # Stop at the first existing candidate according to _candidate_env_paths() precedence
     for candidate in _candidate_env_paths():
         if candidate.is_file():
             loaded = _parse_env_file(candidate)
@@ -89,7 +121,16 @@ def reload_env() -> dict[str, str]:
 # Typed Environment Getters
 # ---------------------------------------------------------------------------
 def env_str(key: str, default: str = "") -> str:
-    """Return string value from /config/.env, falling back to process env then default."""
+    """Return a string setting from ``.env``, falling back to process env then ``default``.
+
+    Args:
+        key: Environment variable name to look up.
+        default: Fallback string returned when ``key`` is missing or empty in both sources.
+
+    Returns:
+        Resolved string value according to precedence:
+        ``_ENV_VALUES[key]`` -> ``os.environ[key]`` -> ``default``.
+    """
     # File values take precedence over process env so live .env edits override boot env vars
     val = _ENV_VALUES.get(key)
     if val is not None and val != "":
@@ -101,7 +142,15 @@ def env_str(key: str, default: str = "") -> str:
 
 
 def env_int(key: str, default: int) -> int:
-    """Return an integer setting from env, or ``default`` if unset or unparseable."""
+    """Return an integer setting from env, or ``default`` if unset or unparseable.
+
+    Args:
+        key: Environment variable name to look up.
+        default: Fallback integer returned when the value is absent or not a valid base-10 int.
+
+    Returns:
+        Parsed ``int`` value or ``default``.
+    """
     raw = env_str(key, "")
     if not raw:
         return default
@@ -112,7 +161,15 @@ def env_int(key: str, default: int) -> int:
 
 
 def env_float(key: str, default: float) -> float:
-    """Return a floating-point setting from env, or ``default`` if unset or unparseable."""
+    """Return a floating-point setting from env, or ``default`` if unset or unparseable.
+
+    Args:
+        key: Environment variable name to look up.
+        default: Fallback float returned when the value is absent or not parseable as float.
+
+    Returns:
+        Parsed ``float`` value or ``default``.
+    """
     raw = env_str(key, "")
     if not raw:
         return default
@@ -123,7 +180,15 @@ def env_float(key: str, default: float) -> float:
 
 
 def env_list(key: str, default: Iterable[str] = ()) -> list[str]:
-    """Parse a comma-separated env setting into non-empty stripped strings."""
+    """Parse a comma-separated env setting into non-empty stripped strings.
+
+    Args:
+        key: Environment variable name containing comma-delimited entries.
+        default: Fallback iterable converted to a ``list[str]`` when ``key`` is unset/empty.
+
+    Returns:
+        List of trimmed non-empty string tokens, or ``list(default)`` when unset.
+    """
     raw = env_str(key, "")
     if not raw:
         return list(default)
@@ -131,7 +196,15 @@ def env_list(key: str, default: Iterable[str] = ()) -> list[str]:
 
 
 def env_int_list(key: str, default: Iterable[int] = ()) -> list[int]:
-    """Parse a comma-separated env setting into ints, skipping invalid tokens and falling back if empty."""
+    """Parse a comma-separated env setting into ints, skipping invalid tokens and falling back if empty.
+
+    Args:
+        key: Environment variable name containing comma-delimited integers.
+        default: Fallback iterable converted to ``list[int]`` when unset or no valid ints parse.
+
+    Returns:
+        List of parsed integers, or ``list(default)`` when no valid tokens are found.
+    """
     raw = env_str(key, "")
     if not raw:
         return list(default)
@@ -143,6 +216,7 @@ def env_int_list(key: str, default: Iterable[int] = ()) -> list[int]:
         try:
             out.append(int(p))
         except ValueError:
+            # Skip malformed tokens instead of aborting the entire list
             continue
     return out or list(default)
 
@@ -217,7 +291,14 @@ SCHOOL_LON: float = 0.0
 # Constant Hydration & Module Initialization
 # ---------------------------------------------------------------------------
 def _refresh_constants() -> None:
-    """Recompute all module-level typed constants from the currently loaded env map."""
+    """Recompute all module-level typed constants from the currently loaded env map.
+
+    Returns:
+        ``None``. Mutates all exported uppercase module constants in place using
+        typed getters and derived URL/label fallbacks (e.g., building ``HA_URL``
+        from ``HA_HOST``, ``TAILSCALE_TELEMETRY_URL`` from ``TAILSCALE_HOST``,
+        and normalizing MAC addresses and weather station codes).
+    """
     global HA_URL, HA_HOST, LAN_SUBNET_PREFIX, LAN_BROADCAST_IP, TIMEZONE
     global HOME_LABEL, HOME_ADDRESS_LABEL, WEATHER_LOCATION_LABEL, GUEST_WIFI_SSID
     global PRIMARY_CALENDAR_ENTITY, SCHOOL_CALENDAR_ENTITY
@@ -234,6 +315,7 @@ def _refresh_constants() -> None:
     global MEALIE_DEFAULT_HOST, SEC_SCANNER_URL, SONARQUBE_URL, SONARQUBE_RUNNER_URL, GAME_SERVER_HOST, GAME_SERVER_AGENT_URL, GAME_SERVER_PROXMOX_VMID, WEATHER_STATION, WEATHER_STATION_LABEL
     global HOME_LAT, HOME_LON, SCHOOL_LAT, SCHOOL_LON
 
+    # Core Home Assistant endpoint, LAN addressing, household labels, and notification defaults
     HA_HOST = env_str("HA_HOST", "127.0.0.1")
     HA_URL = env_str("HA_URL", f"http://{HA_HOST}:8123").rstrip("/")
     LAN_SUBNET_PREFIX = env_str("LAN_SUBNET_PREFIX", "192.168.1.")
@@ -258,6 +340,7 @@ def _refresh_constants() -> None:
     SHOPPING_DEFAULT_USER = env_str("SHOPPING_DEFAULT_USER", "Home")
     SHOPPING_DEFAULT_KID = env_str("SHOPPING_DEFAULT_KID", "Kid")
 
+    # Network infrastructure, DNS, virtualization, and Tailscale telemetry endpoints
     MAIN_ROUTER_HOST = env_str("MAIN_ROUTER_HOST", "192.168.1.1")
     MAIN_ROUTER_HTTPS_PORT = env_int("MAIN_ROUTER_HTTPS_PORT", 8443)
     MAIN_ROUTER_SSH_PORTS = env_int_list("MAIN_ROUTER_SSH_PORTS", (22,))
@@ -274,6 +357,7 @@ def _refresh_constants() -> None:
         f"http://{TAILSCALE_HOST}:{TAILSCALE_TELEMETRY_PORT}/status.json" if TAILSCALE_HOST else "",
     )
 
+    # Media devices, TVs, Wake-on-LAN MACs (normalized lowercase), and Cast speakers
     ROKU_MASTER_IP = env_str("ROKU_MASTER_IP", "")
     ROKU_FAMILY_IP = env_str("ROKU_FAMILY_IP", "")
     ROKU_PLAYROOM_IP = env_str("ROKU_PLAYROOM_IP", "")
@@ -290,6 +374,7 @@ def _refresh_constants() -> None:
     VIZIO_DEFAULT_PORT = env_int("VIZIO_DEFAULT_PORT", 7345)
     CAST_SPEAKER_IPS = env_list("CAST_SPEAKER_IPS", ())
 
+    # Companion services, weather station formatting, and home/school coordinates
     MEALIE_DEFAULT_HOST = env_str("MEALIE_DEFAULT_HOST", "").rstrip("/")
     SEC_SCANNER_URL = env_str("SEC_SCANNER_URL", "").rstrip("/")
     SONARQUBE_URL = env_str("SONARQUBE_URL", "").rstrip("/")

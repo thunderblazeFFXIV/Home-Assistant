@@ -289,6 +289,7 @@ DASHBOARD_CATALOG: tuple[dict[str, Any], ...] = (
     },
 )
 
+# Derived constant lookups built once at import time to preserve canonical catalog order.
 DASHBOARD_BY_ID: dict[str, dict[str, Any]] = {d["id"]: d for d in DASHBOARD_CATALOG}
 ALL_DASHBOARD_IDS: tuple[str, ...] = tuple(d["id"] for d in DASHBOARD_CATALOG)
 NON_ADMIN_DASHBOARD_IDS: tuple[str, ...] = tuple(
@@ -297,6 +298,11 @@ NON_ADMIN_DASHBOARD_IDS: tuple[str, ...] = tuple(
 
 # --- Access Policy Presets ---
 # Baseline household role templates selectable in the Admin Hub UI.
+# Each preset's ``policy`` dict defines the canonical capability flags:
+#   - restricted / kid_mode: Overall restriction flag and Kid Mode UX guard.
+#   - allowed_dashboards / default_panel: Visible dashboard IDs and landing panel ID.
+#   - allow_assist / allow_privacy_mode / allow_sidebar_groups / allow_ha_system_panels: Global shell toggles.
+#   - shopping_kid_mode / games_admin_controls / security_admin_controls: Per-dashboard feature gates.
 ACCESS_PRESETS: dict[str, dict[str, Any]] = {
     "adult": {
         "id": "adult",
@@ -361,10 +367,82 @@ ACCESS_PRESETS: dict[str, dict[str, Any]] = {
 # HA user IDs are 1-64 URL-safe chars; usernames must be lowercase slugs (2-64 chars) starting with alnum.
 _USER_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _USERNAME_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
+# Matches optional YYYY- prefix plus M-D / M/D; _DAYS_PER_MONTH allows Feb 29 leap days.
+_BIRTHDAY_RE = re.compile(r"^\s*(?:(?:\d{4})[-/])?(\d{1,2})[-/](\d{1,2})\s*$")
+_DAYS_PER_MONTH: tuple[int, ...] = (31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31)
+
+
+def normalize_birthday(raw: Any) -> str:
+    """Normalize an optional user birthday into canonical ``"MM-DD"`` format.
+
+    Accepts ``"MM-DD"``, ``"M/D"``, ``"YYYY-MM-DD"``, or a 2-element
+    ``(month, day)`` sequence, validating real calendar month/day bounds
+    (allowing February 29 for leap-year birthdays).
+
+    Args:
+        raw: Raw birthday value from storage or UI payload.
+
+    Returns:
+        Canonical ``"MM-DD"`` string (e.g. ``"06-15"``), or ``""`` when empty
+        or invalid.
+    """
+    if raw is None:
+        return ""
+    m: int | None = None
+    d: int | None = None
+    # Support both structured [month, day] pairs and delimited string formats.
+    if isinstance(raw, (list, tuple)) and len(raw) == 2:
+        try:
+            m, d = int(raw[0]), int(raw[1])
+        except (TypeError, ValueError):
+            return ""
+    else:
+        text = str(raw).strip()
+        if not text:
+            return ""
+        match = _BIRTHDAY_RE.match(text)
+        if not match:
+            return ""
+        m, d = int(match.group(1)), int(match.group(2))
+    # Enforce real month (1..12) and month-specific day upper bound.
+    if m is None or d is None or not (1 <= m <= 12):
+        return ""
+    if not (1 <= d <= _DAYS_PER_MONTH[m - 1]):
+        return ""
+    return f"{m:02d}-{d:02d}"
+
+
+def collect_user_birthdays(users_map: dict[str, Any] | None) -> list[str]:
+    """Extract a sorted, deduplicated list of ``"MM-DD"`` birthdays from stored user policies.
+
+    Args:
+        users_map: Mapping of ``user_id -> policy_dict`` from ``user_access_hub.json``.
+
+    Returns:
+        Sorted unique list of valid ``"MM-DD"`` birthday strings.
+    """
+    if not isinstance(users_map, dict):
+        return []
+    found: set[str] = set()
+    for entry in users_map.values():
+        if not isinstance(entry, dict):
+            continue
+        bday = normalize_birthday(entry.get("birthday"))
+        if bday:
+            found.add(bday)
+    return sorted(found)
 
 
 def sanitize_user_id(raw_id: Any) -> str:
-    """Validate and clean a Home Assistant user ID."""
+    """Validate and clean a Home Assistant user ID.
+
+    Args:
+        raw_id: Candidate user identifier (any value coerced to string).
+
+    Returns:
+        Trimmed URL-safe user ID matching ``^[A-Za-z0-9_-]{1,64}$``, or ``""``
+        when missing or invalid.
+    """
     cleaned = str(raw_id or "").strip()
     if not cleaned or not _USER_ID_RE.match(cleaned):
         return ""
@@ -372,7 +450,18 @@ def sanitize_user_id(raw_id: Any) -> str:
 
 
 def suggest_username_from_name(name: str) -> str:
-    """Build a valid lowercase HA username slug from a display name."""
+    """Build a valid lowercase HA username slug from a display name.
+
+    Replaces disallowed runs with underscores, trims leading/trailing punctuation
+    (``._-``), and truncates to HA's 64-character maximum.
+
+    Args:
+        name: Free-text human display name.
+
+    Returns:
+        Lowercase username slug of length 2–64, or ``""`` if fewer than two
+        valid characters remain.
+    """
     slug = re.sub(r"[^a-z0-9._-]+", "_", str(name or "").strip().lower()).strip("._-")
     if len(slug) < 2:
         return ""
@@ -380,10 +469,27 @@ def suggest_username_from_name(name: str) -> str:
 
 
 def validate_create_user_payload(payload: dict[str, Any] | None) -> tuple[bool, dict[str, Any] | None, str]:
-    """Validate fields for creating a new Home Assistant user & initial access policy."""
+    """Validate fields for creating a new Home Assistant user and initial access policy.
+
+    Enforces display name length, optional login credentials (auto-suggesting a
+    username from ``name`` if omitted), preset membership, and an anti-lockout
+    rule preventing admin accounts from defaulting to the ``"kid"`` preset.
+
+    Args:
+        payload: Raw request dictionary from the Admin Hub frontend.
+
+    Returns:
+        3-tuple ``(ok, cleaned, error_message)``. When ``ok`` is True, ``cleaned``
+        contains keys ``name``, ``username``, ``password``, ``is_admin``,
+        ``local_only``, ``create_login``, ``create_person``, ``preset``, ``notes``,
+        ``birthday`` (canonical ``"MM-DD"`` or ``""``), and ``policy`` (raw optional
+        dict or ``None``), and ``error_message`` is ``""``.
+        When ``ok`` is False, ``cleaned`` is ``None``.
+    """
     if not isinstance(payload, dict):
         return False, None, "Invalid request payload."
 
+    # Collapse internal whitespace so display names stay single-line and tidy.
     name = re.sub(r"\s+", " ", str(payload.get("name") or "").strip())
     if not name:
         return False, None, "Display name is required."
@@ -398,6 +504,7 @@ def validate_create_user_payload(payload: dict[str, Any] | None) -> tuple[bool, 
     username = ""
     password = ""
     if create_login:
+        # Derive username from display name when caller leaves username blank.
         raw_user = str(payload.get("username") or "").strip().lower()
         username = raw_user or suggest_username_from_name(name)
         if not username or not _USERNAME_RE.match(username):
@@ -412,6 +519,7 @@ def validate_create_user_payload(payload: dict[str, Any] | None) -> tuple[bool, 
         if len(password) > 128:
             return False, None, "Password must be 128 characters or fewer."
 
+    # Normalize unknown presets to "adult" and prevent admins from receiving "kid".
     raw_preset = str(payload.get("preset") or "adult").strip().lower()
     if raw_preset not in ACCESS_PRESETS:
         raw_preset = "adult"
@@ -419,6 +527,10 @@ def validate_create_user_payload(payload: dict[str, Any] | None) -> tuple[bool, 
         raw_preset = "adult"
 
     notes = str(payload.get("notes") or "").strip()[:160]
+    raw_birthday = str(payload.get("birthday") or "").strip()
+    birthday = normalize_birthday(raw_birthday)
+    if raw_birthday and not birthday:
+        return False, None, "Birthday must be a valid month and day (MM-DD)."
     raw_policy = payload.get("policy") if isinstance(payload.get("policy"), dict) else None
 
     return (
@@ -433,6 +545,7 @@ def validate_create_user_payload(payload: dict[str, Any] | None) -> tuple[bool, 
             "create_person": create_person,
             "preset": raw_preset,
             "notes": notes,
+            "birthday": birthday,
             "policy": raw_policy,
         },
         "",
@@ -440,7 +553,19 @@ def validate_create_user_payload(payload: dict[str, Any] | None) -> tuple[bool, 
 
 
 def is_default_kid_user(user_id: str, name: str = "", is_admin: bool = False) -> bool:
-    """Return True if a user defaults to Kid Mode when no explicit policy exists."""
+    """Return True if a user defaults to Kid Mode when no explicit policy exists.
+
+    Checks optional legacy allowlists (``LEGACY_KID_USER_IDS`` / ``LEGACY_KID_USER_NAMES``)
+    and always returns False for Home Assistant administrators.
+
+    Args:
+        user_id: Home Assistant user ID.
+        name: Optional display name for case-insensitive fallback matching.
+        is_admin: Whether the user holds HA administrator privileges.
+
+    Returns:
+        True if the user should seed from the ``"kid"`` preset by default.
+    """
     if is_admin:
         return False
     uid = str(user_id or "").strip()
@@ -452,12 +577,25 @@ def is_default_kid_user(user_id: str, name: str = "", is_admin: bool = False) ->
 
 
 def get_preset_policy(preset_id: str, *, is_admin: bool = False) -> dict[str, Any]:
-    """Return a clean deep copy of a named access preset adjusted for admin status."""
+    """Return a clean mutable copy of a named access preset adjusted for admin status.
+
+    Args:
+        preset_id: Preset key (``"adult"``, ``"kid"``, or ``"guest"``); unknown values
+            fall back to ``"adult"``.
+        is_admin: When True, appends ``"dashboard-admin"``, enables HA system panels,
+            and clears ``restricted``. When False, strips ``"dashboard-admin"``.
+
+    Returns:
+        Policy dictionary containing all canonical access flags plus ``preset`` and
+        empty ``notes`` and ``birthday``.
+    """
     key = str(preset_id or "").strip().lower()
     preset = ACCESS_PRESETS.get(key) or ACCESS_PRESETS["adult"]
+    # Copy dict and dashboard list so callers cannot mutate global ACCESS_PRESETS.
     base = dict(preset["policy"])
     dashboards = list(base["allowed_dashboards"])
     if is_admin:
+        # Ensure HA administrators always retain Admin Hub and system panel access.
         if "dashboard-admin" not in dashboards:
             dashboards.append("dashboard-admin")
         base["allow_ha_system_panels"] = True
@@ -467,11 +605,20 @@ def get_preset_policy(preset_id: str, *, is_admin: bool = False) -> dict[str, An
     base["allowed_dashboards"] = dashboards
     base["preset"] = preset["id"]
     base["notes"] = ""
+    base["birthday"] = ""
     return base
 
 
 def _coerce_bool(val: Any, default: bool) -> bool:
-    """Coerce bool, numeric, or common string truthy/falsy flags, falling back to ``default``."""
+    """Coerce bool, numeric, or common string truthy/falsy flags, falling back to ``default``.
+
+    Args:
+        val: Raw input value (bool, int/float, string like ``"yes"``/``"off"``, or None).
+        default: Fallback boolean returned when ``val`` is unrecognized or missing.
+
+    Returns:
+        Parsed boolean value.
+    """
     if isinstance(val, bool):
         return val
     if isinstance(val, (int, float)):
@@ -486,7 +633,20 @@ def _coerce_bool(val: Any, default: bool) -> bool:
 
 
 def _normalize_dashboard_list(raw_list: Any, *, is_admin: bool, fallback: list[str]) -> list[str]:
-    """Validate, deduplicate, and canonically order an allowed dashboard ID list."""
+    """Validate, deduplicate, and canonically order an allowed dashboard ID list.
+
+    Enforces catalog membership, strips admin-only dashboards for non-admins,
+    guarantees ``"dashboard-admin"`` for HA admins (anti-lockout), and falls back
+    to ``["dashboard-calendar"]`` if the resulting list would otherwise be empty.
+
+    Args:
+        raw_list: Candidate iterable of dashboard IDs (non-iterables trigger ``fallback``).
+        is_admin: Whether the target user is an HA administrator.
+        fallback: Default dashboard ID list used when ``raw_list`` is not a list/tuple/set.
+
+    Returns:
+        Deduplicated list of valid dashboard IDs ordered identically to ``DASHBOARD_CATALOG``.
+    """
     if not isinstance(raw_list, (list, tuple, set)):
         items = list(fallback)
     else:
@@ -519,7 +679,19 @@ def _normalize_dashboard_list(raw_list: Any, *, is_admin: bool, fallback: list[s
 
 
 def detect_policy_preset(policy: dict[str, Any], *, is_admin: bool = False) -> str:
-    """Classify a normalized policy as 'adult', 'kid', 'guest', or 'custom'."""
+    """Classify a normalized policy as ``'adult'``, ``'kid'``, ``'guest'``, or ``'custom'``.
+
+    Compares the allowed dashboard set and all capability flags against each named
+    preset generated by :func:`get_preset_policy`.
+
+    Args:
+        policy: Normalized user policy dictionary.
+        is_admin: Whether to compare against admin-adjusted preset variants.
+
+    Returns:
+        Matching preset ID (``"adult"``, ``"kid"``, or ``"guest"``) or ``"custom"``
+        if any compared field diverges.
+    """
     compare_keys = (
         "kid_mode",
         "allow_assist",
@@ -547,7 +719,26 @@ def normalize_user_policy(
     is_admin: bool = False,
     default_kid: bool = False,
 ) -> dict[str, Any]:
-    """Validate and normalize a raw user access policy dict with safe defaults & guards."""
+    """Validate and normalize a raw user access policy dict with safe defaults and guards.
+
+    Applies anti-lockout invariants for HA administrators (disallowing ``kid_mode``
+    and keeping HA system panels + Admin Hub enabled), clamps ``default_panel`` into
+    ``allowed_dashboards``, derives ``restricted`` strictly from effective flags, and
+    re-classifies ``preset``.
+
+    Args:
+        raw: Optional raw policy mapping from storage or frontend edit payload.
+        is_admin: Whether the user holds HA administrator privileges.
+        default_kid: When True, seeds baseline defaults from the ``"kid"`` preset
+            instead of ``"adult"``.
+
+    Returns:
+        Fully normalized policy dictionary containing keys ``restricted``,
+        ``kid_mode``, ``allowed_dashboards``, ``default_panel``, ``allow_assist``,
+        ``allow_privacy_mode``, ``allow_sidebar_groups``, ``allow_ha_system_panels``,
+        ``shopping_kid_mode``, ``games_admin_controls``, ``security_admin_controls``,
+        ``notes``, ``birthday``, ``updated_at``, and ``preset``.
+    """
     base = get_preset_policy("kid" if default_kid else "adult", is_admin=is_admin)
     src = raw if isinstance(raw, dict) else {}
 
@@ -567,6 +758,7 @@ def normalize_user_policy(
         fallback=list(base["allowed_dashboards"]),
     )
 
+    # Resolve legacy "home" alias and ensure default_panel is always an allowed dashboard.
     raw_def = str(src.get("default_panel") or base["default_panel"]).strip().lower()
     if raw_def == "home":
         raw_def = "lovelace"
@@ -583,6 +775,7 @@ def normalize_user_policy(
     if is_admin:
         allow_ha_system_panels = True
 
+    # Couple sub-dashboard safety defaults to kid_mode when not explicitly overridden.
     shopping_kid_mode = _coerce_bool(
         src.get("shopping_kid_mode"),
         True if kid_mode else base["shopping_kid_mode"],
@@ -611,6 +804,7 @@ def normalize_user_policy(
     )
 
     notes = str(src.get("notes") or "").strip()[:160]
+    birthday = normalize_birthday(src.get("birthday"))
     updated_at = str(src.get("updated_at") or "").strip()
 
     normalized: dict[str, Any] = {
@@ -626,6 +820,7 @@ def normalize_user_policy(
         "games_admin_controls": games_admin_controls,
         "security_admin_controls": security_admin_controls,
         "notes": notes,
+        "birthday": birthday,
         "updated_at": updated_at,
     }
     normalized["preset"] = detect_policy_preset(normalized, is_admin=is_admin)
@@ -639,10 +834,25 @@ def build_effective_user_access(
     user_info: dict[str, Any],
     saved_policy: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Combine an HA user record with its optional saved policy into full effective access."""
+    """Combine an HA user record with its optional saved policy into full effective access.
+
+    Resolves owner/admin escalation, expands allowed dashboard IDs into frontend route
+    paths/aliases, sidebar panel IDs, label hints, hidden panels, and default landing path.
+
+    Args:
+        user_info: Home Assistant user summary dict (``id``/``user_id``, ``name``,
+            ``is_admin``, ``is_owner``, ``is_active``, optional ``person_*`` metadata).
+        saved_policy: Optional persisted per-user override dict from ``home_hub.user_access_hub``.
+
+    Returns:
+        Effective access dictionary containing user metadata, normalized ``policy``,
+        ``allowed_paths``, ``allowed_panels``, ``allowed_labels``, ``hidden_panels``,
+        ``panel_order``, and ``default_path``.
+    """
     uid = sanitize_user_id(user_info.get("id") or user_info.get("user_id"))
     name = str(user_info.get("name") or "User").strip() or "User"
     is_owner = bool(user_info.get("is_owner", False))
+    # HA owner accounts implicitly possess full administrator privileges.
     is_admin = bool(user_info.get("is_admin", False) or is_owner)
     default_kid = is_default_kid_user(uid, name, is_admin=is_admin)
     is_custom = isinstance(saved_policy, dict) and bool(saved_policy)
@@ -659,6 +869,7 @@ def build_effective_user_access(
     allowed_labels: list[str] = []
     hidden_panels: list[str] = []
 
+    # Partition catalog routes, panel IDs, and label hints into allowed vs hidden sets.
     for dash in DASHBOARD_CATALOG:
         did = dash["id"]
         if did in allowed_set:
@@ -678,6 +889,7 @@ def build_effective_user_access(
                 if pid not in hidden_panels:
                     hidden_panels.append(pid)
 
+    # Apply stock HA system panel visibility (Settings, Developer Tools, History, etc.).
     if not pol["allow_ha_system_panels"]:
         for sp in BUILTIN_SYSTEM_PANELS:
             if sp not in hidden_panels:
@@ -714,11 +926,18 @@ def build_effective_user_access(
 def compute_dashboard_visibility_map(
     effective_users: list[dict[str, Any]],
 ) -> dict[str, list[dict[str, str]] | None]:
-    """Compute Lovelace view `visible` allowlists per dashboard ID across all active human users.
+    """Compute Lovelace view ``visible`` allowlists per dashboard ID across all active human users.
 
-    Returns `None` for any dashboard visible to ALL active human users (meaning no
-    `visible` filter key should be written on its Lovelace view), or a sorted
-    `[{"user": uid}, ...]` allowlist when one or more users should be excluded.
+    Args:
+        effective_users: List of effective access dicts produced by
+            :func:`build_effective_user_access`. Inactive or ID-less entries are ignored.
+
+    Returns:
+        Mapping of ``dashboard_id -> allowlist | None``. Returns ``None`` for any
+        non-admin dashboard visible to ALL active human users (meaning no ``visible``
+        filter key should be written on its Lovelace view), or a sorted
+        ``[{"user": uid}, ...]`` allowlist when one or more users are excluded or
+        when the dashboard is marked ``admin_only``.
     """
     active_users = [
         u for u in effective_users
@@ -747,7 +966,15 @@ def compute_dashboard_visibility_map(
 
 
 def build_frontend_user_data_patch(effective_user: dict[str, Any]) -> dict[str, Any]:
-    """Build the HA `.storage/frontend.user_data_<uid>` settings for a user."""
+    """Build the HA ``.storage/frontend.user_data_<uid>`` settings patch for a user.
+
+    Args:
+        effective_user: Effective user access dict from :func:`build_effective_user_access`.
+
+    Returns:
+        Dictionary with Home Assistant frontend storage keys ``defaultPanel``,
+        ``sidebarHiddenPanels``, and ``sidebarPanelOrder``.
+    """
     pol = effective_user.get("policy") or {}
     default_panel = str(pol.get("default_panel") or "lovelace")
     hidden = list(effective_user.get("hidden_panels") or [])
@@ -764,7 +991,16 @@ def build_client_access_payload(
     *,
     policy_version: int = 1,
 ) -> dict[str, Any]:
-    """Return the compact JSON payload consumed by frontend `window.HubAccess`."""
+    """Return the compact JSON payload consumed by frontend ``window.HubAccess``.
+
+    Args:
+        effective_user: Effective user access dict from :func:`build_effective_user_access`.
+        policy_version: Monotonic policy revision number used by clients for cache busting.
+
+    Returns:
+        Flat JSON-serializable dict exposing identity flags, allowed/hidden routes and
+        panels, capability booleans, default landing route, and ``policy_version``.
+    """
     pol = effective_user.get("policy") or {}
     return {
         "user_id": effective_user.get("user_id", ""),
@@ -794,7 +1030,12 @@ def build_client_access_payload(
 
 
 def serialize_dashboard_catalog() -> list[dict[str, Any]]:
-    """Serialize DASHBOARD_CATALOG into JSON-friendly dicts for the Admin Hub frontend."""
+    """Serialize ``DASHBOARD_CATALOG`` into JSON-friendly dicts for the Admin Hub frontend.
+
+    Returns:
+        Ordered list of dashboard descriptors containing ``id``, ``title``, ``icon``,
+        ``group``, ``path``, ``admin_only``, ``kid_default``, and ``description``.
+    """
     return [
         {
             "id": d["id"],
@@ -811,7 +1052,12 @@ def serialize_dashboard_catalog() -> list[dict[str, Any]]:
 
 
 def serialize_presets() -> list[dict[str, Any]]:
-    """Serialize ACCESS_PRESETS into JSON-friendly dicts for the Admin Hub frontend."""
+    """Serialize ``ACCESS_PRESETS`` into JSON-friendly dicts for the Admin Hub frontend.
+
+    Returns:
+        Ordered list (``adult``, ``kid``, ``guest``) of preset descriptors containing
+        ``id``, ``label``, ``icon``, ``description``, and a shallow copy of ``policy``.
+    """
     out: list[dict[str, Any]] = []
     for pid in ("adult", "kid", "guest"):
         p = ACCESS_PRESETS[pid]
@@ -828,5 +1074,9 @@ def serialize_presets() -> list[dict[str, Any]]:
 
 
 def utc_now_iso() -> str:
-    """Return an ISO8601 UTC timestamp string."""
+    """Return the current UTC timestamp as a whole-second ISO 8601 string.
+
+    Returns:
+        UTC timestamp formatted like ``"2026-01-01T12:00:00+00:00"`` with microseconds stripped.
+    """
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()

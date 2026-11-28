@@ -22,9 +22,11 @@ from typing import Any, Iterable
 
 from . import env_config
 
+# In-memory cache of the parsed household profile JSON object and its resolved disk path
 _PROFILE_DATA: dict[str, Any] = {}
 _PROFILE_LOADED_PATH: str = ""
 
+# Fallback grocery/retail store metadata used when no custom stores are configured in profile JSON
 DEFAULT_GENERIC_STORES: list[dict[str, str]] = [
     {"id": "walmart", "name": "Walmart", "short": "Walmart", "color": "#0ea5e9"},
     {"id": "target", "name": "Target", "short": "Target", "color": "#f43f5e"},
@@ -40,13 +42,23 @@ DEFAULT_GENERIC_STORES: list[dict[str, str]] = [
 # Profile Discovery & Reloading
 # ---------------------------------------------------------------------------
 def _candidate_profile_paths() -> list[Path]:
-    """Return ordered candidate paths for ``home_hub_profile.json``."""
+    """Return ordered candidate filesystem paths for locating ``home_hub_profile.json``.
+
+    Search precedence:
+      1. ``HOME_HUB_PROFILE_PATH`` process environment variable override (when non-empty).
+      2. Home Assistant OS standard path ``/config/home_hub_profile.json``.
+      3. Two levels above this module (``<config>/home_hub_profile.json``).
+
+    Returns:
+        Ordered list of ``Path`` candidates to probe for a readable JSON profile.
+    """
     paths: list[Path] = []
     override = os.environ.get("HOME_HUB_PROFILE_PATH", "").strip()
     if override:
         paths.append(Path(override))
     paths.append(Path("/config/home_hub_profile.json"))
     try:
+        # Relative fallback for repo-local tests or non-container HA installs
         paths.append(Path(__file__).resolve().parents[2] / "home_hub_profile.json")
     except Exception:
         pass
@@ -54,7 +66,17 @@ def _candidate_profile_paths() -> list[Path]:
 
 
 def reload_profile() -> dict[str, Any]:
-    """Re-read ``home_hub_profile.json`` from disk (called automatically on ``?reload=1``)."""
+    """Re-read ``home_hub_profile.json`` from disk and update the in-memory cache.
+
+    Returns:
+        Shallow copy of the newly loaded profile dictionary (empty dict if no
+        valid JSON object file is found).
+
+    Notes:
+        Called eagerly on module import and automatically on ``?reload=1``
+        hot-reloads. Skips unreadable, invalid JSON, or non-dict files and
+        continues down ``_candidate_profile_paths()``.
+    """
     global _PROFILE_DATA, _PROFILE_LOADED_PATH
     loaded: dict[str, Any] = {}
     loaded_path = ""
@@ -75,12 +97,21 @@ def reload_profile() -> dict[str, Any]:
 
 
 def get_profile() -> dict[str, Any]:
-    """Return a shallow copy of the loaded profile dictionary."""
+    """Return a shallow copy of the currently loaded profile dictionary.
+
+    Returns:
+        Shallow copy of ``_PROFILE_DATA`` so callers cannot mutate top-level keys directly.
+    """
     return dict(_PROFILE_DATA)
 
 
 def get_loaded_path() -> str:
-    """Return the path from which the profile was loaded, or empty string."""
+    """Return the filesystem path from which the profile was loaded.
+
+    Returns:
+        String path of the loaded ``home_hub_profile.json``, or ``""`` if no
+        profile file was found or loaded.
+    """
     return _PROFILE_LOADED_PATH
 
 
@@ -88,7 +119,20 @@ def get_loaded_path() -> str:
 # Domain Profile Accessors
 # ---------------------------------------------------------------------------
 def get_household_profile() -> dict[str, Any]:
-    """Return generic household naming, calendar, notification, and privacy settings."""
+    """Return normalized household naming, calendar, briefing, notification, and privacy settings.
+
+    Layers ``_PROFILE_DATA["household"]`` values over ``env_config`` fallbacks
+    and merges ``privacy_area_places`` from both sources without duplicates.
+
+    Returns:
+        Dictionary with keys: ``name``, ``assistant_name``, ``home_address_label``,
+        ``weather_location_label``, ``primary_calendar_entity``,
+        ``primary_calendar_label``, ``school_calendar_entity``,
+        ``calendar_overrides``, ``morning_briefing_recipients``,
+        ``morning_briefing_audience``, ``morning_briefing_keywords``,
+        ``favorite_playlist_keywords``, ``birthdays``, ``notify_target_label``,
+        and ``privacy_area_places``.
+    """
     hh = _PROFILE_DATA.get("household")
     hh = hh if isinstance(hh, dict) else {}
 
@@ -105,12 +149,14 @@ def get_household_profile() -> dict[str, Any]:
     if not isinstance(cal_overrides, dict):
         cal_overrides = {}
 
+    # Normalize briefing filter keywords to lowercase, falling back to generic school/family terms
     kw_raw = hh.get("morning_briefing_keywords")
     if isinstance(kw_raw, (list, tuple)) and kw_raw:
         briefing_keywords = [str(k).strip().lower() for k in kw_raw if str(k).strip()]
     else:
         briefing_keywords = ["school", "kids", "bus", "recess", "half day", "delay"]
 
+    # Normalize favorite playlist matching tokens to lowercase
     pl_raw = hh.get("favorite_playlist_keywords")
     if isinstance(pl_raw, (list, tuple)) and pl_raw:
         playlist_keywords = [str(k).strip().lower() for k in pl_raw if str(k).strip()]
@@ -158,7 +204,20 @@ def get_household_profile() -> dict[str, Any]:
 
 
 def get_vehicles_meta() -> dict[str, dict[str, Any]]:
-    """Return configured vehicle definitions keyed by vehicle ID (empty if unconfigured)."""
+    """Return normalized vehicle metadata definitions keyed by vehicle ID.
+
+    Accepts ``_PROFILE_DATA["vehicles"]`` as either a dict keyed by vehicle ID
+    or an ordered list of vehicle dicts, filling standard UI and entity-prefix
+    defaults on every entry.
+
+    Returns:
+        Dictionary mapping vehicle ID -> normalized vehicle metadata dict
+        (containing ``id``, ``name``, ``short_name``, ``owner``, ``vin``,
+        ``device_id``, ``model_year``, ``model_name``, ``trim_badge``,
+        ``exterior_color``, ``exterior_hex``, ``accent_hex``, ``interior``,
+        ``seats``, ``rows``, ``style``, ``wheels``, ``hero_image``,
+        ``prefix``, and ``alt_prefix``), or empty dict if unconfigured.
+    """
     raw = _PROFILE_DATA.get("vehicles")
     out: dict[str, dict[str, Any]] = {}
     # Accept either a dict keyed by vehicle ID or an ordered list of vehicle objects
@@ -179,6 +238,7 @@ def get_vehicles_meta() -> dict[str, dict[str, Any]]:
         vid = str(v.get("id") or vid_raw or "").strip()
         if not vid:
             continue
+        # Copy each vehicle definition and populate safe UI/telemetry defaults
         entry = dict(v)
         entry["id"] = vid
         entry.setdefault("name", vid.replace("_", " ").title())
@@ -205,11 +265,23 @@ def get_vehicles_meta() -> dict[str, dict[str, Any]]:
 
 
 def get_remote_rooms() -> tuple[tuple[str, ...], dict[str, dict[str, str]]]:
-    """Return ``(ordered_room_ids, rooms_dict)`` for the Media Remote / Watch Remote engine."""
+    """Return ordered room IDs and room config dicts for the Media Remote / Watch Remote engine.
+
+    Accepts ``_PROFILE_DATA["remote_rooms"]`` as either a list of room dicts or
+    a dict keyed by room ID, deduplicating room IDs while preserving input order.
+
+    Returns:
+        Two-tuple ``(ordered_room_ids, rooms_dict)`` where ``ordered_room_ids``
+        is a ``tuple[str, ...]`` and ``rooms_dict`` maps each room ID to a dict
+        of string entity/IP/port fields (plus optional keys such as ``platform``,
+        ``tv_ip``, ``soundbar_entity``, ``soundbar_remote``,
+        ``soundbar_passthrough_app``, and ``wol_macs`` when present).
+    """
     raw = _PROFILE_DATA.get("remote_rooms")
     order: list[str] = []
     rooms: dict[str, dict[str, str]] = {}
 
+    # Normalize both list-based and dict-based room definitions into a single iterable
     if isinstance(raw, list):
         iterable = [r for r in raw if isinstance(r, dict)]
     elif isinstance(raw, dict):
@@ -221,6 +293,7 @@ def get_remote_rooms() -> tuple[tuple[str, ...], dict[str, dict[str, str]]]:
 
     for r in iterable:
         rid = str(r.get("id") or "").strip()
+        # Skip unnamed or duplicate room IDs
         if not rid or rid in rooms:
             continue
         room_cfg: dict[str, str] = {
@@ -234,6 +307,7 @@ def get_remote_rooms() -> tuple[tuple[str, ...], dict[str, dict[str, str]]]:
             "roku_ip": str(r.get("roku_ip") or ""),
             "roku_port": str(r.get("roku_port") or "HDMI-1"),
         }
+        # Copy optional hardware/soundbar/WoL attributes only when explicitly configured
         for opt_key in (
             "platform",
             "tv_ip",
@@ -251,9 +325,21 @@ def get_remote_rooms() -> tuple[tuple[str, ...], dict[str, dict[str, str]]]:
 
 
 def get_school_profile() -> dict[str, Any]:
-    """Return generic school configuration and optional local school catalog."""
+    """Return normalized school configuration, bus run metadata, and optional school catalog.
+
+    Falls back to ``env_config.SCHOOL_LAT`` and ``env_config.SCHOOL_LON`` when
+    coordinates are omitted from ``_PROFILE_DATA["school"]``.
+
+    Returns:
+        Dictionary with keys: ``school_id``, ``school_name``, ``district``,
+        ``address``, ``latitude``, ``longitude``, ``students_label``,
+        ``am_bus_number``, ``am_stop_name``, ``am_stop_short``,
+        ``pm_bus_number``, ``pm_stop_name``, ``pm_stop_short``, and
+        ``school_catalog``.
+    """
     raw = _PROFILE_DATA.get("school")
     raw = raw if isinstance(raw, dict) else {}
+    # Normalize optional multi-school catalog mapping keyed by school ID
     catalog_raw = raw.get("school_catalog")
     catalog: dict[str, dict[str, Any]] = {}
     if isinstance(catalog_raw, dict):
@@ -282,13 +368,23 @@ def get_school_profile() -> dict[str, Any]:
 
 
 def get_shopping_profile() -> dict[str, Any]:
-    """Return store catalog and shopping defaults (generic US national stores by default)."""
+    """Return normalized store catalog and shopping user/region defaults.
+
+    Uses ``DEFAULT_GENERIC_STORES`` whenever ``_PROFILE_DATA["shopping"]["stores"]``
+    is absent or contains no valid entries, and falls back to ``env_config``
+    values for user, kid, and price-region labels.
+
+    Returns:
+        Dictionary with keys: ``stores`` (list of ``{id, name, short, color}``),
+        ``default_user``, ``default_kid``, and ``price_region``.
+    """
     raw = _PROFILE_DATA.get("shopping")
     raw = raw if isinstance(raw, dict) else {}
     stores_raw = raw.get("stores")
     stores: list[dict[str, str]] = []
     if isinstance(stores_raw, list):
         for st in stores_raw:
+            # Require at least id and name for a store definition to be usable in the UI
             if isinstance(st, dict) and st.get("id") and st.get("name"):
                 stores.append({
                     "id": str(st["id"]).strip(),
@@ -296,6 +392,7 @@ def get_shopping_profile() -> dict[str, Any]:
                     "short": str(st.get("short") or st["name"]).strip(),
                     "color": str(st.get("color") or "#38bdf8").strip(),
                 })
+    # Fall back to built-in generic national stores if no custom stores were configured
     if not stores:
         stores = [dict(s) for s in DEFAULT_GENERIC_STORES]
 
@@ -314,7 +411,12 @@ def get_shopping_profile() -> dict[str, Any]:
 
 
 def get_house_profile() -> dict[str, Any]:
-    """Return optional custom house topology (floors, rooms, people, appliances, cameras)."""
+    """Return optional custom house topology (floors, rooms, people, appliances, cameras).
+
+    Returns:
+        Shallow copy of ``_PROFILE_DATA["house"]`` when it is a dict, otherwise
+        an empty dictionary.
+    """
     raw = _PROFILE_DATA.get("house")
     return dict(raw) if isinstance(raw, dict) else {}
 
@@ -323,17 +425,26 @@ def get_house_profile() -> dict[str, Any]:
 # Dashboard Feature Flags
 # ---------------------------------------------------------------------------
 def get_enabled_dashboard_ids(all_dashboard_ids: Iterable[str]) -> list[str]:
-    """Resolve active dashboard IDs after applying ENABLED_DASHBOARDS / DISABLED_DASHBOARDS.
+    """Resolve active dashboard IDs after applying ``ENABLED_DASHBOARDS`` / ``DISABLED_DASHBOARDS``.
 
-    Precedence: ``env_config.ENABLED_DASHBOARDS`` overrides profile-level allowlists, while
-    denylists from both sources are unioned. Overview and Admin Hub stay active unless
-    explicitly denylisted.
+    Precedence: ``env_config.ENABLED_DASHBOARDS`` overrides profile-level allowlists,
+    while denylists from both sources are unioned. Overview (``"lovelace"``) and
+    Admin Hub (``"dashboard-admin"``) stay active unless explicitly denylisted.
+
+    Args:
+        all_dashboard_ids: Canonical ordered iterable of known dashboard IDs.
+
+    Returns:
+        Filtered list of enabled dashboard IDs preserving the original order and
+        casing from ``all_dashboard_ids``.
     """
     canonical = [str(d).strip() for d in all_dashboard_ids if str(d).strip()]
+    # Env allowlist takes precedence over profile JSON allowlist
     enabled_raw = list(env_config.ENABLED_DASHBOARDS or ())
     if not enabled_raw and isinstance(_PROFILE_DATA.get("enabled_dashboards"), list):
         enabled_raw = [str(d).strip() for d in _PROFILE_DATA["enabled_dashboards"] if str(d).strip()]
 
+    # Union denylists from both .env and profile JSON so either source can hide a dashboard
     disabled_raw = list(env_config.DISABLED_DASHBOARDS or ())
     if isinstance(_PROFILE_DATA.get("disabled_dashboards"), list):
         disabled_raw.extend(
@@ -341,6 +452,7 @@ def get_enabled_dashboard_ids(all_dashboard_ids: Iterable[str]) -> list[str]:
         )
     disabled_set = {d.lower() for d in disabled_raw}
 
+    # Apply allowlist mode unless unset or explicitly set to "all"
     if enabled_raw and "all" not in {d.lower() for d in enabled_raw}:
         enabled_set = {d.lower() for d in enabled_raw}
         # Always keep Overview and Admin Hub available unless explicitly disabled
@@ -352,10 +464,21 @@ def get_enabled_dashboard_ids(all_dashboard_ids: Iterable[str]) -> list[str]:
 
 
 def is_dashboard_enabled(dashboard_id: str, all_dashboard_ids: Iterable[str] | None = None) -> bool:
-    """Return True if ``dashboard_id`` is enabled under current env/profile feature flags."""
+    """Check whether ``dashboard_id`` is enabled under current env and profile feature flags.
+
+    Args:
+        dashboard_id: Target dashboard identifier to test (case-insensitive).
+        all_dashboard_ids: Optional full catalog of dashboard IDs; defaults to a
+            single-item pool containing ``dashboard_id``.
+
+    Returns:
+        ``True`` if ``dashboard_id`` is non-empty and survives allowlist/denylist
+        filtering, otherwise ``False``.
+    """
     did = str(dashboard_id or "").strip().lower()
     if not did:
         return False
+    # Ensure the queried ID is present in the candidate pool before evaluating flags
     pool = list(all_dashboard_ids) if all_dashboard_ids is not None else [did]
     if did not in {p.lower() for p in pool}:
         pool.append(did)
@@ -366,7 +489,19 @@ def is_dashboard_enabled(dashboard_id: str, all_dashboard_ids: Iterable[str] | N
 # Public Frontend Payload
 # ---------------------------------------------------------------------------
 def build_public_profile_payload(all_dashboard_ids: Iterable[str] = ()) -> dict[str, Any]:
-    """Build non-secret profile payload served to frontend modules via ``action=hub_profile``."""
+    """Build the non-secret profile payload served to frontend modules via ``action=hub_profile``.
+
+    Args:
+        all_dashboard_ids: Optional iterable of canonical dashboard IDs used to
+            compute ``enabled_dashboards`` and ``disabled_dashboards``.
+
+    Returns:
+        JSON-serializable dictionary with keys: ``ok``, ``profile_loaded``,
+        ``household``, ``env`` (non-secret host/location/station fields),
+        ``enabled_dashboards``, ``disabled_dashboards``, ``house``,
+        ``remote_rooms_order``, ``remote_rooms``, ``vehicles`` (with ``vin``
+        and ``device_id`` stripped), ``school``, and ``shopping``.
+    """
     hh = get_household_profile()
     sch = get_school_profile()
     shop = get_shopping_profile()

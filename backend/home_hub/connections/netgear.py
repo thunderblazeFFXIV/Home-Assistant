@@ -46,9 +46,29 @@ def snmp_v2c_get_sync(
     oids: list[str],
     timeout: float = 1.1,
 ) -> dict[str, int | None]:
-    """Lightweight pure-Python SNMPv2c GetRequest over UDP port 161."""
+    """Perform a blocking pure-Python SNMPv2c GetRequest over UDP port 161.
+
+    Builds an ASN.1/BER-encoded SNMPv2c GetRequest packet with a randomized
+    request ID, sends a single UDP datagram, waits up to ``timeout`` seconds
+    for one reply (up to 4096 bytes), and parses the returned varbinds.
+
+    Args:
+        host: IPv4 address or hostname of the target SNMP agent.
+        community: SNMPv2c read community string.
+        oids: Dotted-decimal OID strings to request in a single PDU batch.
+        timeout: Socket send/receive timeout in seconds.
+
+    Returns:
+        Mapping of dotted-decimal OID string to its decoded integer value (or
+        ``None`` for non-integer / exception varbinds).
+
+    Note:
+        Blocking socket I/O; callers running on the Home Assistant event loop
+        should offload this via ``hass.async_add_executor_job``.
+    """
     # Randomize the SNMP request-id per datagram to prevent stale UDP reply collisions.
     req_id = 1000 + secrets.randbelow(999_000)
+    # Encode the SNMPv2c GetRequest PDU using pure BER helpers before opening the UDP socket.
     pkt = build_snmp_v2c_get_packet(community, oids, req_id)
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.settimeout(timeout)
@@ -56,7 +76,9 @@ def snmp_v2c_get_sync(
         sock.sendto(pkt, (host, 161))
         resp, _ = sock.recvfrom(4096)
     finally:
+        # Always release the UDP file descriptor even on timeout or socket error.
         sock.close()
+    # Decode the BER GetResponse varbind list into {oid: value}.
     return parse_snmp_v2c_response(resp)
 
 
@@ -65,7 +87,37 @@ async def poll_netgear_snmp(
     host: str,
     community: str = DEFAULT_NETGEAR_COMMUNITY,
 ) -> dict[str, Any]:
-    """Query Netgear GS724TPv3 via SNMPv2c for uptime, PoE draw/budget, and active ports."""
+    """Query a Netgear managed PoE+ switch via SNMPv2c for uptime, PoE, and port status.
+
+    Executes up to three offloaded UDP GetRequest batches:
+    1. System uptime (``sysUpTime.0``) plus PoE budget and consumption from
+       ``POWER-ETHERNET-MIB``.
+    2. ``IF-MIB`` operational status (``ifOperStatus``) for ports 1..13.
+    3. ``IF-MIB`` operational status (``ifOperStatus``) for ports 14..26.
+
+    Args:
+        hass: Active Home Assistant instance used to offload blocking UDP calls.
+        host: IPv4 address or hostname of the Netgear switch.
+        community: SNMPv2c read community string (typically from ``secrets.yaml``).
+
+    Returns:
+        Status dictionary with keys:
+        - ``host`` (str): Target switch host.
+        - ``community`` (str): Always empty string to prevent leaking secrets.
+        - ``has_community`` (bool): Whether a non-empty community string was supplied.
+        - ``reachable`` (bool): ``True`` if the initial system/PoE batch succeeded.
+        - ``uptime_sec`` (int | None): Switch uptime in whole seconds.
+        - ``poe_watts`` (int | None): Current PoE power draw in watts.
+        - ``poe_budget_watts`` (int | None): Total PoE power budget in watts.
+        - ``active_ports`` (int | None): Count of ports reporting ``ifOperStatus == 1``.
+        - ``total_ports`` (int): Number of valid ports discovered (defaults to 26).
+        - ``ports`` (list[dict[str, Any]], optional): Present when at least one port
+          responded, containing ``{"port": int, "up": bool}`` entries.
+
+    Note:
+        All UDP/SNMP errors are swallowed so callers receive a partial or
+        ``reachable=False`` snapshot rather than an unhandled exception.
+    """
     out: dict[str, Any] = {
         "host": host,
         "community": "",  # Never echo the SNMP community string back into API responses.
@@ -77,6 +129,7 @@ async def poll_netgear_snmp(
         "active_ports": None,
         "total_ports": 26,
     }
+    # Short-circuit when switch host or community credentials are not configured.
     if not host or not community:
         return out
     try:
@@ -117,12 +170,15 @@ async def poll_netgear_snmp(
                             active_cnt += 1
                         port_states.append({"port": p, "up": is_up})
             except Exception:
+                # Tolerate a dropped port batch so the other half and base telemetry still populate.
                 pass
+        # Only overwrite port summary fields when at least one port returned a valid status.
         if valid_ports > 0:
             out["active_ports"] = active_cnt
             out["total_ports"] = valid_ports
             out["ports"] = port_states
     except Exception:
+        # Leave reachable=False (or partial fields) if the initial SNMP query times out or fails.
         pass
     return out
 

@@ -27,8 +27,32 @@ from .shared import DOMAIN, _LOGGER, _pooled_session
 
 
 async def handle_matter_autopair(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Handle action=matter_autopair modes: status, discover, commission, start, and stop."""
+    """Handle `action=matter_autopair` modes: `status`, `discover`, `commission`, `start`, and `stop`.
+
+    Args:
+        hass: Active Home Assistant instance providing the Matter integration client,
+            light entity components, device/entity registries, and task runner.
+        request: Incoming aiohttp web request with query parameters:
+            - `mode`: Operation mode (`"status"`, `"discover"`, `"commission"`,
+              `"start"`, or `"stop"`; defaults to `"status"`).
+            - `minutes`: Auto-pair loop duration in minutes clamped to `[1.0, 30.0]`
+              (defaults to `15.0`).
+            - `code` / `network_only`: Used by `mode=commission` for manual/QR pairing.
+
+    Returns:
+        JSON `web.Response` whose shape depends on `mode`:
+        - `discover`: `{"ok": True, "count": int, "commissionable": list[dict]}`.
+        - `commission`: `{"ok": True, "node_id", "vendor_name", "product_name",
+          "serial_number", "available"}` (or error with 400/500/503 status).
+        - `start` / `stop` / `status`: `{"ok": True, "state": ap_state}` reflecting
+          `hass.data[DOMAIN]["matter_autopair_state"]`.
+
+    Notes:
+        - `start` cancels any previously running auto-pair task before spawning a new
+          bounded `_autopair_loop` task stored in `hass.data[DOMAIN]["matter_autopair_task"]`.
+    """
     mode_ap = request.query.get("mode", "status").strip().lower()
+    # Clamp auto-pair session window between 1 and 30 minutes
     try:
         dur_min = max(1.0, min(30.0, float(request.query.get("minutes", "15"))))
     except ValueError:
@@ -47,6 +71,7 @@ async def handle_matter_autopair(hass: HomeAssistant, request: web.Request) -> w
     })
     old_task = domain_data.get("matter_autopair_task")
 
+    # Mode 1: One-shot mDNS discovery of currently commissionable Matter nodes
     if mode_ap == "discover":
         from homeassistant.components.matter import get_matter
 
@@ -72,6 +97,7 @@ async def handle_matter_autopair(hass: HomeAssistant, request: web.Request) -> w
             })
         return web.json_response({"ok": True, "count": len(nodes_out), "commissionable": nodes_out})
 
+    # Mode 2: Direct one-off commissioning using a QR payload or numeric manual pairing code
     if mode_ap == "commission":
         from homeassistant.components.matter import get_matter
 
@@ -104,18 +130,27 @@ async def handle_matter_autopair(hass: HomeAssistant, request: web.Request) -> w
                 "network_only": net_only,
             }, status=500)
 
+    # Mode 3: Cancel an in-flight background auto-pair loop
     if mode_ap == "stop":
         if old_task is not None and not old_task.done():
             old_task.cancel()
         ap_state["running"] = False
         return web.json_response({"ok": True, "state": ap_state})
 
+    # Mode 4: Launch bounded background auto-pairing loop for Leviton Matter switches
     if mode_ap == "start":
         if old_task is not None and not old_task.done():
             old_task.cancel()
 
         async def _autopair_loop() -> None:
-            """Poll commissionable Matter nodes until deadline or all Leviton switches pair."""
+            """Poll commissionable Matter nodes until deadline or all Leviton switches pair.
+
+            Returns:
+                None. Continuously indexes cloud Leviton light entities, matches
+                discovered Matter nodes, commissions unpaired switches (using IP+PIN
+                fallback on discriminator collisions), copies friendly names/areas/labels
+                onto Matter device registry entries, and updates `ap_state` in place.
+            """
             from homeassistant.components.matter import get_matter
             from homeassistant.helpers import device_registry as dr_mod
             from homeassistant.helpers import entity_registry as er_mod
@@ -139,6 +174,7 @@ async def handle_matter_autopair(hass: HomeAssistant, request: web.Request) -> w
                         await asyncio.sleep(10.0)
                         continue
 
+                    # Build lookup tables from existing Leviton cloud light entities for cross-matching
                     dev_reg_ap = dr_mod.async_get(hass)
                     ent_reg_ap = er_mod.async_get(hass)
                     l_comp = hass.data.get("entity_components", {}).get("light")
@@ -176,7 +212,17 @@ async def handle_matter_autopair(hass: HomeAssistant, request: web.Request) -> w
                                     by_ip[inf["ip"]] = inf
 
                     def _match_node_to_leviton(nf_obj: Any) -> tuple[dict[str, Any] | None, str | None]:
-                        """Match a commissionable Matter node to a known Leviton switch via EUI-64 MAC, IPv4, or discriminator."""
+                        """Match a commissionable Matter node to a known Leviton switch via EUI-64 MAC, IPv4, or discriminator.
+
+                        Args:
+                            nf_obj: Commissionable node descriptor returned by
+                                `matter_client.discover_commissionable_nodes()`.
+
+                        Returns:
+                            Tuple `(switch_info, ipv4_addr)` where `switch_info` is the
+                            matched Leviton metadata dict (or `None` if unmatched) and
+                            `ipv4_addr` is the first IPv4 address advertised by the node.
+                        """
                         addrs = list(getattr(nf_obj, "addresses", []) or [])
                         ipv4 = next((a for a in addrs if "." in str(a)), None)
                         # 1. Exact MAC from IPv6 EUI-64 (invert RFC 4291 universal/local bit via ^ 0x02)
@@ -209,10 +255,19 @@ async def handle_matter_autopair(hass: HomeAssistant, request: web.Request) -> w
                         return None, ipv4
 
                     def _manual_code_to_pin(manual_code: str) -> int | None:
-                        """Decode the 27-bit Matter setup PIN from an 11- or 21-digit manual pairing code."""
+                        """Decode the 27-bit Matter setup PIN from an 11- or 21-digit manual pairing code.
+
+                        Args:
+                            manual_code: Raw manual pairing code string (with or without hyphens).
+
+                        Returns:
+                            27-bit integer setup PIN per Matter specification bit layout, or
+                            `None` if the stripped digit string is not 11 or 21 digits long.
+                        """
                         digs = re.sub(r"\D", "", str(manual_code or ""))
                         if len(digs) not in (11, 21):
                             return None
+                        # Chunk 1 holds low 14 bits of the PIN; chunk 2 holds upper 13 bits
                         c1 = int(digs[1:6])
                         c2 = int(digs[6:10])
                         return (c1 & 0x3FFF) | ((c2 & 0x1FFF) << 14)
@@ -227,9 +282,11 @@ async def handle_matter_autopair(hass: HomeAssistant, request: web.Request) -> w
                             paired_s.add(ser)
                     ap_state["total_paired"] = len(paired_s)
 
+                    # Stop early once every known Leviton switch is paired on Matter
                     if len(by_s) > 0 and len(paired_s) >= len(by_s):
                         break
 
+                    # Scan LAN via mDNS for switches currently in commissioning mode
                     try:
                         found = await asyncio.wait_for(
                             m_client_ap.discover_commissionable_nodes(),
@@ -238,6 +295,7 @@ async def handle_matter_autopair(hass: HomeAssistant, request: web.Request) -> w
                     except Exception:
                         found = []
 
+                    # Commission each matched, unpaired Leviton switch discovered in this scan
                     for n_f in (found or []):
                         m_sw, node_ip = _match_node_to_leviton(n_f)
                         if not m_sw:
@@ -276,6 +334,7 @@ async def handle_matter_autopair(hass: HomeAssistant, request: web.Request) -> w
                                 "at": time.strftime("%H:%M:%S"),
                             })
                         except Exception as perr:
+                            # Retain only the 12 most recent pairing errors to bound state memory
                             ap_state["errors"] = (ap_state["errors"] + [f"{m_sw['name']}: {type(perr).__name__}"])[-12:]
 
                     # Auto-name & assign Area/Labels on all paired Leviton Matter devices

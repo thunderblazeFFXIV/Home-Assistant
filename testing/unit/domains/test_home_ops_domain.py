@@ -489,6 +489,34 @@ class TestHomeOpsDomain(unittest.IsolatedAsyncioTestCase):
                 r_rev = await home_ops.handle_theme_hub(hass, FakeRequest({"cmd": "status"}))
                 self.assertEqual(r_rev.json()["theme_config"]["theme"], "auto")
 
+            # Admin-configured user birthday triggers confetti even with empty profile birthdays,
+            # and immediately reverts if removed on the same day.
+            with (
+                patch.object(home_ops, "_ensure_global_theme_extra_module", return_value="ok"),
+                patch.object(home_ops.profile_config, "get_household_profile", return_value={"birthdays": []}),
+                patch.object(home_ops.admin, "async_get_configured_birthdays", AsyncMock(return_value=["08-19"])),
+                patch.object(home_ops, "now_ny", return_value=home_ops.datetime.datetime(2026, 8, 19, 9, 0)),
+            ):
+                r_adm_bday = await home_ops.handle_theme_hub(hass, FakeRequest({"cmd": "status"}))
+                self.assertEqual(r_adm_bday.json()["theme_config"]["theme"], "birthday")
+                self.assertEqual(r_adm_bday.json()["theme_config"]["birthdays"], ["08-19"])
+
+            with (
+                patch.object(home_ops, "_ensure_global_theme_extra_module", return_value="ok"),
+                patch.object(home_ops.profile_config, "get_household_profile", return_value={"birthdays": []}),
+                patch.object(home_ops.admin, "async_get_configured_birthdays", AsyncMock(return_value=[])),
+                patch.object(home_ops, "now_ny", return_value=home_ops.datetime.datetime(2026, 8, 19, 9, 5)),
+            ):
+                r_adm_clr = await home_ops.handle_theme_hub(hass, FakeRequest({"cmd": "status"}))
+                self.assertEqual(r_adm_clr.json()["theme_config"]["theme"], "auto")
+                self.assertEqual(r_adm_clr.json()["theme_config"]["birthdays"], [])
+
+            with (
+                patch.object(home_ops, "_ensure_global_theme_extra_module", return_value="ok"),
+                patch.object(home_ops.profile_config, "get_household_profile", return_value={"birthdays": ["06-15"]}),
+                patch.object(home_ops, "now_ny", return_value=home_ops.datetime.datetime(2026, 6, 16, 10, 0)),
+            ):
+
                 r_set = await home_ops.handle_theme_hub(hass, FakeRequest({"cmd": "set", "theme": "winter", "garland": "0", "particles": "1"}))
                 self.assertEqual(r_set.json()["theme_config"]["theme"], "winter")
                 self.assertFalse(r_set.json()["theme_config"]["garland"])

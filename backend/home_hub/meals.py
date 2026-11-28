@@ -99,10 +99,21 @@ _WEBHOOK_DEBOUNCE_SEC = 2.0
 
 
 def _now_ts() -> int:
+    """Return the current local epoch timestamp as whole seconds.
+
+    Returns:
+        Integer Unix timestamp derived from ``now_ny()``.
+    """
     return int(now_ny().timestamp())
 
 
 def _default_store() -> dict[str, Any]:
+    """Build a fresh, empty ``meals_hub`` persistent storage dictionary.
+
+    Returns:
+        Default store schema containing ``version``, ``favorites``, ``index``,
+        ``walmart_overrides``, ``last_sync_ts``, and ``last_import``.
+    """
     return {
         "version": 1,
         "favorites": [],
@@ -114,6 +125,14 @@ def _default_store() -> dict[str, Any]:
 
 
 def _get_lock(hass: HomeAssistant) -> asyncio.Lock:
+    """Return the per-HA-instance ``asyncio.Lock`` guarding ``meals_hub`` store writes.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        Shared ``asyncio.Lock`` stored under ``hass.data[DOMAIN]["meals_hub_lock"]``.
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
     lock = domain_data.get("meals_hub_lock")
     if lock is None:
@@ -123,12 +142,25 @@ def _get_lock(hass: HomeAssistant) -> asyncio.Lock:
 
 
 async def _load_store(hass: HomeAssistant) -> dict[str, Any]:
-    """Return the cached meals_hub store, hydrating and sanitizing from disk on cold start."""
+    """Return the cached ``meals_hub`` store, hydrating and sanitizing from disk on cold start.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        Normalized ``meals_hub`` store dict cached under
+        ``hass.data[DOMAIN]["meals_hub_store"]``.
+
+    Side effects:
+        Reads ``/config/.storage/home_hub.meals_hub.json`` (with legacy
+        fallback) on cache miss and populates ``hass.data``.
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
     cached = domain_data.get("meals_hub_store")
     if isinstance(cached, dict) and isinstance(cached.get("index"), dict):
         return cached
 
+    # Cold start: read persisted store and defensively sanitize every top-level field
     raw = await async_load_storage_json(hass, STORAGE_FILE, _default_store)
     store = _default_store()
     if isinstance(raw, dict):
@@ -152,12 +184,33 @@ async def _load_store(hass: HomeAssistant) -> dict[str, Any]:
 
 
 async def _save_store(hass: HomeAssistant, store: dict[str, Any]) -> None:
-    """Update the in-memory meals_hub store cache and persist to .storage/meals_hub.json."""
+    """Update the in-memory ``meals_hub`` cache and atomically persist to ``.storage``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        store: Full ``meals_hub`` store dictionary to cache and save.
+
+    Returns:
+        None.
+
+    Side effects:
+        Updates ``hass.data[DOMAIN]["meals_hub_store"]`` and performs an atomic
+        write to ``.storage/home_hub.meals_hub.json``.
+    """
     hass.data.setdefault(DOMAIN, {})["meals_hub_store"] = store
     await async_save_storage_json(hass, STORAGE_FILE, store)
 
 
 def _get_indexer_state(hass: HomeAssistant) -> dict[str, Any]:
+    """Return the mutable live progress dictionary for the background detail indexer.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        Dict tracking ``running``, ``total``, ``processed``, ``started_at``,
+        ``finished_at``, and ``error``.
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
     state = domain_data.get("meals_indexer_state")
     if not isinstance(state, dict):
@@ -174,6 +227,17 @@ def _get_indexer_state(hass: HomeAssistant) -> dict[str, Any]:
 
 
 def _get_import_state(hass: HomeAssistant) -> dict[str, Any]:
+    """Return the mutable live progress dictionary for the background sitemap importer.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        Dict tracking run flags, counters (``total_found``, ``already_existing``,
+        ``queued``, ``imported``, ``failed``, ``skipped``), ``current_url``,
+        rolling ``recent_imported``/``recent_errors`` lists, timestamps, and
+        ``error``.
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
     state = domain_data.get("meals_import_state")
     if not isinstance(state, dict):
@@ -199,6 +263,17 @@ def _get_import_state(hass: HomeAssistant) -> dict[str, Any]:
 
 
 def _public_import_state(hass: HomeAssistant) -> dict[str, Any]:
+    """Return a shallow API-safe snapshot of sitemap import progress.
+
+    Trims ``recent_imported`` and ``recent_errors`` to their latest 10 entries
+    so status polling responses stay compact.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        Copied import-state dict suitable for JSON serialization.
+    """
     st = dict(_get_import_state(hass))
     st["recent_imported"] = list(st.get("recent_imported") or [])[-10:]
     st["recent_errors"] = list(st.get("recent_errors") or [])[-10:]
@@ -214,9 +289,23 @@ async def _sync_recipe_list_into_index(
     *,
     force_full: bool = False,
 ) -> tuple[bool, int, list[str], str]:
-    """Fetch all recipe summaries from Mealie and merge into local index.
+    """Fetch all recipe summaries from Mealie and merge them into the local index.
 
-    Returns ``(ok, total_recipes, slugs_needing_detail, error)``.
+    Preserves previously cached detail fields (ingredients, tools, Walmart
+    stats) during summary refresh so UI percentages never regress to zero,
+    prunes recipes deleted from Mealie, and returns the list of slugs that
+    need a full detail fetch.
+
+    Args:
+        hass: Active Home Assistant instance.
+        force_full: When ``True``, queues every recipe slug for a full detail
+            refresh regardless of cached timestamps.
+
+    Returns:
+        Tuple ``(ok, total_recipes, slugs_needing_detail, error)``.
+
+    Side effects:
+        Updates and persists ``.storage/home_hub.meals_hub.json`` under lock.
     """
     ok, raw_items, total, err = await mealie_conn.async_list_all_recipes_raw(hass)
     if not ok:
@@ -242,6 +331,7 @@ async def _sync_recipe_list_into_index(
 
             entry = build_indexed_recipe(raw, existing=existing)
             idx[rid] = entry
+            # Queue detail fetch for newly discovered, modified, or force-refreshed recipes
             if slug and (not entry.get("has_detail") or updated_changed or force_full):
                 needs_detail.append(slug)
 
@@ -260,10 +350,25 @@ async def _async_classify_recipe_with_gemini(
     hass: HomeAssistant,
     raw_rec: dict[str, Any],
 ) -> dict[str, list[str]] | None:
-    """Use Gemini to classify a new Mealie recipe's meant_for categories, diets, and full kitchen tools."""
+    """Classify a Mealie recipe's categories, diets, and kitchen tools via Gemini.
+
+    Sends compact recipe metadata, ingredients, and instructions to Gemini and
+    strictly validates the returned JSON against canonical Mealie category and
+    diet allow-lists.
+
+    Args:
+        hass: Active Home Assistant instance.
+        raw_rec: Full Mealie recipe payload dict.
+
+    Returns:
+        Dict with keys ``categories``, ``diets``, and ``tools`` on valid
+        classification, or ``None`` if Gemini errors or returns no valid
+        categories.
+    """
     name = str(raw_rec.get("name") or "").strip()
     if not name:
         return None
+    # Build bounded context excerpts so Gemini prompt size stays fast and predictable
     desc = str(raw_rec.get("description") or "").strip()[:240]
     org_url = str(raw_rec.get("orgURL") or "").strip()
     ings = [
@@ -311,6 +416,7 @@ async def _async_classify_recipe_with_gemini(
     if err or not isinstance(parsed, dict):
         return None
 
+    # Validate and canonicalize Gemini outputs against strict Mealie vocabularies
     cat_map = {c.lower(): c for c in MEALIE_MEANT_FOR_CATEGORIES}
     diet_map = {d.lower(): d for d in DIET_ID_TO_MEALIE_TAG.values()}
 
@@ -346,10 +452,29 @@ async def async_enrich_recipe_in_mealie(
     recipe_data: dict[str, Any] | None = None,
     use_ai: bool = True,
 ) -> tuple[bool, bool, dict[str, Any] | None, str]:
-    """Enrich a Mealie recipe with canonical categories, tags (incl. Gluten-Free), full tools, and split salt/pepper.
+    """Enrich a Mealie recipe in place so Mealie remains the single source of truth.
 
-    Uses Gemini classification when ``use_ai=True`` with deterministic ``meals_helpers`` fallback &
-    utensil augmentation, then pushes updates back to Mealie via PATCH.
+    Combines Gemini classification (when ``use_ai=True``) with deterministic
+    ``meals_helpers`` course/protein/tool detection, resolves ``or`` tool
+    alternatives, deduplicates paired WPRM ingredient/instruction rows, splits
+    combined salt-and-pepper lines, and PATCHes all updates directly back to
+    Mealie.
+
+    Args:
+        hass: Active Home Assistant instance.
+        slug: Mealie recipe slug to enrich.
+        recipe_data: Optional already-fetched Mealie recipe dict to avoid an
+            extra GET round-trip.
+        use_ai: Whether to invoke Gemini classification before falling back to
+            deterministic rules.
+
+    Returns:
+        Tuple ``(ok, changed, updated_recipe_dict, error)`` from
+        ``mealie_conn.async_sync_recipe_metadata_to_mealie``.
+
+    Side effects:
+        PATCHes recipe categories, tags, tools, ingredients, and instructions
+        directly on the Mealie v3 server.
     """
     rec = recipe_data
     if not isinstance(rec, dict):
@@ -362,6 +487,7 @@ async def async_enrich_recipe_in_mealie(
     if not eff_slug:
         return False, False, rec, "slug is required"
 
+    # Compute deterministic baseline and optional Gemini AI classification
     det_plan = build_deterministic_mealie_enrichment(rec)
     ai_plan = await _async_classify_recipe_with_gemini(hass, rec) if use_ai else None
 
@@ -392,6 +518,7 @@ async def async_enrich_recipe_in_mealie(
         has_ingredients=bool(ing_texts),
     )
 
+    # Assemble canonical Mealie tags: categories + Salad/Soup sub-courses + diets + proteins
     tags: list[str] = list(categories)
     desc_courses = detect_courses(
         str(rec.get("name") or ""),
@@ -417,10 +544,12 @@ async def async_enrich_recipe_in_mealie(
         list(ai_plan.get("tools") if ai_plan else []) + detect_all_mealie_tools(inst_joined, " ".join(ing_texts)),
         inst_joined,
     )
+    # Tag No-Cook when instructions are present and no heating appliance is required
     heat_names = {"oven", "stovetop", "slow cooker", "instant pot", "air fryer", "microwave", "grill", "waffle maker"}
     if not any(t.lower() in heat_names for t in tools) and inst_joined.strip():
         tools.append("No-Cook")
 
+    # Normalize duplicated WPRM pairs and split combined salt/pepper lines before patching Mealie
     deduped_ings, dup_ing_cnt = dedupe_paired_mealie_ingredients(rec.get("recipeIngredient"))
     updated_ings, split_cnt = split_mealie_recipe_ingredients(deduped_ings)
     deduped_insts, dup_inst_cnt = dedupe_paired_mealie_instructions(rec.get("recipeInstructions"))
@@ -444,7 +573,23 @@ async def _run_background_detail_indexer(
     hass: HomeAssistant,
     slugs: list[str],
 ) -> None:
-    """Fetch full recipe details in batches to populate exact tools, proteins, and ingredients."""
+    """Fetch full recipe details in batches, auto-enrich in Mealie, and update the local index.
+
+    Runs as a single background HA task, updates ``meals_indexer_state`` after
+    each batch of 16 recipes, persists updated index entries atomically, and
+    recomputes Walmart coverage statistics on completion.
+
+    Args:
+        hass: Active Home Assistant instance.
+        slugs: List of Mealie recipe slugs requiring full detail indexing.
+
+    Returns:
+        None.
+
+    Side effects:
+        PATCHes un-enriched recipes back to Mealie, writes updated entries to
+        ``.storage/home_hub.meals_hub.json``, and triggers Walmart alignment.
+    """
     state = _get_indexer_state(hass)
     state.update({
         "running": True,
@@ -481,6 +626,7 @@ async def _run_background_detail_indexer(
                     if e_ok and isinstance(e_rec, dict):
                         rec = e_rec
                 else:
+                    # Still enforce ingredient deduplication and salt/pepper splitting on already-enriched recipes
                     deduped_ings, dup_ing_cnt = dedupe_paired_mealie_ingredients(rec.get("recipeIngredient"))
                     updated_ings, split_cnt = split_mealie_recipe_ingredients(deduped_ings)
                     deduped_insts, dup_inst_cnt = dedupe_paired_mealie_instructions(rec.get("recipeInstructions"))
@@ -497,6 +643,7 @@ async def _run_background_detail_indexer(
                             rec = p_rec
                 normalized_details.append(rec)
 
+            # Persist the processed batch under lock so concurrent reads see fresh progress
             changed = False
             async with _get_lock(hass):
                 store = await _load_store(hass)
@@ -528,7 +675,20 @@ async def _run_background_detail_indexer(
 
 
 def _schedule_detail_indexer(hass: HomeAssistant, slugs: list[str]) -> bool:
-    """Kick off background detail indexing if slugs remain and no indexer task is running."""
+    """Kick off background detail indexing if slugs remain and no indexer task is active.
+
+    Args:
+        hass: Active Home Assistant instance.
+        slugs: Recipe slugs queued for background detail fetching.
+
+    Returns:
+        ``True`` if a new background task was scheduled, ``False`` if ``slugs``
+        is empty or an indexer task is already running.
+
+    Side effects:
+        Creates an HA background task and stores its handle under
+        ``hass.data[DOMAIN]["meals_indexer_task"]``.
+    """
     if not slugs:
         return False
     domain_data = hass.data.setdefault(DOMAIN, {})
@@ -546,7 +706,21 @@ async def _ensure_index_fresh(
     force: bool = False,
     force_full: bool = False,
 ) -> dict[str, Any]:
-    """Ensure local recipe index is populated and kick off background detail indexing if needed."""
+    """Ensure the local recipe index is within TTL and schedule detail indexing if needed.
+
+    Args:
+        hass: Active Home Assistant instance.
+        force: Force a Mealie summary list refresh regardless of TTL.
+        force_full: Force both a summary refresh and full detail re-fetch for
+            all recipes.
+
+    Returns:
+        Up-to-date ``meals_hub`` store dictionary.
+
+    Side effects:
+        May sync from Mealie, write ``.storage/home_hub.meals_hub.json``, and
+        spawn ``_run_background_detail_indexer`` for unindexed slugs.
+    """
     store = await _load_store(hass)
     idx = store.get("index") or {}
     age = time.time() - float(store.get("last_sync_ts") or 0)
@@ -556,6 +730,7 @@ async def _ensure_index_fresh(
             _schedule_detail_indexer(hass, needs_detail)
         store = await _load_store(hass)
     else:
+        # Even when summaries are fresh, finish detailing any entries lacking full metadata
         unindexed = [
             str(r.get("slug") or "")
             for r in idx.values()
@@ -571,7 +746,17 @@ async def _ensure_index_fresh(
 # ---------------------------------------------------------------------------
 
 async def _collect_existing_mealie_keys(hass: HomeAssistant) -> tuple[set[str], set[str], int]:
-    """Return (normalized_org_urls, existing_slugs, total_count) across all recipes in Mealie."""
+    """Collect normalized ``orgURL`` values and lowercase slugs across all Mealie recipes.
+
+    Merges live Mealie summary listings with cached local index entries because
+    some Mealie list endpoints omit ``orgURL`` until recipe detail is fetched.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        Tuple ``(normalized_org_urls, existing_slugs, total_count)``.
+    """
     store = await _load_store(hass)
     ok, raw_items, total, _ = await mealie_conn.async_list_all_recipes_raw(hass)
     org_urls: set[str] = set()
@@ -603,7 +788,17 @@ async def _collect_existing_mealie_keys(hass: HomeAssistant) -> tuple[set[str], 
 
 
 def _url_already_in_mealie(url: str, org_urls: set[str], slugs: set[str]) -> bool:
-    """Check whether a candidate recipe URL already exists in Mealie by orgURL or slug."""
+    """Check whether a candidate recipe URL already exists in Mealie by ``orgURL`` or slug.
+
+    Args:
+        url: Candidate recipe page URL discovered from a sitemap.
+        org_urls: Set of normalized source URLs already stored in Mealie.
+        slugs: Set of lowercase recipe slugs already stored in Mealie.
+
+    Returns:
+        ``True`` if the URL or its trailing path slug matches an existing
+        Mealie recipe, otherwise ``False``.
+    """
     norm = normalize_source_url(url)
     if norm and norm in org_urls:
         return True
@@ -615,7 +810,18 @@ def _url_already_in_mealie(url: str, org_urls: set[str], slugs: set[str]) -> boo
 
 
 async def _cmd_sitemap_preview(hass: HomeAssistant, params: dict[str, Any]) -> dict[str, Any]:
-    """Preview a recipe sitemap by diffing discovered URLs against existing Mealie recipes."""
+    """Preview a recipe sitemap by diffing discovered URLs against existing Mealie recipes.
+
+    Args:
+        hass: Active Home Assistant instance.
+        params: Command parameters accepting optional ``url`` or
+            ``sitemap_url`` (defaults to ``DEFAULT_DOWNSHIFTOLOGY_SITEMAP``).
+
+    Returns:
+        Dict with ``ok``, ``sitemap_url``, ``total_found``,
+        ``already_existing``, ``new_to_import``, ``mealie_total``, and
+        ``sample_urls`` (up to 8 URLs), or ``{"ok": False, "error": ...}``.
+    """
     target_url = str(params.get("url") or params.get("sitemap_url") or DEFAULT_DOWNSHIFTOLOGY_SITEMAP).strip()
     ok, urls, resolved_url, err = await mealie_conn.async_fetch_sitemap_recipe_urls(hass, target_url)
     if not ok:
@@ -643,7 +849,27 @@ async def _run_sitemap_import_job(
     limit: int = 0,
     concurrency: int = 3,
 ) -> None:
-    """Background task that imports all new recipe URLs from a sitemap into Mealie."""
+    """Background task that imports new recipe URLs from a sitemap into Mealie.
+
+    Deduplicates against live Mealie recipes, processes pending URLs in bounded
+    waves of 15 with concurrency throttling, auto-splits multi-recipe WPRM pages,
+    deletes non-recipe how-to guides, enriches every imported recipe directly
+    in Mealie, and batches local index persistence.
+
+    Args:
+        hass: Active Home Assistant instance.
+        sitemap_url: XML sitemap URL to crawl for recipe links.
+        limit: Optional cap on number of new URLs to import (``0`` = unlimited).
+        concurrency: Max concurrent recipe imports (clamped to ``1..5``).
+
+    Returns:
+        None.
+
+    Side effects:
+        Mutates ``meals_import_state``, creates/enriches/deletes recipes in
+        Mealie, and persists ``index`` and ``last_import`` to
+        ``.storage/home_hub.meals_hub.json``.
+    """
     state = _get_import_state(hass)
     state.update({
         "running": True,
@@ -664,6 +890,7 @@ async def _run_sitemap_import_job(
     })
 
     try:
+        # Phase 1: Fetch sitemap URLs
         ok, urls, resolved_url, err = await mealie_conn.async_fetch_sitemap_recipe_urls(hass, sitemap_url)
         if not ok or not urls:
             state["error"] = err or "No recipe URLs found in sitemap"
@@ -672,7 +899,7 @@ async def _run_sitemap_import_job(
         state["sitemap_url"] = resolved_url or sitemap_url
         state["total_found"] = len(urls)
 
-        # Ensure we have orgURLs for existing recipes so deduplication is rock-solid
+        # Phase 2: Ensure we have orgURLs for existing recipes so deduplication is rock-solid
         await _sync_recipe_list_into_index(hass, force_full=False)
         store = await _load_store(hass)
         unindexed_existing = [
@@ -692,6 +919,7 @@ async def _run_sitemap_import_job(
                             idx[rid] = build_indexed_recipe(rec, existing=idx.get(rid))
                 await _save_store(hass, store)
 
+        # Phase 3: Diff sitemap URLs against Mealie and apply optional import limit
         org_urls, slugs, _ = await _collect_existing_mealie_keys(hass)
         pending: list[str] = []
         for u in urls:
@@ -712,6 +940,15 @@ async def _run_sitemap_import_job(
         flush_lock = asyncio.Lock()
 
         async def _flush_index(force: bool = False) -> None:
+            """Flush batched newly imported recipe index entries to ``.storage``.
+
+            Args:
+                force: When ``True``, flushes even if fewer than 8 entries are
+                    buffered.
+
+            Returns:
+                None.
+            """
             # Batch index writes every 8 imported recipes to avoid excessive .storage disk churn
             async with flush_lock:
                 if not pending_index_updates or (not force and len(pending_index_updates) < 8):
@@ -729,6 +966,18 @@ async def _run_sitemap_import_job(
                 await _save_store(hass, st)
 
         async def _import_one(url: str) -> None:
+            """Import, validate, enrich, and queue-index a single recipe URL.
+
+            Respects ``stop_requested``, auto-splits bundled multi-recipe
+            pages, retries once on transient HTTP/timeout errors, removes
+            non-recipe how-to guides from Mealie, and updates job counters.
+
+            Args:
+                url: Candidate recipe page URL to import.
+
+            Returns:
+                None.
+            """
             if state.get("stop_requested"):
                 state["skipped"] += 1
                 return
@@ -778,6 +1027,7 @@ async def _run_sitemap_import_job(
                         if not raw_det.get("orgURL"):
                             raw_det["orgURL"] = url
                         raw_ings = raw_det.get("recipeIngredient") or []
+                        # Delete imported how-to articles immediately so they never pollute Mealie
                         if is_non_recipe_howto_recipe(
                             raw_det.get("name"),
                             url=url,
@@ -787,6 +1037,7 @@ async def _run_sitemap_import_job(
                             state["skipped"] += 1
                             await asyncio.sleep(0.25)
                             return
+                        # Enrich newly imported recipe directly in Mealie before indexing locally
                         _, _, norm_rec, _ = await async_enrich_recipe_in_mealie(
                             hass,
                             slug,
@@ -832,6 +1083,7 @@ async def _run_sitemap_import_job(
         _LOGGER.debug("Sitemap bulk import error: %s", err)
         state["error"] = str(err)
     finally:
+        # Always mark job stopped and persist the final import summary snapshot
         state["running"] = False
         state["current_url"] = ""
         state["finished_at"] = _now_ts()
@@ -856,7 +1108,19 @@ async def _run_sitemap_import_job(
 # ---------------------------------------------------------------------------
 
 async def _cmd_ai_suggest(hass: HomeAssistant, params: dict[str, Any]) -> dict[str, Any]:
-    """Generate a structured recipe draft via Gemini AI Chef normalized to Shopping Hub aisles."""
+    """Generate a structured recipe draft via Gemini AI Chef normalized to Shopping Hub aisles.
+
+    Args:
+        hass: Active Home Assistant instance.
+        params: Command parameters expecting ``meal`` (or ``q``) and optional
+            ``dietary`` preference (defaults to ``"gluten-free"``).
+
+    Returns:
+        Dict ``{"ok": True, "recipe": {...}}`` containing ``name``,
+        ``description``, ``servings``, ``prepTime``, ``cookTime``,
+        ``totalTime``, ``tools``, normalized ``ingredients``, and
+        ``instructions`` — or ``{"ok": False, "error": ...}``.
+    """
     prompt_meal = str(params.get("meal") or params.get("q") or "").strip()
     dietary = str(params.get("dietary") or "gluten-free").strip()
     if not prompt_meal:
@@ -891,6 +1155,7 @@ async def _cmd_ai_suggest(hass: HomeAssistant, params: dict[str, Any]) -> dict[s
     if err or not isinstance(parsed, dict):
         return {"ok": False, "error": err or "AI Chef could not generate a recipe right now"}
 
+    # Normalize each generated ingredient against Shopping Hub aisle taxonomy and float pricing
     raw_ings = parsed.get("ingredients") if isinstance(parsed.get("ingredients"), list) else []
     ingredients: list[dict[str, Any]] = []
     for item in raw_ings:
@@ -937,7 +1202,16 @@ async def _get_on_hand_tools_info(
     *,
     force: bool = False,
 ) -> tuple[set[str], list[str]]:
-    """Return ``(on_hand_tool_ids, sorted_on_hand_tool_names)`` straight from Mealie's /api/organizers/tools."""
+    """Return ``(on_hand_tool_ids, sorted_on_hand_tool_names)`` from Mealie's tools API.
+
+    Args:
+        hass: Active Home Assistant instance.
+        force: When ``True``, bypasses the connector's cached tools inventory.
+
+    Returns:
+        Tuple of normalized on-hand tool IDs and sorted display names (or
+        ``(set(), [])`` if Mealie is unreachable).
+    """
     try:
         inv = await mealie_conn.async_get_tools_inventory(hass, force=force)
     except Exception:
@@ -948,7 +1222,27 @@ async def _get_on_hand_tools_info(
 
 
 async def _cmd_ai_plan(hass: HomeAssistant, params: dict[str, Any]) -> dict[str, Any]:
-    """Curate a 1-day or 7-day meal plan strictly from existing cookbook recipes matching specifications."""
+    """Curate a 1-day or 7-day meal plan strictly from existing cookbook recipes.
+
+    Applies hard dietary, ingredient-avoidance, protein, and kitchen-tool
+    constraints deterministically before prompting Gemini so AI selections can
+    only choose verified cookbook slugs, falling back to a deterministic
+    cookbook planner if Gemini fails.
+
+    Args:
+        hass: Active Home Assistant instance.
+        params: Planning options including ``specs``/``prompt``, ``scope``,
+            ``start_date``, ``slots``, ``avoid_ingredients``,
+            ``exclude_proteins``, ``include_proteins``, ``only_tools``,
+            ``include_tools``, ``exclude_tools``, ``on_hand_tools``, ``diets``,
+            ``max_minutes``, and ``favorites_first``.
+
+    Returns:
+        Dict containing ``ok``, ``scope``, ``start_date``, ``end_date``,
+        ``slots``, ``chef_summary``, ``used_ai``, ``ai_note``,
+        ``applied_constraints``, ``relaxed_notes``, ``matching_pool_count``,
+        ``library_total``, hydrated ``days``, and ``alternatives_by_slot``.
+    """
     store = await _ensure_index_fresh(hass, force=False)
     idx = store.get("index") or {}
     all_recipes = [r for r in idx.values() if isinstance(r, dict) and r.get("slug")]
@@ -957,6 +1251,7 @@ async def _cmd_ai_plan(hass: HomeAssistant, params: dict[str, Any]) -> dict[str,
     if not all_recipes:
         return {"ok": False, "error": "No recipes found in your cookbook yet. Sync or import recipes first."}
 
+    # Parse structured and free-text constraints into a canonical planning spec
     spec = parse_ai_plan_spec(
         str(params.get("specs") or params.get("prompt") or ""),
         scope=str(params.get("scope") or "week"),
@@ -998,6 +1293,7 @@ async def _cmd_ai_plan(hass: HomeAssistant, params: dict[str, Any]) -> dict[str,
             "library_total": len(all_recipes),
         }
 
+    # Narrow to a balanced <=65 recipe shortlist to fit comfortably in Gemini's context window
     shortlist = select_candidate_pool_for_prompt(
         candidates,
         slots=spec["slots"],
@@ -1057,6 +1353,7 @@ async def _cmd_ai_plan(hass: HomeAssistant, params: dict[str, Any]) -> dict[str,
         timeout=35.0,
     )
 
+    # Hydrate and validate AI selections against the verified pool, or run deterministic fallback
     used_ai = False
     chef_summary = ""
     if not err and isinstance(parsed, dict) and isinstance(parsed.get("days"), list):
@@ -1081,6 +1378,7 @@ async def _cmd_ai_plan(hass: HomeAssistant, params: dict[str, Any]) -> dict[str,
             f"{len(candidates)} matching recipes in your cookbook."
         )
 
+    # Build swap-in alternatives per slot excluding recipes already placed in the plan
     used_slugs = {
         str(m.get("slug") or "")
         for d in plan_days
@@ -1113,7 +1411,24 @@ async def _cmd_ai_plan(hass: HomeAssistant, params: dict[str, Any]) -> dict[str,
 
 
 async def _cmd_mealplan_bulk_add(hass: HomeAssistant, params: dict[str, Any]) -> dict[str, Any]:
-    """Apply a batch of planned meals into Mealie's Meal Calendar (optionally replacing existing)."""
+    """Apply a batch of planned meals into Mealie's Meal Calendar.
+
+    Optionally clears existing Mealie mealplan entries on the target dates when
+    ``replace_existing`` is truthy before inserting each validated meal entry.
+
+    Args:
+        hass: Active Home Assistant instance.
+        params: Command parameters containing ``entries`` (list of dicts or
+            JSON string) and optional ``replace_existing`` boolean flag.
+
+    Returns:
+        Dict with ``ok``, ``added``, ``removed``, ``start_date``, ``end_date``,
+        ``errors`` (up to 10), and ``error``.
+
+    Side effects:
+        Deletes (if replacing) and creates mealplan entries on the Mealie v3
+        server.
+    """
     raw_entries = params.get("entries")
     if isinstance(raw_entries, str):
         try:
@@ -1123,6 +1438,7 @@ async def _cmd_mealplan_bulk_add(hass: HomeAssistant, params: dict[str, Any]) ->
     if not isinstance(raw_entries, list) or not raw_entries:
         return {"ok": False, "error": "entries list is required"}
 
+    # Normalize incoming meal entries and collect unique target dates
     cleaned: list[dict[str, str]] = []
     target_dates: set[str] = set()
     for item in raw_entries:
@@ -1146,6 +1462,7 @@ async def _cmd_mealplan_bulk_add(hass: HomeAssistant, params: dict[str, Any]) ->
     start_d = min(target_dates)
     end_d = max(target_dates)
 
+    # Clear existing calendar entries on target dates first when overwrite mode is enabled
     if replace_existing:
         mp_data = await mealie_conn.async_list_mealplan(hass, start_date=start_d, end_date=end_d)
         if isinstance(mp_data, dict) and mp_data.get("ok"):
@@ -1159,6 +1476,7 @@ async def _cmd_mealplan_bulk_add(hass: HomeAssistant, params: dict[str, Any]) ->
                         if del_res.get("ok"):
                             removed += 1
 
+    # Insert each planned meal into Mealie and collect any per-entry errors
     added = 0
     for item in cleaned:
         res = await mealie_conn.async_add_mealplan(
@@ -1190,6 +1508,15 @@ async def _cmd_mealplan_bulk_add(hass: HomeAssistant, params: dict[str, Any]) ->
 
 
 def _parse_bool_param(val: Any, default: bool = False) -> bool:
+    """Coerce a query or service parameter value to a boolean.
+
+    Args:
+        val: Raw boolean, string, number, or ``None`` input.
+        default: Fallback boolean returned for ``None`` or unrecognized values.
+
+    Returns:
+        Parsed boolean value.
+    """
     if isinstance(val, bool):
         return val
     if val is None:
@@ -1203,7 +1530,15 @@ def _parse_bool_param(val: Any, default: bool = False) -> bool:
 
 
 async def _get_walmart_catalog(hass: HomeAssistant) -> list[dict[str, Any]]:
-    """Build the edible Walmart product index from Shopping Hub's live history + verified grocery staples."""
+    """Build the edible Walmart product index from Shopping Hub history and staples.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        List of normalized Walmart catalog product dicts produced by
+        ``build_walmart_catalog_index``.
+    """
     async with shopping._get_lock(hass):
         shop_data = await shopping._load_data(hass)
         history_map = dict(shop_data.get("history") or {})
@@ -1211,7 +1546,20 @@ async def _get_walmart_catalog(hass: HomeAssistant) -> list[dict[str, Any]]:
 
 
 async def _align_all_indexed_recipes_to_walmart(hass: HomeAssistant) -> dict[str, Any]:
-    """Compute and persist Walmart alignment coverage across every indexed recipe."""
+    """Compute and persist Walmart alignment coverage across every indexed recipe.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        Summary dict containing ``ok``, ``walmart_catalog_size``,
+        ``overrides_count``, ``recipes_total``, ``recipes_with_matches``,
+        ``ingredients_matched``, ``ingredients_total``, and ``overall_pct``.
+
+    Side effects:
+        Updates ``walmart_matched``, ``walmart_total``, and ``walmart_pct`` on
+        each recipe entry and saves ``.storage/home_hub.meals_hub.json``.
+    """
     wm_catalog = await _get_walmart_catalog(hass)
     async with _get_lock(hass):
         store = await _load_store(hass)
@@ -1258,12 +1606,32 @@ def _build_walmart_cart_payload(
     recipe_names: list[str],
     summary: dict[str, Any],
 ) -> dict[str, Any]:
-    """Deduplicate aligned Walmart items by us_item_id and split into ready / unmatched / skipped."""
+    """Deduplicate aligned Walmart items by ``us_item_id`` and partition cart buckets.
+
+    Splits enriched ingredients into ``ready`` (deduplicated by Walmart item
+    ID with summed quantities capped at 99), ``unmatched``, and ``skipped``
+    (pantry/water staples), then builds a one-click Walmart cart deep link.
+
+    Args:
+        enriched_ingredients: Output ingredient list from
+            ``align_ingredients_to_walmart``.
+        label: Human-readable title for the cart preview (recipe name or date
+            range).
+        recipe_names: List of source recipe names contributing to the cart.
+        summary: Alignment statistics dictionary from
+            ``align_ingredients_to_walmart``.
+
+    Returns:
+        Dict with ``ok``, ``label``, ``recipe_names``, ``ready``, ``unmatched``,
+        ``skipped``, ``summary`` (augmented with ``ready_unique`` and
+        ``est_total``), and ``cart_url``.
+    """
     ready_by_uid: dict[str, dict[str, Any]] = {}
     unmatched: list[dict[str, Any]] = []
     skipped: list[str] = []
 
     for ing in enriched_ingredients:
+        # Pantry/zero-purchase staples (e.g. water, ice) are listed separately as skipped
         if ing.get("skip_walmart"):
             nm = str(ing.get("name") or "").strip()
             if nm and nm not in skipped:
@@ -1296,6 +1664,7 @@ def _build_walmart_cart_payload(
                     "aisle": ing.get("aisle") or "other",
                 }
             else:
+                # Merge duplicate Walmart SKUs across multiple recipes/ingredients
                 existing["qty"] = min(99, int(existing["qty"]) + qty_add)
                 if ing_desc and ing_desc not in existing["for_ingredients"]:
                     existing["for_ingredients"].append(ing_desc)
@@ -1342,12 +1711,26 @@ async def _resolve_walmart_product_from_link(
     1. Exact ``us_item_id`` hit in local Shopping Hub + staples catalog (instant, full price/brand/image).
     2. Single polite HTTP GET to extract public JSON-LD / OpenGraph product metadata (backs off on any challenge).
     3. Clean product name parsed directly from the Walmart ``/ip/<Product-Slug>/<id>`` URL path.
+
+    Args:
+        hass: Active Home Assistant instance.
+        raw_url_or_id: User-supplied Walmart product URL or numeric item ID.
+        wm_catalog_by_id: Lookup map of ``us_item_id`` to local catalog entry.
+        fallback_name: Ingredient or user-provided name fallback when metadata
+            cannot be extracted.
+
+    Returns:
+        Tuple ``(product_info_dict, error_message)`` where ``product_info_dict``
+        contains ``us_item_id``, ``name``, ``brand``, ``price``, ``image_url``,
+        and ``extract_source`` (or ``(None, error)`` if no valid item ID was
+        found).
     """
     parsed = parse_walmart_product_url(raw_url_or_id)
     uid = parsed.get("us_item_id") or ""
     if not uid:
         return None, "Could not find a valid 5–15 digit Walmart Item ID in that link"
 
+    # Tier 1: Instant hit in Shopping Hub history + curated grocery staples catalog
     cat_hit = wm_catalog_by_id.get(uid)
     if isinstance(cat_hit, dict):
         return {
@@ -1359,6 +1742,7 @@ async def _resolve_walmart_product_from_link(
             "extract_source": "catalog",
         }, ""
 
+    # Tier 2: Best-effort single HTML fetch for public product JSON-LD/OpenGraph tags
     meta: dict[str, Any] = {}
     fetch_url = parsed.get("raw_url") or ""
     if fetch_url.startswith(("http://", "https://")) and "walmart.com" in fetch_url.lower():
@@ -1379,6 +1763,7 @@ async def _resolve_walmart_product_from_link(
         except Exception:
             meta = {}
 
+    # Tier 3: Fall back to URL path slug or supplied ingredient name
     final_name = (
         str(meta.get("name") or "").strip()
         or str(parsed.get("slug_name") or "").strip()
@@ -1397,7 +1782,17 @@ async def _resolve_walmart_product_from_link(
 
 
 async def _cmd_walmart_missing_review(hass: HomeAssistant, params: dict[str, Any]) -> dict[str, Any]:
-    """Return all cookbook ingredients missing a Walmart match, sorted most-to-least recipes missing."""
+    """Return cookbook ingredients missing a Walmart match, ranked by recipe impact.
+
+    Args:
+        hass: Active Home Assistant instance.
+        params: Optional search filter ``q`` and ``limit`` (clamped to
+            ``10..500``, default ``250``).
+
+    Returns:
+        Dict with ``ok``, ``summary`` (including ``indexing`` and
+        ``indexed_detailed``), ``total``, ``has_more``, and ``items``.
+    """
     store = await _ensure_index_fresh(hass, force=False)
     idx = store.get("index") or {}
     recipes = [r for r in idx.values() if isinstance(r, dict)]
@@ -1429,7 +1824,22 @@ async def _cmd_walmart_missing_review(hass: HomeAssistant, params: dict[str, Any
 
 
 async def _cmd_walmart_align_bulk(hass: HomeAssistant, params: dict[str, Any]) -> dict[str, Any]:
-    """Auto-extract Walmart products from submitted links/IDs and pin all valid matches across the cookbook."""
+    """Resolve submitted Walmart links/IDs concurrently and pin overrides across the cookbook.
+
+    Args:
+        hass: Active Home Assistant instance.
+        params: Command parameters containing ``entries`` (list of dicts or
+            JSON string with ``ingredient``/``walmart_key``,
+            ``walmart_url``/``url``/``us_item_id``, and optional ``name``).
+
+    Returns:
+        Dict with ``ok``, ``saved_count``, ``saved``, ``errors``, ``error``,
+        and updated cookbook ``alignment`` stats.
+
+    Side effects:
+        Persists new ``walmart_overrides`` to ``.storage/home_hub.meals_hub.json``
+        and recomputes Walmart coverage stats for all indexed recipes.
+    """
     raw_entries = params.get("entries")
     if isinstance(raw_entries, str):
         try:
@@ -1442,6 +1852,7 @@ async def _cmd_walmart_align_bulk(hass: HomeAssistant, params: dict[str, Any]) -
     wm_catalog = await _get_walmart_catalog(hass)
     wm_by_id = {str(c.get("us_item_id") or ""): c for c in wm_catalog if c.get("us_item_id")}
 
+    # Validate and normalize each ingredient -> Walmart link pair before launching concurrent resolution
     tasks: list[tuple[str, str, str]] = []
     for item in raw_entries:
         if not isinstance(item, dict):
@@ -1462,6 +1873,16 @@ async def _cmd_walmart_align_bulk(hass: HomeAssistant, params: dict[str, Any]) -
     sem = asyncio.Semaphore(5)
 
     async def _resolve_one(norm_key: str, raw_link: str, opt_name: str) -> tuple[str, dict[str, Any] | None, str]:
+        """Resolve a single Walmart link under the concurrency semaphore.
+
+        Args:
+            norm_key: Normalized ingredient lookup key.
+            raw_link: Walmart URL or numeric item ID.
+            opt_name: Optional caller-supplied display name override.
+
+        Returns:
+            Tuple ``(norm_key, product_info_or_none, error_message)``.
+        """
         async with sem:
             info, err = await _resolve_walmart_product_from_link(
                 hass,
@@ -1475,6 +1896,7 @@ async def _cmd_walmart_align_bulk(hass: HomeAssistant, params: dict[str, Any]) -
 
     resolved = await asyncio.gather(*(_resolve_one(k, u, n) for k, u, n in tasks))
 
+    # Persist all valid resolutions into walmart_overrides in one locked write
     saved: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     async with _get_lock(hass):
@@ -1501,6 +1923,7 @@ async def _cmd_walmart_align_bulk(hass: HomeAssistant, params: dict[str, Any]) -
         if saved:
             await _save_store(hass, store)
 
+    # Recompute cookbook-wide Walmart percentages when at least one override was saved
     alignment = await _align_all_indexed_recipes_to_walmart(hass) if saved else None
     return {
         "ok": len(saved) > 0,
@@ -1522,7 +1945,31 @@ async def _dispatch_meals_cmd(
     cmd: str,
     params: dict[str, Any],
 ) -> dict[str, Any]:
-    """Route a meals_hub command (status, recipes, detail, import, mealplan, Walmart, AI) to its handler."""
+    """Route a ``meals_hub`` command to its Mealie, index, Walmart, or AI handler.
+
+    Handles both HTTP ``action=meals_hub`` commands and Home Assistant
+    WebSocket service calls (``meals_save_recipe``, ``meals_bulk_plan``,
+    ``meals_walmart_align_bulk``).
+
+    Args:
+        hass: Active Home Assistant instance.
+        cmd: Normalized lowercase command name (e.g. ``"status"``,
+            ``"recipes"``, ``"recipe_detail"``, ``"toggle_favorite"``,
+            ``"reindex"``, ``"import_url"``, ``"cleanup_mealie"``,
+            ``"sitemap_*"``, ``"mealplan*"``, ``"walmart_*"``, ``"ai_*"``,
+            ``"save_recipe"``, ``"enrich_mealie"``, ``"webhook_sync"``).
+        params: Merged query/body/service parameters dict.
+
+    Returns:
+        JSON-serializable result dictionary containing ``ok`` and
+        command-specific fields (or ``{"ok": False, "error": ...}``).
+
+    Side effects:
+        Depending on ``cmd``, may read/write ``.storage/home_hub.meals_hub.json``,
+        mutate recipes/mealplans on the Mealie v3 server, or spawn background
+        indexing/import tasks.
+    """
+    # Status & summary telemetry (Mealie health, index progress, taxonomies, on-hand tools)
     if cmd in ("", "status"):
         force_sync = _parse_bool_param(params.get("force"), False)
         st_res = await mealie_conn.async_get_status(hass)
@@ -1547,6 +1994,7 @@ async def _dispatch_meals_cmd(
             "default_sitemap_url": DEFAULT_DOWNSHIFTOLOGY_SITEMAP,
         }
 
+    # Paginated, multi-faceted cookbook search powered by the cached local index
     if cmd == "recipes":
         force_sync = _parse_bool_param(params.get("force"), False)
         store = await _ensure_index_fresh(hass, force=force_sync)
@@ -1617,6 +2065,7 @@ async def _dispatch_meals_cmd(
             "import_job": _public_import_state(hass),
         }
 
+    # Live Mealie recipe detail enriched with Shopping Hub active-list state and Walmart matches
     if cmd == "recipe_detail":
         slug = str(params.get("slug") or "").strip()
         ok, raw_rec = await mealie_conn.async_get_recipe(hass, slug, timeout=15.0)
@@ -1674,6 +2123,7 @@ async def _dispatch_meals_cmd(
             "recipe": detail,
         }
 
+    # Toggle a recipe ID/slug in the persistent favorites list
     if cmd == "toggle_favorite":
         rid = str(params.get("id") or "").strip()
         slug = str(params.get("slug") or "").strip()
@@ -1693,6 +2143,7 @@ async def _dispatch_meals_cmd(
             await _save_store(hass, store)
         return {"ok": True, "id": rid, "slug": slug, "is_favorite": is_fav, "favorites_count": len(favs)}
 
+    # Manual reindex: pull summaries, refresh on-hand tools, and schedule background detail indexing
     if cmd == "reindex":
         full = _parse_bool_param(params.get("full"), False)
         ok, total, needs_detail, err = await _sync_recipe_list_into_index(hass, force_full=full)
@@ -1708,6 +2159,7 @@ async def _dispatch_meals_cmd(
             "indexer": dict(_get_indexer_state(hass)),
         }
 
+    # Single-URL import with how-to exclusion, multi-recipe WPRM auto-split, and immediate Mealie enrichment
     if cmd == "import_url":
         url = str(params.get("url") or "").strip()
         allow_howto = _parse_bool_param(params.get("allow_howto"), False)
@@ -1737,6 +2189,7 @@ async def _dispatch_meals_cmd(
         ok_raw, raw_rec = await mealie_conn.async_get_recipe(hass, slug, timeout=15.0)
         if ok_raw and isinstance(raw_rec, dict):
             raw_ings = raw_rec.get("recipeIngredient") or []
+            # Remove non-recipe how-to articles discovered after scraping
             if not allow_howto and is_non_recipe_howto_recipe(
                 raw_rec.get("name"),
                 url=url,
@@ -1757,6 +2210,7 @@ async def _dispatch_meals_cmd(
     if cmd == "webhook_sync":
         return await _trigger_webhook_sync(hass, params)
 
+    # Batch Mealie maintenance: prune how-to guides and split combined salt/pepper ingredient lines
     if cmd == "cleanup_mealie":
         dry_run = _parse_bool_param(params.get("dry_run"), False)
         remove_howtos = _parse_bool_param(params.get("remove_howtos"), True)
@@ -1809,6 +2263,7 @@ async def _dispatch_meals_cmd(
                                 continue
                         recipes_split += 1
                         lines_split += s_cnt
+        # Resync local index whenever live Mealie edits were applied
         if not dry_run and (howtos_removed or recipes_split > 0):
             ok_s, _tot, needs_d, _ = await _sync_recipe_list_into_index(hass, force_full=True)
             if ok_s and needs_d:
@@ -1824,6 +2279,7 @@ async def _dispatch_meals_cmd(
             "errors": errors[:20],
         }
 
+    # Sitemap preview and background bulk-import lifecycle controls
     if cmd == "sitemap_preview":
         return await _cmd_sitemap_preview(hass, params)
 
@@ -1878,6 +2334,7 @@ async def _dispatch_meals_cmd(
             "import_job": _public_import_state(hass),
         }
 
+    # Mealie Meal Calendar CRUD & aggregated grocery ingredients
     if cmd == "mealplan":
         res = await mealie_conn.async_list_mealplan(
             hass,
@@ -1924,6 +2381,7 @@ async def _dispatch_meals_cmd(
         res["walmart_summary"] = wm_summary
         return res
 
+    # Walmart cart builder (single recipe by slug, or date-range meal plan)
     if cmd == "walmart_cart":
         slug = str(params.get("slug") or "").strip()
         label = str(params.get("label") or "").strip()
@@ -1966,6 +2424,7 @@ async def _dispatch_meals_cmd(
             summary=wm_summary,
         )
 
+    # Local Walmart grocery catalog search (prioritizes gluten-free and frequently purchased items)
     if cmd == "walmart_catalog_search":
         q_str = str(params.get("q") or "").strip().lower()
         q_toks = [t for t in q_str.split() if t]
@@ -1990,6 +2449,7 @@ async def _dispatch_meals_cmd(
         hits.sort(key=lambda x: (not x["is_gf"], -int(x["count"] or 0), x["name"].lower()))
         return {"ok": True, "total": len(hits), "items": hits[:40]}
 
+    # Pin or clear a single manual ingredient -> Walmart SKU override and recompute stats
     if cmd == "walmart_align_save":
         raw_ing = str(params.get("ingredient") or params.get("walmart_key") or "").strip()
         norm_key = normalize_ingredient_for_walmart(raw_ing)
@@ -2031,6 +2491,7 @@ async def _dispatch_meals_cmd(
     if cmd == "walmart_align_bulk":
         return await _cmd_walmart_align_bulk(hass, params)
 
+    # AI Chef, AI Meal Planner & bulk mealplan apply
     if cmd == "ai_suggest":
         return await _cmd_ai_suggest(hass, params)
 
@@ -2040,6 +2501,7 @@ async def _dispatch_meals_cmd(
     if cmd == "mealplan_bulk_add":
         return await _cmd_mealplan_bulk_add(hass, params)
 
+    # Create a custom/AI recipe directly in Mealie, immediately enrich it, and cache its detail
     if cmd == "save_recipe":
         res = await mealie_conn.async_save_recipe(
             hass,
@@ -2054,6 +2516,7 @@ async def _dispatch_meals_cmd(
             await _dispatch_meals_cmd(hass, "recipe_detail", {"slug": res["slug"]})
         return res
 
+    # Batch-enrich un-enriched (or all, if force=1) Mealie recipes up to the configured limit
     if cmd == "enrich_mealie":
         force_all = _parse_bool_param(params.get("force"), False)
         use_ai = _parse_bool_param(params.get("use_ai"), True)
@@ -2117,7 +2580,25 @@ async def _try_autosplit_import_url(
     hass: HomeAssistant,
     url: str,
 ) -> dict[str, Any] | None:
-    """Inspect a recipe URL's HTML before Mealie import and split bundled multi-recipes cleanly."""
+    """Inspect a recipe URL's HTML before Mealie import and split bundled multi-recipes.
+
+    Detects pages embedding multiple WPRM recipe cards (for example a base
+    recipe plus variations), saves each card as an independent Mealie recipe,
+    and enriches every newly created recipe directly in Mealie.
+
+    Args:
+        hass: Active Home Assistant instance.
+        url: Candidate recipe page URL.
+
+    Returns:
+        Dict ``{"slugs": [...], "indexed_recipes": [...]}`` if two or more
+        standalone recipes were created, or ``None`` to fall back to standard
+        single-recipe URL import.
+
+    Side effects:
+        Fetches page HTML, creates multiple recipes on the Mealie server, and
+        enriches each created recipe in Mealie.
+    """
     clean_url = str(url or "").strip()
     if not clean_url.startswith(("http://", "https://")):
         return None
@@ -2128,6 +2609,7 @@ async def _try_autosplit_import_url(
     if len(specs) < 2:
         return None
 
+    # Save each extracted recipe card individually in Mealie and enrich it immediately
     created_slugs: list[str] = []
     indexed_recipes: list[dict[str, Any]] = []
     for sp in specs:
@@ -2162,7 +2644,24 @@ async def _trigger_webhook_sync(
     hass: HomeAssistant,
     payload: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Handle instant push notifications from Mealie webhooks (debounced incremental sync)."""
+    """Handle push notifications from Mealie webhooks with a debounced incremental sync.
+
+    Drops burst deliveries within ``_WEBHOOK_DEBOUNCE_SEC`` seconds and spawns
+    a background task that refreshes on-hand tools, syncs the Mealie recipe
+    list, and schedules detail indexing for modified/new slugs.
+
+    Args:
+        hass: Active Home Assistant instance.
+        payload: Optional decoded JSON payload sent by Mealie's webhook.
+
+    Returns:
+        Dict ``{"ok": True, "debounced": True, "queued": 0}`` when throttled,
+        or ``{"ok": True, "accepted": True, "event": ...}`` when scheduled.
+
+    Side effects:
+        Updates ``meals_webhook_last_ts`` in ``hass.data`` and spawns a
+        background HA sync task.
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
     now = time.time()
     last_ts = float(domain_data.get("meals_webhook_last_ts") or 0.0)
@@ -2171,6 +2670,11 @@ async def _trigger_webhook_sync(
     domain_data["meals_webhook_last_ts"] = now
 
     async def _run_sync() -> None:
+        """Execute the debounced background sync from Mealie into the local index.
+
+        Returns:
+            None.
+        """
         try:
             await _get_on_hand_tools_info(hass, force=True)
             ok_s, _total, needs_detail, _err = await _sync_recipe_list_into_index(hass, force_full=False)
@@ -2188,7 +2692,24 @@ async def _trigger_webhook_sync(
 
 
 def _ensure_meals_engine(hass: HomeAssistant) -> None:
-    """Register Home Assistant WebSocket services & live Mealie push-sync webhook."""
+    """Register Home Assistant WebSocket services and the live Mealie push-sync webhook.
+
+    Idempotently registers ``home_hub.meals_save_recipe``,
+    ``home_hub.meals_bulk_plan``, and ``home_hub.meals_walmart_align_bulk``
+    (with ``SupportsResponse.OPTIONAL`` so large frontend payloads bypass the
+    GET-only status view) plus webhook ``home_hub_mealie_sync``, gated by
+    ``MEALS_ENGINE_VER`` for hot-reload updates.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+
+    Side effects:
+        Registers HA services and an HA webhook handler, and records
+        ``meals_engine_ver`` in ``hass.data[DOMAIN]``.
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
     # Gate re-registration on MEALS_ENGINE_VER so hot-reloads refresh handlers only when bumped
     if domain_data.get("meals_engine_ver") == MEALS_ENGINE_VER:
@@ -2196,14 +2717,38 @@ def _ensure_meals_engine(hass: HomeAssistant) -> None:
     domain_data["meals_engine_ver"] = MEALS_ENGINE_VER
 
     async def _handle_meals_save_svc(call: Any) -> dict[str, Any]:
+        """Handle HA WebSocket service ``home_hub.meals_save_recipe``.
+
+        Args:
+            call: Home Assistant ``ServiceCall`` with recipe fields in ``call.data``.
+
+        Returns:
+            Result dict from ``_dispatch_meals_cmd(..., "save_recipe", ...)``.
+        """
         d = dict(call.data or {})
         return await _dispatch_meals_cmd(hass, "save_recipe", d)
 
     async def _handle_meals_bulk_plan_svc(call: Any) -> dict[str, Any]:
+        """Handle HA WebSocket service ``home_hub.meals_bulk_plan``.
+
+        Args:
+            call: Home Assistant ``ServiceCall`` with mealplan entries in ``call.data``.
+
+        Returns:
+            Result dict from ``_dispatch_meals_cmd(..., "mealplan_bulk_add", ...)``.
+        """
         d = dict(call.data or {})
         return await _dispatch_meals_cmd(hass, "mealplan_bulk_add", d)
 
     async def _handle_meals_walmart_bulk_svc(call: Any) -> dict[str, Any]:
+        """Handle HA WebSocket service ``home_hub.meals_walmart_align_bulk``.
+
+        Args:
+            call: Home Assistant ``ServiceCall`` with Walmart alignment entries in ``call.data``.
+
+        Returns:
+            Result dict from ``_dispatch_meals_cmd(..., "walmart_align_bulk", ...)``.
+        """
         d = dict(call.data or {})
         return await _dispatch_meals_cmd(hass, "walmart_align_bulk", d)
 
@@ -2212,6 +2757,16 @@ def _ensure_meals_engine(hass: HomeAssistant) -> None:
         _webhook_id: str,
         request: web.Request,
     ) -> web.Response:
+        """Receive HTTP webhook callbacks from Mealie and trigger debounced sync.
+
+        Args:
+            _hass: Home Assistant instance passed by the webhook component.
+            _webhook_id: Registered webhook identifier.
+            request: Incoming aiohttp webhook POST request.
+
+        Returns:
+            JSON ``web.Response`` from ``_trigger_webhook_sync``.
+        """
         body: dict[str, Any] = {}
         try:
             txt = await request.text()
@@ -2220,6 +2775,7 @@ def _ensure_meals_engine(hass: HomeAssistant) -> None:
                 if isinstance(parsed, dict):
                     body = parsed
         except Exception:
+            # Accept empty or non-JSON webhook pings gracefully
             pass
         res = await _trigger_webhook_sync(_hass, body)
         return web.json_response(res)
@@ -2247,6 +2803,7 @@ def _ensure_meals_engine(hass: HomeAssistant) -> None:
     except Exception as err:
         _LOGGER.debug("Register meals services error: %s", err)
 
+    # Unregister any prior webhook handle before registering the refreshed callback
     try:
         from homeassistant.components import webhook as ha_webhook
 
@@ -2266,10 +2823,26 @@ def _ensure_meals_engine(hass: HomeAssistant) -> None:
 
 
 async def handle_meals_hub(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """HTTP GET/POST handler for action=meals_hub."""
+    """HTTP GET/POST entrypoint for ``action=meals_hub``.
+
+    Ensures WebSocket services and the Mealie push-sync webhook are registered,
+    merges query parameters with optional POST JSON body fields, proxies
+    recipe images on ``cmd=image``, and dispatches all other commands through
+    ``_dispatch_meals_cmd``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp request.
+
+    Returns:
+        Binary image ``web.Response`` for ``cmd=image``, HTTP 400 JSON error
+        for malformed POST JSON, or JSON ``web.Response`` from
+        ``_dispatch_meals_cmd``.
+    """
     _ensure_meals_engine(hass)
     params: dict[str, Any] = dict(request.query)
 
+    # Merge optional JSON POST body over query parameters
     if request.method.upper() == "POST":
         try:
             body_text = await request.text()
@@ -2281,6 +2854,7 @@ async def handle_meals_hub(hass: HomeAssistant, request: web.Request) -> web.Res
             return web.json_response({"ok": False, "error": f"Invalid JSON body: {err}"}, status=400)
 
     cmd = str(params.get("cmd") or "status").strip().lower()
+    # Proxy recipe images directly from Mealie via Shopping Hub's shared image helper
     if cmd == "image":
         rid = str(params.get("recipe_id") or params.get("id") or "").strip()
         return await shopping._handle_mealie_image(hass, rid)

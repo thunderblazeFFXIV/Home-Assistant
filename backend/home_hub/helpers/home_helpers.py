@@ -62,15 +62,35 @@ WMO_CODE_MAP: dict[int, tuple[str, str]] = {
 
 
 def _celsius_to_fahrenheit(val_c: Any) -> float | None:
-    """Convert a numeric Celsius reading to Fahrenheit rounded to 1 decimal place."""
+    """Convert a numeric Celsius reading to Fahrenheit rounded to 1 decimal place.
+
+    Args:
+        val_c: Raw temperature reading in Celsius; non-numeric values are ignored.
+
+    Returns:
+        Converted temperature in °F rounded to 0.1°, or ``None`` if ``val_c`` is
+        not an ``int`` or ``float``.
+    """
     if isinstance(val_c, (int, float)):
         return round(float(val_c) * 9.0 / 5.0 + 32.0, 1)
     return None
 
 
 def wmo_code_to_info(code: Any, is_day: int = 1) -> tuple[str, str]:
-    """Map an Open-Meteo WMO weather interpretation code to (label, emoji) with day/night handling."""
+    """Map an Open-Meteo WMO weather interpretation code to ``(label, emoji)``.
+
+    Applies day/night variants for clear and mainly-clear codes (0 and 1) and
+    falls back to ``("Partly Sunny", "⛅")`` for unmapped WMO codes.
+
+    Args:
+        code: Numeric WMO weather interpretation code (e.g. ``0``, ``61``, ``95``).
+        is_day: Open-Meteo daytime flag (truthy for daytime, ``0`` for nighttime).
+
+    Returns:
+        Two-tuple ``(condition_label, emoji_icon)``.
+    """
     c = int(code or 0)
+    # Handle clear-sky codes separately so nighttime renders a moon icon.
     if c == 0:
         return ("Clear Sky" if is_day else "Clear Night", "☀️" if is_day else "🌙")
     if c == 1:
@@ -81,7 +101,17 @@ def wmo_code_to_info(code: Any, is_day: int = 1) -> tuple[str, str]:
 
 
 def format_hour_12(hour_24: int) -> str:
-    """Format a 24-hour integer (0..23) as a compact 12-hour label (e.g. '12 AM', '3 PM')."""
+    """Format a 24-hour integer into a compact 12-hour clock label.
+
+    Wraps values outside ``0..23`` via modulo 24 so callers can safely pass
+    offsets like ``now_dt.hour + off``.
+
+    Args:
+        hour_24: Hour of day in 24-hour notation (0..23).
+
+    Returns:
+        Compact string label such as ``"12 AM"``, ``"7 AM"``, ``"12 PM"``, or ``"3 PM"``.
+    """
     h = int(hour_24) % 24
     if h == 0:
         return "12 AM"
@@ -93,20 +123,36 @@ def format_hour_12(hour_24: int) -> str:
 
 
 def parse_nws_observation(raw: Any) -> dict[str, Any] | None:
-    """Parse an NWS /stations/<id>/observations/latest GeoJSON response."""
+    """Parse an NWS ``/stations/<id>/observations/latest`` GeoJSON response.
+
+    Extracts available sensor fields from ``raw["properties"]``, converting SI
+    Celsius temperatures to °F and km/h wind speeds to mph. Prefers wind chill
+    over heat index when populating ``feels_like_f``.
+
+    Args:
+        raw: Decoded JSON response payload from the NWS observations endpoint.
+
+    Returns:
+        Dict containing any subset of ``temp_f``, ``feels_like_f``, ``humidity``,
+        ``wind_mph``, ``wind_gust_mph``, and ``condition``; or ``None`` if the
+        payload is invalid or yields no usable fields.
+    """
     props = raw.get("properties") if isinstance(raw, dict) else None
     if not isinstance(props, dict):
         return None
     out: dict[str, Any] = {}
+    # Extract dry-bulb temperature in °C and convert to °F.
     t_c = (props.get("temperature") or {}).get("value")
     if isinstance(t_c, (int, float)):
         out["temp_f"] = _celsius_to_fahrenheit(t_c)
+    # NWS populates either windChill (cold) or heatIndex (warm) as apparent temp.
     wc_c = (props.get("windChill") or {}).get("value")
     hi_c = (props.get("heatIndex") or {}).get("value")
     if isinstance(wc_c, (int, float)):
         out["feels_like_f"] = _celsius_to_fahrenheit(wc_c)
     elif isinstance(hi_c, (int, float)):
         out["feels_like_f"] = _celsius_to_fahrenheit(hi_c)
+    # Round relative humidity to a whole percentage point.
     rh = (props.get("relativeHumidity") or {}).get("value")
     if isinstance(rh, (int, float)):
         out["humidity"] = int(round(float(rh)))
@@ -131,11 +177,32 @@ def parse_open_meteo_and_nws(
     am_pickup_time: str = "7:45 AM",
     pm_dropoff_time: str = "3:08 PM",
 ) -> dict[str, Any]:
-    """Merge Open-Meteo forecast JSON with optional live NWS station observation."""
+    """Merge Open-Meteo forecast JSON with optional live NWS station observation.
+
+    Uses Open-Meteo for baseline current conditions, daily highs/lows, 7-day
+    outlook, school-day windows (morning bus, recess, afternoon drop-off), and
+    hourly strips, then overlays live NWS station telemetry on ``current`` when
+    available.
+
+    Args:
+        om: Decoded Open-Meteo forecast JSON containing ``current``, ``daily``,
+            and ``hourly`` sections (already requested in Fahrenheit/mph/inches).
+        nws_obs: Normalized output from :func:`parse_nws_observation`, or ``None``.
+        now_dt: Current local-timezone datetime used to anchor the rolling 24h strip.
+        am_pickup_time: Display timestamp string for the morning bus window.
+        pm_dropoff_time: Display timestamp string for the afternoon drop-off window.
+
+    Returns:
+        Structured weather payload dict with keys ``station``, ``current``,
+        ``today``, ``school_windows`` (``morning_bus``, ``recess``,
+        ``afternoon_bus``), ``hourly`` (6 AM–6 PM), ``hourly_24h`` (rolling 24h),
+        and ``daily`` (up to 7 days).
+    """
     cur = om.get("current") or {}
     daily = om.get("daily") or {}
     hourly = om.get("hourly") or {}
 
+    # Seed current conditions from Open-Meteo with safe fallback defaults.
     cur_temp = round(float(cur.get("temperature_2m", 45.0)), 1)
     cur_feels = round(float(cur.get("apparent_temperature", cur_temp)), 1)
     cur_hum = int(float(cur.get("relative_humidity_2m", 65)))
@@ -163,6 +230,7 @@ def parse_open_meteo_and_nws(
     else:
         station_label = f"{station_base} + Local Forecast"
 
+    # Extract today's index-0 daily summary metrics and HH:MM sunrise/sunset times.
     d_max = round(float((daily.get("temperature_2m_max") or [58.0])[0]), 1)
     d_min = round(float((daily.get("temperature_2m_min") or [32.0])[0]), 1)
     d_pop = int(float((daily.get("precipitation_probability_max") or [0])[0]))
@@ -172,6 +240,7 @@ def parse_open_meteo_and_nws(
     raw_sunrise = str((daily.get("sunrise") or ["2026-11-19T06:52"])[0]).split("T")[-1]
     raw_sunset = str((daily.get("sunset") or ["2026-11-19T16:31"])[0]).split("T")[-1]
 
+    # Parallel hourly forecast arrays returned by Open-Meteo starting at 00:00 today.
     h_times = hourly.get("time") or []
     h_temps = hourly.get("temperature_2m") or []
     h_feels = hourly.get("apparent_temperature") or []
@@ -181,6 +250,20 @@ def parse_open_meteo_and_nws(
     h_is_day = hourly.get("is_day") or []
 
     def _hour_snapshot(hour_24: int, label: str, time_str: str) -> dict[str, Any]:
+        """Build a point-in-time weather snapshot for a target school-day hour.
+
+        Clamps ``hour_24`` within the bounds of ``h_temps`` and falls back to
+        current conditions if individual hourly arrays are shorter or missing.
+
+        Args:
+            hour_24: 0-based local hour index (e.g. ``7`` for 7 AM).
+            label: Human-readable window title (e.g. ``"Morning Bus Stop"``).
+            time_str: Display time string associated with the window.
+
+        Returns:
+            Dict with ``label``, ``time``, ``temp_f``, ``feels_like_f``,
+            ``precip_prob``, ``wind_mph``, ``condition``, and ``icon``.
+        """
         idx_h = min(len(h_temps) - 1, max(0, hour_24)) if h_temps else 0
         t_f = round(float(h_temps[idx_h]), 1) if idx_h < len(h_temps) else cur_temp
         fl_f = round(float(h_feels[idx_h]), 1) if idx_h < len(h_feels) else t_f
@@ -198,6 +281,7 @@ def parse_open_meteo_and_nws(
             "icon": c_ic,
         }
 
+    # Key daily school-commute checkpoints (7 AM pickup, 12 PM recess, 3 PM drop-off).
     am_bus_win = _hour_snapshot(7, "Morning Bus Stop", am_pickup_time)
     recess_win = _hour_snapshot(12, "Midday / Recess", "12:00 PM")
     pm_bus_win = _hour_snapshot(15, "Afternoon Drop-Off", pm_dropoff_time)
@@ -218,7 +302,7 @@ def parse_open_meteo_and_nws(
                 "is_bus_hour": h_i in (7, 8, 15),
             })
 
-    # Rolling next 24 hours from current local hour
+    # Rolling next 24 hours from current local hour; fall back to local hour index if ISO prefix not found.
     cur_hour_prefix = now_dt.strftime("%Y-%m-%dT%H:00")
     start_idx = 0
     for idx_t, t_str in enumerate(h_times):
@@ -250,7 +334,7 @@ def parse_open_meteo_and_nws(
             "condition": c_t,
         })
 
-    # 7-day outlook
+    # 7-day outlook with friendly Today / Tomorrow labels for the first two days.
     daily_strip: list[dict[str, Any]] = []
     d_times = daily.get("time") or []
     d_maxs = daily.get("temperature_2m_max") or []
@@ -314,7 +398,20 @@ def parse_open_meteo_and_nws(
 
 
 def myride_get_field(obj: Any, key: str, default: Any = None) -> Any:
-    """Case-insensitive camelCase / PascalCase lookup for My Ride K-12 payloads."""
+    """Case-tolerant camelCase / PascalCase lookup for My Ride K-12 payloads.
+
+    Tyler REST endpoints use camelCase while SignalR hub invocations frequently
+    serialize PascalCase keys; this helper checks exact match, camelCase, and
+    PascalCase in order.
+
+    Args:
+        obj: Candidate JSON mapping from My Ride K-12.
+        key: Expected field name in either camelCase or PascalCase.
+        default: Value returned when ``obj`` is not a dict or no variant matches.
+
+    Returns:
+        Matched field value or ``default``.
+    """
     if not isinstance(obj, dict) or not key:
         return default
     if key in obj:
@@ -329,10 +426,24 @@ def myride_get_field(obj: Any, key: str, default: Any = None) -> Any:
 
 
 def parse_myride_dt_ny(iso_val: Any, ny_tz: Any, ny_now: Any) -> tuple[Any | None, str, int | None]:
-    """Parse a My Ride K-12 ISO timestamp into (aware NY datetime, '7:59 AM', mins_of_day).
+    """Parse a My Ride K-12 ISO timestamp into local datetime, 12-hour text, and minutes.
 
-    Note: Tyler's /api/student stopTime uses year 1900 in local school time ('1900-01-01T07:59:26'),
-    whereas SignalR NewETA sends today's real date in UTC without a 'Z' suffix ('2026-11-24T13:01:31').
+    Handles three Tyler timestamp conventions:
+      - Aware ISO timestamps (including trailing ``Z``) converted to ``ny_tz``.
+      - Year ``<= 1905`` template times (e.g. ``1900-01-01T07:59:26``) treated as
+        already in local school time and projected onto ``ny_now``'s calendar date.
+      - Naive real-date timestamps from SignalR ``NewETA`` / ``NewLocation``
+        treated as UTC and converted to ``ny_tz``.
+    Falls back to bare ``HH:MM(:SS)`` parsing when ISO parsing fails.
+
+    Args:
+        iso_val: Raw ISO-8601 or ``HH:MM(:SS)`` timestamp string.
+        ny_tz: Target local ``tzinfo`` (school district timezone).
+        ny_now: Current local-timezone ``datetime`` providing today's date anchor.
+
+    Returns:
+        Three-tuple ``(aware_local_dt, formatted_12h_str, minutes_since_midnight)``,
+        or ``(None, "", None)`` if unparseable.
     """
     s = str(iso_val or "").strip()
     if not s:
@@ -365,7 +476,7 @@ def parse_myride_dt_ny(iso_val: Any, ny_tz: Any, ny_now: Any) -> tuple[Any | Non
         return dt_ny, f"{hh_12}:{mm_r:02d} {ampm}", total_m
     except Exception:
         pass
-    # Fallback HH:MM(:SS) parser
+    # Fallback HH:MM(:SS) parser for malformed or date-stripped time strings.
     t_part = s.split("T", 1)[1] if "T" in s else s
     parts = t_part.split(":")
     if len(parts) >= 2:
@@ -394,7 +505,18 @@ def parse_myride_dt_ny(iso_val: Any, ny_tz: Any, ny_now: Any) -> tuple[Any | Non
 
 
 def fmt_myride_time(iso_val: Any) -> tuple[str, int]:
-    """Convert My Ride K-12 stopTime ('1900-01-01T07:59:26.18') to ('7:59 AM', 479)."""
+    """Convert a My Ride K-12 ``stopTime`` string into a rounded 12-hour label and minutes.
+
+    Rounds up by 1 minute when seconds are ``>= 30.0`` to match My Ride UI
+    schedule rounding.
+
+    Args:
+        iso_val: Schedule timestamp (e.g. ``"1900-01-01T07:59:26.18"`` or ``"15:08:00"``).
+
+    Returns:
+        Two-tuple ``(formatted_12h_str, minutes_since_midnight)``; defaults to
+        ``("8:00 AM", 480)`` when empty or invalid.
+    """
     s = str(iso_val or "").strip()
     if "T" in s:
         s = s.split("T", 1)[1]
@@ -404,6 +526,7 @@ def fmt_myride_time(iso_val: Any) -> tuple[str, int]:
             hh = int(parts[0])
             mm = int(parts[1])
             ss = float(parts[2]) if len(parts) >= 3 else 0.0
+            # Round to nearest minute so e.g. 07:59:45 displays as 8:00 AM.
             total_m = hh * 60 + mm + (1 if ss >= 30.0 else 0)
             hh_r = (total_m // 60) % 24
             mm_r = total_m % 60
@@ -416,7 +539,15 @@ def fmt_myride_time(iso_val: Any) -> tuple[str, int]:
 
 
 def parse_wkt_linestring(wkt_str: Any) -> list[list[float]]:
-    """Parse WKT 'LINESTRING (-73.9176933 42.7635018, ...)' into [[lat, lon], ...]."""
+    """Parse a WKT ``LINESTRING`` geometry into deduplicated ``[lat, lon]`` pairs.
+
+    Args:
+        wkt_str: Well-Known Text geometry string (``"LINESTRING (lon lat, ...)"``).
+
+    Returns:
+        Ordered list of ``[lat, lon]`` float pairs suitable for Leaflet/slippy maps,
+        or ``[]`` if ``wkt_str`` is not a valid WKT linestring.
+    """
     s = str(wkt_str or "").strip()
     if "LINESTRING" not in s.upper() or "(" not in s or ")" not in s:
         return []
@@ -437,7 +568,24 @@ def parse_wkt_linestring(wkt_str: Any) -> list[list[float]]:
 
 
 def extract_run_leg(details: list[dict[str, Any]], seq_start: int, seq_end: int) -> dict[str, Any]:
-    """Extract route geometry, distance, wait time, street spans, and street names from My Ride K-12 runDetail."""
+    """Extract geometry, distance, duration, dwell time, and street spans for a run slice.
+
+    Iterates My Ride K-12 ``runDetail`` steps with ``seq_start <= runStopSeq < seq_end``,
+    separating ``"Wait X minutes"`` dwell entries from active driving distance/time,
+    extracting normalized street names without regex backtracking, and mapping each
+    street to its starting vertex index in the combined polyline.
+
+    Args:
+        details: Raw ``runDetail`` step list from a My Ride K-12 run object.
+        seq_start: Inclusive starting ``runStopSeq`` index.
+        seq_end: Exclusive ending ``runStopSeq`` index.
+
+    Returns:
+        Dict with keys ``geometry`` (``list[list[float]]``), ``streets``
+        (unique ordered street names), ``street_spans`` (``[[geom_idx, street], ...]``),
+        ``total_miles`` (min 0.2), ``total_minutes`` (min 2.0), ``wait_minutes``,
+        ``start_time`` (12-hour string), and ``start_mins`` (minutes of day).
+    """
     geom: list[list[float]] = []
     streets: list[str] = []
     street_spans: list[list[Any]] = []
@@ -498,11 +646,13 @@ def extract_run_leg(details: list[dict[str, Any]], seq_start: int, seq_end: int)
                 st_clean = ""
             if st_clean and st_clean.lower() not in ("the right", "the left", "ramp") and st_clean not in streets:
                 streets.append(st_clean)
+        # Stitch segment WKT polyline onto the leg geometry, deduplicating seam vertices.
         seg_start_idx = len(geom)
         seg_pts = parse_wkt_linestring(rd.get("directionGeomLine"))
         for pt in seg_pts:
             if not geom or abs(geom[-1][0] - pt[0]) > 1e-6 or abs(geom[-1][1] - pt[1]) > 1e-6:
                 geom.append(pt)
+        # Record where each new street begins along the stitched polyline for live progress labeling.
         if st_clean and st_clean.lower() not in ("the right", "the left", "ramp") and len(geom) > seg_start_idx:
             if not street_spans or street_spans[-1][1] != st_clean:
                 street_spans.append([seg_start_idx, st_clean])
@@ -526,7 +676,25 @@ def parse_students_and_runs_payload(
     home_lon: float | None = None,
     cfg: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[int, dict[str, Any]]]:
-    """Parse raw /api/student JSON into (students_found, students_summary, parsed_runs_by_id)."""
+    """Parse raw My Ride K-12 ``/api/student`` JSON into students and deduplicated runs.
+
+    Deduplicates shared bus runs across siblings by ``runId``, applies alternate
+    stop overrides when ``selectedStopId`` is set, infers AM vs PM direction,
+    extracts ride and morning approach route legs via :func:`extract_run_leg`,
+    and optionally populates discovered student/school metadata in ``cfg``.
+
+    Args:
+        s_data: Raw JSON response from ``/api/student`` (expected list of student dicts).
+        home_lat: Optional fallback latitude for student stop coordinates.
+        home_lon: Optional fallback longitude for student stop coordinates.
+        cfg: Optional mutable config dict updated in-place with discovered
+            ``kid1_name``/``kid2_name``, grades, ``school_name``, and school coordinates.
+
+    Returns:
+        Three-tuple ``(students_found, students_summary, parsed_runs_by_id)`` where
+        ``parsed_runs_by_id`` maps integer ``run_id`` to a normalized run dict
+        containing schedule times, stop metadata, and approach/ride geometries.
+    """
     eff_home_lat = env_config.HOME_LAT if home_lat is None else home_lat
     eff_home_lon = env_config.HOME_LON if home_lon is None else home_lon
     cfg_ref = cfg if isinstance(cfg, dict) else {}
@@ -542,6 +710,7 @@ def parse_students_and_runs_payload(
     for idx_st, st_obj in enumerate(s_data):
         if not isinstance(st_obj, dict):
             continue
+        # Extract basic student profile fields and strip leading '*' markers from school names.
         st_first = str(st_obj.get("firstName") or st_obj.get("name") or "").strip()
         st_last = str(st_obj.get("lastName") or "").strip()
         st_grade = str(st_obj.get("gradeName") or st_obj.get("grade") or "").strip()
@@ -578,11 +747,13 @@ def parse_students_and_runs_payload(
             if not isinstance(r_item, dict):
                 continue
             r_id = int(r_item.get("runId") or 0)
+            # If another sibling already registered this run, just attach this student's name.
             if r_id in parsed_runs_by_id:
                 if st_first and st_first not in parsed_runs_by_id[r_id]["students"]:
                     parsed_runs_by_id[r_id]["students"].append(st_first)
                 continue
 
+            # Normalize run metadata, bus label, and assigned driver.
             r_name = str(r_item.get("visibleName") or r_item.get("runName") or "").strip()
             r_days = str(r_item.get("days") or "").strip()
             r_running_days = [str(d)[:10] for d in (r_item.get("runningDays") or []) if d]
@@ -603,6 +774,7 @@ def parse_students_and_runs_payload(
             ).strip()
             is_cur = bool(r_item.get("isCurrentRun"))
 
+            # Identify pickup and dropoff stop entries, falling back to positional order if actionType is absent.
             stops_info = r_item.get("effectiveStopsInfo") or r_item.get("stopsInfo") or []
             pickup_stop: dict[str, Any] = {}
             dropoff_stop: dict[str, Any] = {}
@@ -632,6 +804,7 @@ def parse_students_and_runs_payload(
                         else:
                             dropoff_stop = alt_s
 
+            # Parse both baseline scheduled times and delay-shifted effective times.
             p_sched_str, p_sched_mins = fmt_myride_time(pickup_stop.get("stopTime"))
             d_sched_str, d_sched_mins = fmt_myride_time(dropoff_stop.get("stopTime"))
             p_time_str, p_mins = fmt_myride_time(
@@ -684,6 +857,7 @@ def parse_students_and_runs_payload(
             cfg_ref["school_lat"] = sch_stop_lat
             cfg_ref["school_lon"] = sch_stop_lon
 
+            # Locate pickup/dropoff sequence indices inside runDetail to slice approach vs onboard ride legs.
             r_details = r_item.get("runDetail") or []
             p_seq = 0
             d_seq = 1
@@ -764,9 +938,24 @@ def parse_students_and_runs_payload(
 
 
 def parse_bus_telemetry_payload(b_data: Any, *, now_ts: float | None = None) -> dict[str, dict[str, Any]]:
-    """Parse /api/bus REST fallback payload into {vehicle_id: telemetry_record}."""
+    """Parse the My Ride K-12 ``/api/bus`` REST fallback payload into telemetry records.
+
+    Accepts either a list of vehicle dicts or a single vehicle dict and filters
+    out entries lacking an identifier or GPS coordinates.
+
+    Args:
+        b_data: Raw JSON response from ``/api/bus``.
+        now_ts: Optional epoch timestamp override for deterministic testing.
+
+    Returns:
+        Dict keyed by ``vehicle_id``, each value containing ``vehicle_id``,
+        ``latitude``, ``longitude``, ``speed_mph``, ``heading``,
+        ``visible_run_name``, ``location_address``, ``log_time``, ``log_ts``,
+        and ``received_at``.
+    """
     records: dict[str, dict[str, Any]] = {}
     ts_val = time.time() if now_ts is None else now_ts
+    # Normalize single-object and array REST shapes into a uniform iterable.
     bus_list = b_data if isinstance(b_data, list) else ([b_data] if isinstance(b_data, dict) else [])
     for b_item in bus_list:
         if not isinstance(b_item, dict):
@@ -802,7 +991,20 @@ def parse_new_location_event(
     now_ny_ev: Any,
     now_ep: float,
 ) -> dict[str, Any] | None:
-    """Parse a SignalR NewLocation invocation payload into a normalized bus GPS record."""
+    """Parse a SignalR ``NewLocation`` invocation payload into a normalized bus GPS record.
+
+    Args:
+        payload: Raw SignalR invocation argument dictionary.
+        ny_tz: Local school timezone used to convert ``logTime``.
+        now_ny_ev: Current local-timezone ``datetime`` at event receipt.
+        now_ep: Current Unix epoch timestamp (seconds) at event receipt.
+
+    Returns:
+        Normalized GPS telemetry dict with ``vehicle_id``, ``latitude``,
+        ``longitude``, ``speed_mph``, ``heading``, ``visible_run_name``,
+        ``location_address``, ``log_time``, ``log_ts``, ``received_at``, and
+        ``date_iso``; or ``None`` if vehicle ID or numeric coordinates are missing.
+    """
     veh_id = str(
         myride_get_field(payload, "assetUniqueId")
         or myride_get_field(payload, "vehicleId")
@@ -828,6 +1030,7 @@ def parse_new_location_event(
     addr_raw = str(
         myride_get_field(payload, "locationAddress") or myride_get_field(payload, "address") or ""
     ).strip()
+    # Fall back to receipt epoch when the event omits or sends an unparseable logTime.
     log_dt, _, _ = parse_myride_dt_ny(log_t_raw, ny_tz, now_ny_ev)
     log_ts = log_dt.timestamp() if log_dt is not None else now_ep
     return {
@@ -851,7 +1054,23 @@ def parse_new_eta_event(
     now_ny_ev: Any,
     now_ep: float,
 ) -> dict[str, Any] | None:
-    """Parse a SignalR NewETA invocation payload into a normalized ETA record."""
+    """Parse a SignalR ``NewETA`` invocation payload into a normalized ETA record.
+
+    Converts both ``eta`` and optional ``plannedTime`` into local time and
+    computes ``delay_min`` (positive = behind schedule, negative = early).
+
+    Args:
+        payload: Raw SignalR invocation argument dictionary.
+        ny_tz: Local school timezone used for timestamp conversion.
+        now_ny_ev: Current local-timezone ``datetime`` at event receipt.
+        now_ep: Current Unix epoch timestamp (seconds) at event receipt.
+
+    Returns:
+        Normalized ETA dict with ``run_id``, ``stop_id``, ``eta_iso``, ``eta_ts``,
+        ``eta_time_str``, ``eta_mins``, ``planned_iso``, ``planned_time_str``,
+        ``planned_mins``, ``delay_min``, ``eta_status``, ``received_at``, and
+        ``date_iso``; or ``None`` if required IDs or ETA are missing/invalid.
+    """
     r_id_raw = myride_get_field(payload, "runId")
     s_id_raw = myride_get_field(payload, "stopId")
     eta_raw = myride_get_field(payload, "eta")
@@ -865,6 +1084,7 @@ def parse_new_eta_event(
     except Exception:
         return None
 
+    # Parse live ETA and optional planned stop time into local school minutes-of-day.
     eta_dt, eta_str, eta_mins = parse_myride_dt_ny(eta_raw, ny_tz, now_ny_ev)
     plan_dt, plan_str, plan_mins = (
         parse_myride_dt_ny(plan_raw, ny_tz, now_ny_ev) if plan_raw else (None, "", None)
@@ -979,14 +1199,36 @@ SPECIAL_SCHOOL_SCHEDULE_KEYWORDS: tuple[str, ...] = (
 
 
 def _extract_cal_value(raw_val: Any) -> str:
-    """Extract an ISO date or dateTime string from an HA/Google calendar event boundary."""
+    """Extract an ISO date or dateTime string from an HA/Google calendar boundary.
+
+    Args:
+        raw_val: Either a dict with ``dateTime``/``date`` keys (Google Calendar
+            style) or a bare ISO string (Home Assistant service response style).
+
+    Returns:
+        Stripped ISO date or datetime string, or ``""`` when absent.
+    """
     if isinstance(raw_val, dict):
         return str(raw_val.get("dateTime") or raw_val.get("date") or "").strip()
     return str(raw_val or "").strip()
 
 
 def expand_calendar_event_dates(ev: dict[str, Any], ny_tz: Any) -> tuple[list[datetime.date], bool]:
-    """Expand a Home Assistant calendar event dict into (covered local dates, is_all_day)."""
+    """Expand a Home Assistant calendar event dict into covered local dates.
+
+    Supports both all-day date-only boundaries (``YYYY-MM-DD``, where iCalendar
+    end dates are exclusive) and timed ISO-8601 intervals (marking spans
+    ``>= 20 hours`` as all-day and subtracting 1 second from midnight boundaries
+    so an event ending at ``00:00:00`` does not spill onto the following date).
+
+    Args:
+        ev: Calendar event mapping with ``start`` and optional ``end`` fields.
+        ny_tz: Local ``tzinfo`` used to localize timed events.
+
+    Returns:
+        Two-tuple ``(dates, is_all_day)`` capped at 60 days, or ``([], False)``
+        if ``start`` is missing or unparseable.
+    """
     st_raw = _extract_cal_value(ev.get("start"))
     en_raw = _extract_cal_value(ev.get("end"))
     if not st_raw:
@@ -1052,6 +1294,17 @@ def is_no_school_calendar_event(
     holidays, breaks, conference days, snow days). Any other non-holiday family calendar
     (or ``primary_calendar_id``) only triggers on explicit closure entries (e.g. Snow Day /
     No School). ``calendar.holidays_in_united_states`` never triggers no-school status.
+
+    Args:
+        calendar_id: Home Assistant calendar entity ID that emitted the event.
+        summary: Event title / summary text to inspect against keyword lists.
+        is_all_day: Whether the event spans the full day (enables broader
+            all-day keywords on the school calendar).
+        school_calendar_id: Authoritative school calendar entity ID.
+        primary_calendar_id: Optional household primary calendar entity ID.
+
+    Returns:
+        ``True`` if the event cancels school for its covered dates, else ``False``.
     """
     low = str(summary or "").strip().lower()
     if not low:
@@ -1059,6 +1312,7 @@ def is_no_school_calendar_event(
     cid = str(calendar_id or "").strip().lower()
     sc_id = str(school_calendar_id or "calendar.school").strip().lower()
     pc_id = str(primary_calendar_id or "").strip().lower()
+    # School calendar honors closure, scheduled break/holiday, and all-day recess keywords.
     if cid == sc_id:
         if any(kw in low for kw in NO_SCHOOL_CLOSURE_KEYWORDS):
             return True
@@ -1067,8 +1321,10 @@ def is_no_school_calendar_event(
         if is_all_day and any(kw in low for kw in NO_SCHOOL_SCHOOL_CAL_ALLDAY_KEYWORDS):
             return True
         return False
+    # Federal holiday feed never overrides the district's actual school calendar.
     if cid == "calendar.holidays_in_united_states":
         return False
+    # Household calendars only trigger on explicit last-minute closure phrases (e.g. "Snow Day").
     if pc_id and cid == pc_id:
         return any(kw in low for kw in NO_SCHOOL_CLOSURE_KEYWORDS)
     if cid.startswith("calendar.") and cid not in ("calendar.birthdays", "calendar.working_location"):
@@ -1077,7 +1333,15 @@ def is_no_school_calendar_event(
 
 
 def is_special_school_schedule_event(summary: str) -> bool:
-    """Return True if a calendar event summary indicates a half day, early dismissal, or delay."""
+    """Return True if an event summary indicates a half day, early dismissal, or delay.
+
+    Args:
+        summary: Calendar event summary text.
+
+    Returns:
+        ``True`` if any phrase in ``SPECIAL_SCHOOL_SCHEDULE_KEYWORDS`` matches
+        case-insensitively, else ``False``.
+    """
     low = str(summary or "").strip().lower()
     if not low:
         return False
@@ -1090,7 +1354,26 @@ def classify_school_calendar_window(
     ny_tz: Any,
     lookahead_days: int = 14,
 ) -> dict[str, Any]:
-    """Determine if today is a school day, why not, and when school next resumes."""
+    """Determine if today is a school day, why not, and when school next resumes.
+
+    Evaluates calendars in priority order (``SCHOOL_CALENDAR_IDS`` first, then
+    remaining calendars), maps each no-school and special-schedule date across
+    the event window, classifies ``today_date``, and scans forward up to
+    ``max(7, lookahead_days)`` days to find the next weekday with school.
+
+    Args:
+        cal_events_by_id: Mapping of ``calendar.<id>`` -> list of HA event dicts.
+        today_date: Local calendar date to classify.
+        ny_tz: Local ``tzinfo`` passed to :func:`expand_calendar_event_dates`.
+        lookahead_days: Minimum forward scan horizon (days) for next school day.
+
+    Returns:
+        Dict with keys ``today_iso``, ``is_weekend``, ``is_calendar_no_school``,
+        ``is_school_day``, ``no_school_reason``, ``no_school_source``,
+        ``special_schedule``, ``next_school_date_iso``, ``next_school_day_short``,
+        ``next_school_day_label``, ``next_school_day_full``, and
+        ``no_school_dates`` (``{iso_date: reason}``).
+    """
     # Priority: calendar.school > family calendar > US holidays
     ordered_cids = list(SCHOOL_CALENDAR_IDS) + [
         cid for cid in cal_events_by_id.keys() if cid not in SCHOOL_CALENDAR_IDS
@@ -1098,6 +1381,7 @@ def classify_school_calendar_window(
     no_school_by_date: dict[str, tuple[str, str]] = {}
     special_by_date: dict[str, str] = {}
 
+    # Index no-school closures and modified schedules by ISO date (first high-priority hit wins).
     for cid in ordered_cids:
         evs = cal_events_by_id.get(cid) or []
         if not isinstance(evs, list):
@@ -1120,6 +1404,7 @@ def classify_school_calendar_window(
                 elif spec and d_iso not in special_by_date:
                     special_by_date[d_iso] = summ
 
+    # Classify today's status and reason/source metadata.
     today_iso = today_date.isoformat()
     is_weekend = today_date.weekday() >= 5
     today_cal_hit = no_school_by_date.get(today_iso)
@@ -1143,6 +1428,7 @@ def classify_school_calendar_window(
             cand += datetime.timedelta(days=1)
         next_date = cand
 
+    # Build locale-independent short and full display labels for the next school day.
     wday_shorts = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
     wday_fulls = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
     month_shorts = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -1180,7 +1466,19 @@ def classify_school_calendar_window(
 
 
 def parse_moen_temperature(raw_t: str) -> str | float:
-    """Normalize user temperature parameter ('cold', 'warm', 'hot', °F, or °C) for Moen Invoker."""
+    """Normalize a user temperature parameter for the Moen Smart Faucet Invoker API.
+
+    Maps preset words (``cold``/``coldest``, ``warm``/``equal``, ``hot``/``hottest``)
+    to Moen API tokens and converts numeric Fahrenheit inputs (heuristic ``> 45``)
+    to Celsius rounded to 0.1°.
+
+    Args:
+        raw_t: Preset string or numeric temperature in °F or °C.
+
+    Returns:
+        Moen preset token (``"coldest"``, ``"equal"``, ``"hottest"``) or numeric
+        target temperature in °C; falls back to ``"coldest"`` on invalid input.
+    """
     s = str(raw_t or "coldest").strip().lower()
     if s in ("cold", "coldest"):
         return "coldest"
@@ -1199,7 +1497,17 @@ def parse_moen_temperature(raw_t: str) -> str | float:
 
 
 def moen_c_to_f(val_raw: Any) -> float | None:
-    """Convert a Moen shadow Celsius reading into °F (ignoring invalid sentinel values)."""
+    """Convert a Moen device shadow Celsius reading into °F.
+
+    Ignores string presets and out-of-range sentinel readings outside
+    ``(1.0, 100.0)`` °C (such as ``0`` or ``-1`` reported while idle).
+
+    Args:
+        val_raw: Raw shadow temperature field from Moen cloud telemetry.
+
+    Returns:
+        Temperature in °F rounded to 1 decimal place, or ``None`` if invalid.
+    """
     try:
         if val_raw is not None and not isinstance(val_raw, str):
             tc = float(val_raw)
@@ -1211,9 +1519,22 @@ def moen_c_to_f(val_raw: Any) -> float | None:
 
 
 def parse_moen_daily_usage_liters(usage_raw: Any) -> float | None:
-    """Parse daily water usage in liters from Moen usage API payload (microliters or milliliters)."""
+    """Parse daily water usage in liters from a Moen usage API payload.
+
+    Handles both dict (``current.total``, summed ``current.usage`` buckets, or
+    last ``data[]`` entry) and list response shapes, scaling microliters
+    (``>= 10_000``) or milliliters (``< 10_000``) into liters.
+
+    Args:
+        usage_raw: Decoded JSON payload from the Moen usage endpoint.
+
+    Returns:
+        Daily consumption in liters rounded to 2 decimal places, or ``None`` if
+        no usable volume figure is present.
+    """
     try:
         if isinstance(usage_raw, dict):
+            # Unwrap nested "current" object when present, then probe known total/usage/data keys.
             cur_u = usage_raw.get("current") if isinstance(usage_raw.get("current"), dict) else usage_raw
             tot = cur_u.get("total")
             if tot is None and isinstance(cur_u.get("usage"), dict):
@@ -1225,6 +1546,7 @@ def parse_moen_daily_usage_liters(usage_raw: Any) -> float | None:
                 val_u = float(tot)
                 return round(val_u / 1_000_000.0, 2) if val_u >= 10_000 else round(val_u / 1000.0, 2)
         elif isinstance(usage_raw, list) and usage_raw:
+            # List payloads report chronological intervals; take the most recent entry.
             last_u = usage_raw[-1]
             if isinstance(last_u, dict):
                 tot = last_u.get("total") or last_u.get("volume") or last_u.get("usage")
@@ -1246,7 +1568,15 @@ WEBOS_INACTIVE_STATES: tuple[str, ...] = ("off", "standby", "unavailable", "unkn
 
 
 def compute_roku_auth_response(challenge: str) -> str:
-    """Compute the base64-encoded SHA-1 ECP-2 authentication response for a Roku challenge."""
+    """Compute the base64-encoded SHA-1 ECP-2 auth response for a Roku challenge.
+
+    Args:
+        challenge: Nonce string sent by the Roku device in its ``authenticate``
+            WebSocket handshake frame.
+
+    Returns:
+        ASCII Base64 digest of ``SHA1(challenge + ROKU_AUTH_SEED)``.
+    """
     raw = (challenge + ROKU_AUTH_SEED).encode("utf-8")
     # Roku ECP-2 firmware protocol mandates SHA-1 for challenge/response framing.
     digest = hashlib.sha1(raw, usedforsecurity=False).digest()  # nosemgrep: rules.python.lang.security.insecure-hash-algorithm-sha1
@@ -1258,7 +1588,19 @@ _compute_auth_response = compute_roku_auth_response
 
 
 def build_roku_type_keys(text: str = "", special_key: str = "") -> list[str]:
-    """Convert text and optional special key into Roku ECP keypress tokens."""
+    """Convert text and an optional special key into Roku ECP keypress tokens.
+
+    URL-encodes literal characters as ``Lit_<encoded>`` (mapping newlines to
+    ``"Enter"``) and translates friendly special-key aliases into Roku ECP names.
+
+    Args:
+        text: Literal string to type character-by-character.
+        special_key: Optional control key name (e.g. ``"backspace"``, ``"enter"``,
+            ``"ok"``, ``"space"``) appended after ``text``.
+
+    Returns:
+        Ordered list of Roku ECP key token strings.
+    """
     roku_keys: list[str] = []
     for ch in text:
         if ch == "\n" or ch == "\r":
@@ -1281,7 +1623,17 @@ def build_roku_type_keys(text: str = "", special_key: str = "") -> list[str]:
 
 
 def parse_roku_apps_xml(xml_text: str) -> list[dict[str, str]]:
-    """Parse Roku ECP-2 query-apps XML into a list of installed channel dicts."""
+    """Parse Roku ECP-2 ``query-apps`` XML into a list of installed channel dicts.
+
+    Uses ``defusedxml.ElementTree`` to safely parse XML and filters strictly to
+    ``<app type="appl">`` entries (excluding screensavers and system menus).
+
+    Args:
+        xml_text: Raw XML response body from Roku ``query-apps``.
+
+    Returns:
+        List of dicts each containing ``id``, ``name``, and ``version``.
+    """
     root = ET.fromstring(xml_text)
     apps: list[dict[str, str]] = []
     for app_el in root.findall("app"):
@@ -1295,7 +1647,14 @@ def parse_roku_apps_xml(xml_text: str) -> list[dict[str, str]]:
 
 
 def is_tv_state_active(state_val: str | None) -> bool:
-    """Return True when a TV media_player state represents an active/awake TV."""
+    """Return True when a TV ``media_player`` state represents an awake TV.
+
+    Args:
+        state_val: Home Assistant entity state string (or ``None``).
+
+    Returns:
+        ``True`` if the lowercased state is not in ``WEBOS_INACTIVE_STATES``.
+    """
     return str(state_val or "").strip().lower() not in WEBOS_INACTIVE_STATES
 
 
@@ -1304,7 +1663,17 @@ _is_tv_state_active = is_tv_state_active
 
 
 def build_wol_magic_packets(mac_list: list[str]) -> list[tuple[str, bytes]]:
-    """Build (original_mac, magic_packet_bytes) tuples for valid MAC addresses."""
+    """Build Wake-on-LAN magic packet payloads for valid MAC addresses.
+
+    Skips entries whose stripped hex length is not 12 characters or contains
+    non-hex characters.
+
+    Args:
+        mac_list: List of MAC address strings (colon- or hyphen-separated, or bare hex).
+
+    Returns:
+        List of ``(original_mac, 102_byte_magic_packet)`` tuples.
+    """
     valid: list[tuple[str, bytes]] = []
     for m in mac_list:
         cleaned = m.replace(":", "").replace("-", "").strip()
@@ -1319,7 +1688,17 @@ def build_wol_magic_packets(mac_list: list[str]) -> list[tuple[str, bytes]]:
 
 
 def build_vizio_keylist(text: str = "", special_key: str = "") -> list[dict[str, Any]]:
-    """Convert text and optional special key into Vizio SmartCast KEYLIST dicts."""
+    """Convert text and an optional special key into Vizio SmartCast ``KEYLIST`` dicts.
+
+    Args:
+        text: Literal text string; printable ASCII characters (32..126) are
+            emitted on ``CODESET 0`` while non-ASCII characters are skipped.
+        special_key: Optional control key name (``backspace``, ``enter``/``return``,
+            ``select``/``ok``/``search``, ``back``).
+
+    Returns:
+        List of ``{"CODESET": int, "CODE": int, "ACTION": "KEYPRESS"}`` dicts.
+    """
     keylist: list[dict[str, Any]] = []
     # Printable ASCII (32..126) maps directly to SmartCast CODESET 0; control keys use hardware codesets 0/3/4.
     for ch in text:
@@ -1342,13 +1721,24 @@ def build_vizio_keylist(text: str = "", special_key: str = "") -> list[dict[str,
 def is_roku_tv_input(source: Any, roku_port: str = "HDMI-1") -> bool | None:
     """Classify whether a Vizio TV source points to the room's Roku/passthrough HDMI port.
 
-    Returns None when the source is empty/unknown (e.g. TV still waking up),
-    True when it matches the Roku HDMI port or CEC passthrough alias, and
-    False when the TV is explicitly on another input (e.g. HDMI-2 Steam Deck, SmartCast).
+    Strips spaces, dashes, and underscores before matching ``roku_port`` so
+    variants like ``"HDMI 1"``, ``"HDMI-1"``, and ``"hdmi1"`` all match, and
+    also recognizes CEC passthrough aliases (``roku``, ``stream soundba``,
+    ``player 1``).
+
+    Args:
+        source: Current TV ``media_player`` source attribute string.
+        roku_port: Configured HDMI input label connected to the Roku/soundbar.
+
+    Returns:
+        ``None`` when ``source`` is empty/unknown (e.g. TV waking up), ``True``
+        when it matches the Roku port or CEC alias, or ``False`` when explicitly
+        on another input.
     """
     raw = str(source or "").strip()
     if not raw:
         return None
+    # Normalize separator punctuation before comparing port names (e.g. "HDMI-1" == "HDMI 1").
     norm_src = re.sub(r"[\s_-]+", "", raw).lower()
     norm_port = re.sub(r"[\s_-]+", "", str(roku_port or "")).lower()
     if norm_port and (norm_src == norm_port or norm_port in norm_src):
@@ -1365,7 +1755,17 @@ def classify_soundbar_passthrough_state(
     sb_activity: Any,
     passthrough_app: str,
 ) -> str:
-    """Classify an Android TV passthrough soundbar as 'off', 'passthrough', 'menu', or 'unknown'."""
+    """Classify an Android TV passthrough soundbar's active routing mode.
+
+    Args:
+        sb_state: Home Assistant state of the soundbar ``media_player``.
+        sb_app_id: Current foreground ``app_id`` attribute (preferred if present).
+        sb_activity: Fallback foreground activity/source attribute.
+        passthrough_app: Expected Android TV package/activity name for HDMI passthrough.
+
+    Returns:
+        One of ``"off"``, ``"unknown"``, ``"passthrough"``, or ``"menu"``.
+    """
     if not is_tv_state_active(sb_state):
         return "off"
     cur_app = str(sb_app_id or "").strip() or str(sb_activity or "").strip()
@@ -1378,10 +1778,21 @@ def classify_soundbar_passthrough_state(
 
 
 def extract_service_entity_ids(service_data: Any) -> list[str]:
-    """Normalize HA call_service service_data entity_id (str or iterable) into lowercase entity IDs."""
+    """Normalize HA ``call_service`` ``service_data`` targets into lowercase entity IDs.
+
+    Checks both top-level ``entity_id`` and nested ``target.entity_id``, handling
+    either a single string or an iterable while preserving order and deduplicating.
+
+    Args:
+        service_data: Event ``service_data`` dict from an HA ``call_service`` event.
+
+    Returns:
+        Deduplicated list of lowercase entity ID strings (``[]`` if invalid/empty).
+    """
     if not isinstance(service_data, dict):
         return []
     raw = service_data.get("entity_id")
+    # HA UI/automation calls often nest entity_id under service_data["target"].
     if raw is None and isinstance(service_data.get("target"), dict):
         raw = service_data["target"].get("entity_id")
     if isinstance(raw, str):
@@ -1409,7 +1820,19 @@ _THEME_RESERVED_KEYS: frozenset[str] = frozenset({"default", "global", "all", "n
 
 
 def parse_birthday_mmdd_list(raw: Any) -> tuple[tuple[int, int], ...]:
-    """Parse ['MM-DD', ...] or [(m, d), ...] into validated (month, day) tuples."""
+    """Parse birthday entries into validated ``(month, day)`` integer tuples.
+
+    Accepts a comma-separated string, or an iterable of ``"MM-DD"``/``"MM/DD"``
+    strings or 2-element ``(month, day)`` tuples/lists, ignoring out-of-range
+    or malformed entries.
+
+    Args:
+        raw: Comma-separated string or iterable of birthday specifications.
+
+    Returns:
+        Tuple of validated ``(month, day)`` pairs (``1 <= month <= 12``,
+        ``1 <= day <= 31``).
+    """
     if not raw:
         return ()
     out: list[tuple[int, int]] = []
@@ -1432,7 +1855,17 @@ def parse_birthday_mmdd_list(raw: Any) -> tuple[tuple[int, int], ...]:
 
 
 def normalize_theme_user_id(raw_user_id: Any) -> str:
-    """Sanitize a Home Assistant user ID into a safe per-user storage key, or '' if absent/invalid."""
+    """Sanitize a Home Assistant user ID into a safe per-user theme storage key.
+
+    Strips disallowed characters, truncates to 64 chars, and rejects reserved
+    store names and JavaScript nullish literals in ``_THEME_RESERVED_KEYS``.
+
+    Args:
+        raw_user_id: Candidate HA user ID or storage key.
+
+    Returns:
+        Sanitized lowercase key string, or ``""`` if absent, reserved, or empty.
+    """
     s = str(raw_user_id or "").strip().lower()
     if not s or s in _THEME_RESERVED_KEYS:
         return ""
@@ -1443,7 +1876,21 @@ def normalize_theme_user_id(raw_user_id: Any) -> str:
 
 
 def normalize_theme_entry(raw: Any, *, now_ts: int | None = None) -> dict[str, Any]:
-    """Normalize a single theme configuration dict with safe defaults."""
+    """Normalize a single seasonal theme configuration dict with safe defaults.
+
+    Sanitizes ``theme`` to ``[a-z0-9_-]`` (max 40 chars, default ``"auto"``),
+    coerces ``garland``/``particles`` booleans, and preserves optional tracking
+    metadata fields truncated to 64 characters.
+
+    Args:
+        raw: Raw theme preference mapping (or non-dict fallback).
+        now_ts: Optional Unix timestamp override used when ``updated_at`` is missing.
+
+    Returns:
+        Normalized dict with ``theme``, ``garland``, ``particles``, ``updated_at``,
+        and any non-empty optional keys among ``manual_set_date``,
+        ``pre_birthday_theme``, ``auto_birthday_active``, and ``user_name``.
+    """
     ts = int(time.time()) if now_ts is None else int(now_ts)
     src = raw if isinstance(raw, dict) else {}
     raw_theme = str(src.get("theme") or "auto").strip()
@@ -1454,6 +1901,7 @@ def normalize_theme_entry(raw: Any, *, now_ts: int | None = None) -> dict[str, A
         "particles": bool(src.get("particles", True)),
         "updated_at": int(src.get("updated_at") or ts),
     }
+    # Preserve optional birthday/audit metadata only when provided as non-empty strings.
     for opt_key in ("manual_set_date", "pre_birthday_theme", "auto_birthday_active", "user_name"):
         val = src.get(opt_key)
         if isinstance(val, str) and val.strip():
@@ -1462,7 +1910,18 @@ def normalize_theme_entry(raw: Any, *, now_ts: int | None = None) -> dict[str, A
 
 
 def normalize_theme_store(raw: Any, *, now_ts: int | None = None) -> dict[str, Any]:
-    """Normalize legacy flat or v2 per-user theme storage into canonical v2 structure."""
+    """Normalize legacy flat v1 or v2 per-user theme storage into canonical v2 structure.
+
+    Args:
+        raw: Deserialized JSON from the seasonal theme store (v1 flat dict or
+            v2 ``{"default": ..., "users": {...}}`` dict).
+        now_ts: Optional Unix timestamp override for default ``updated_at`` values.
+
+    Returns:
+        Canonical v2 dict with keys ``schema_version`` (``2``), ``default``
+        (normalized default entry), and ``users`` (dict of sanitized user IDs to
+        normalized theme entries).
+    """
     ts = int(time.time()) if now_ts is None else int(now_ts)
     if isinstance(raw, dict) and isinstance(raw.get("users"), dict):
         default_entry = normalize_theme_entry(raw.get("default"), now_ts=ts)
@@ -1492,7 +1951,23 @@ def apply_birthday_theme_rule(
     now_ts: int | None = None,
     birthdays: Any = None,
 ) -> bool:
-    """Apply automatic birthday theme trigger/revert to a theme entry. Returns True if mutated."""
+    """Apply automatic birthday theme activation or next-day revert in-place.
+
+    Activates ``"birthday"`` on a configured ``(month, day)`` unless the user
+    manually chose a theme on the same calendar date (``manual_set_date``),
+    remembering ``pre_birthday_theme`` so the entry automatically reverts once
+    the date advances.
+
+    Args:
+        entry: Mutable normalized theme entry dict to inspect/update.
+        now_dt: Current local-timezone datetime.
+        now_ts: Optional Unix timestamp override for ``updated_at``.
+        birthdays: Optional override birthday list/string; defaults to
+            ``THEME_FAMILY_BIRTHDAYS`` when ``None``.
+
+    Returns:
+        ``True`` if ``entry`` was mutated, ``False`` otherwise.
+    """
     ts = int(time.time()) if now_ts is None else int(now_ts)
     today_md = (now_dt.month, now_dt.day)
     today_iso = now_dt.strftime("%Y-%m-%d")
@@ -1507,7 +1982,9 @@ def apply_birthday_theme_rule(
             entry["auto_birthday_active"] = today_iso
             entry["updated_at"] = ts
             return True
-    elif entry.get("auto_birthday_active") and entry.get("auto_birthday_active") != today_iso:
+    elif entry.get("auto_birthday_active") and (
+        entry.get("auto_birthday_active") != today_iso or today_md not in bday_set
+    ):
         entry["theme"] = entry.pop("pre_birthday_theme", "auto")
         entry.pop("auto_birthday_active", None)
         entry["updated_at"] = ts
@@ -1564,7 +2041,23 @@ def resolve_assist_exposure_targets(
     active_brother_ids: set[str],
     lock_and_camera_ids: set[str],
 ) -> dict[str, Any]:
-    """Compute canonical Assist expose/exclude entity sets from live available entity IDs."""
+    """Compute canonical Assist expose/exclude entity sets from live entity IDs.
+
+    Enforces security boundaries by excluding all locks, cameras, and sensitive
+    covers (garage doors, vehicle frunk/trunk/windows/charge port), while
+    allowing lock-only scripts and dynamically discovered safe entity groups.
+
+    Args:
+        available_entity_ids: Set of all live entity IDs registered in HA.
+        active_brother_ids: Active Brother printer entity IDs (ink sensors are
+            selected from this set).
+        lock_and_camera_ids: All ``lock.*`` and ``camera.*`` entity IDs to exclude.
+
+    Returns:
+        Dict with keys ``exclude_ids``, ``excluded_covers``, ``lock_scripts``,
+        ``exposed_by_group`` (mapping group name -> sorted entity IDs), and
+        ``expose_ids`` (sorted union of all exposed entities).
+    """
     # Unconditionally exclude locks, cameras, and security-sensitive vehicle/garage covers from Assist.
     _sec_cover_suffixes = ("_frunk", "_trunk", "_windows", "_garage_door", "_charge_port_door")
     excluded_covers = sorted(
@@ -1584,6 +2077,7 @@ def resolve_assist_exposure_targets(
     exposed_by_group: dict[str, list[str]] = {}
     expose_all: set[str] = set(lock_scripts)
 
+    # Discover safe informational and whole-home control entities across functional domains.
     dynamic_groups: dict[str, list[str]] = {
         "brother_printer": [
             bid for bid in sorted(active_brother_ids)
@@ -1620,6 +2114,7 @@ def resolve_assist_exposure_targets(
         ],
     }
 
+    # Omit empty groups and merge all matched IDs into the flat expose_ids union.
     for group_name, matched in dynamic_groups.items():
         if matched:
             exposed_by_group[group_name] = sorted(set(matched))

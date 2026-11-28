@@ -1,5 +1,5 @@
 /**
- * Home Hub — Seasonal & Holiday Themes Configuration Engine (ha-seasonal-themes.js) v143
+ * Home Hub — Seasonal & Holiday Themes Configuration Engine (ha-seasonal-themes.js) v145
  *
  * Load order: Core theme store loaded after `hub-core.js` / `hub-api.js` and BEFORE
  * `hub-sidebar.js`, `hub-shell.js`, `hub-settings-ui.js`, and `hub-assist.js`.
@@ -21,11 +21,11 @@
  * Floating cog / garland / particles / settings modal lives in `hub-settings-ui.js` (`window.HubSettingsUI`).
  */
 (() => {
-  const HUB_THEME_VER = 143;
-  if (window.__haSeasonalThemeEngineV143 || (window.__haSeasonalThemeVer || 0) >= HUB_THEME_VER) {
+  const HUB_THEME_VER = 145;
+  if (window.__haSeasonalThemeEngineV145 || (window.__haSeasonalThemeVer || 0) >= HUB_THEME_VER) {
     return;
   }
-  window.__haSeasonalThemeEngineV143 = true;
+  window.__haSeasonalThemeEngineV145 = true;
   window.__haSeasonalThemeVer = HUB_THEME_VER;
 
   // Clean up any legacy monolithic v<=139 timers/listeners on hot-upgrade
@@ -411,7 +411,7 @@
       id: 'birthday',
       category: 'fun',
       name: 'Birthday Party & Confetti',
-      subtitle: 'Auto-runs on 5/25, 7/13 & 10/10 · Balloons, cake & confetti',
+      subtitle: 'Auto-runs on configured user birthdays · Balloons, cake & confetti',
       emoji: '🎂',
       bgGradient: 'radial-gradient(circle at 18% 0%, #3b1045 0%, #171238 52%, #0a081c 100%)',
       headerBg: 'linear-gradient(90deg, #2e0c38 0%, #1d1447 50%, #360e2a 100%)',
@@ -746,18 +746,59 @@
 
   // === Auto-Holiday Calendar Resolution ===
 
+  const BIRTHDAYS_STORAGE_KEY = 'ha_seasonal_birthdays_v1';
+
+  function normalizeBirthdayList(rawList) {
+    if (!Array.isArray(rawList)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of rawList) {
+      const m = String(item || '').trim().match(/^(?:\d{4}[-/])?(\d{1,2})[-/](\d{1,2})$/);
+      if (!m) continue;
+      const mo = Number.parseInt(m[1], 10);
+      const dy = Number.parseInt(m[2], 10);
+      if (mo < 1 || mo > 12 || dy < 1 || dy > 31) continue;
+      const norm = `${String(mo).padStart(2, '0')}-${String(dy).padStart(2, '0')}`;
+      if (!seen.has(norm)) {
+        seen.add(norm);
+        out.push(norm);
+      }
+    }
+    return out.sort((a, b) => a.localeCompare(b));
+  }
+
+  function loadStoredBirthdays() {
+    try {
+      const raw = localStorage.getItem(BIRTHDAYS_STORAGE_KEY);
+      if (!raw) return [];
+      return normalizeBirthdayList(JSON.parse(raw));
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function saveStoredBirthdays(list) {
+    try {
+      localStorage.setItem(BIRTHDAYS_STORAGE_KEY, JSON.stringify(normalizeBirthdayList(list)));
+    } catch (_) {}
+  }
+
+  let activeBirthdays = loadStoredBirthdays();
+
   /**
    * Resolve the active Auto-Holiday theme ID for a given date.
-   * Priority order: household birthday dates -> floating/fixed US holidays -> calendar seasons.
+   * Priority order: configured user birthdays -> floating/fixed US holidays -> calendar seasons.
    */
-  function resolveAutoThemeId(dateObj = null) {
+  function resolveAutoThemeId(dateObj = null, birthdays = null) {
     const now = dateObj instanceof Date ? dateObj : new Date();
     const y = now.getFullYear();
     const m = now.getMonth() + 1;
     const d = now.getDate();
 
-    // Family Birthdays (5/25, 7/13, 10/10) take top priority in Auto mode
-    if ((m === 5 && d === 25) || (m === 7 && d === 13) || (m === 10 && d === 10)) {
+    // Configured user birthdays take top priority in Auto mode
+    const bdays = Array.isArray(birthdays) ? normalizeBirthdayList(birthdays) : activeBirthdays;
+    const todayMmDd = `${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    if (bdays.includes(todayMmDd)) {
       return 'birthday';
     }
 
@@ -915,6 +956,8 @@
       // Monotonic counter incremented on local mutations so stale in-flight polls cannot overwrite user edits
       this._mutationSeq = 0;
       this._config = loadStoredConfig(this._userId);
+      this._birthdays = loadStoredBirthdays();
+      activeBirthdays = this._birthdays;
       this._serverResources = {};
       this._subscribers = new Set();
       this._resourceListeners = new Set();
@@ -960,8 +1003,12 @@
       return THEMES[themeId] || THEMES.default;
     }
 
+    getBirthdays() {
+      return this._birthdays.slice();
+    }
+
     getEffectiveTheme() {
-      const tid = this._config.theme === 'auto' ? resolveAutoThemeId() : this._config.theme;
+      const tid = this._config.theme === 'auto' ? resolveAutoThemeId(null, this._birthdays) : this._config.theme;
       return THEMES[tid] || THEMES.default;
     }
 
@@ -975,7 +1022,7 @@
     }
 
     getSnapshot() {
-      const autoId = resolveAutoThemeId();
+      const autoId = resolveAutoThemeId(null, this._birthdays);
       const autoTheme = THEMES[autoId] || THEMES.default;
       const theme = this._config.theme === 'auto' ? autoTheme : (THEMES[this._config.theme] || THEMES.default);
       const brandFx = THEME_BRAND_FX[theme.id] || THEME_BRAND_FX.default;
@@ -985,6 +1032,7 @@
         userId: this._userId || '',
         userName: this._userName || '',
         config: { ...this._config },
+        birthdays: this._birthdays.slice(),
         theme,
         autoTheme,
         brandFx,
@@ -1162,13 +1210,20 @@
             garland: Boolean(tc.garland),
             particles: Boolean(tc.particles),
           };
+          const nextBirthdays = Array.isArray(tc.birthdays)
+            ? normalizeBirthdayList(tc.birthdays)
+            : this._birthdays;
           const changed =
             next.theme !== this._config.theme ||
             next.garland !== this._config.garland ||
             next.particles !== this._config.particles;
+          const birthdaysChanged = JSON.stringify(nextBirthdays) !== JSON.stringify(this._birthdays);
           this._config = next;
+          this._birthdays = nextBirthdays;
+          activeBirthdays = nextBirthdays;
           saveStoredConfig(next, this._userId);
-          if (changed) {
+          saveStoredBirthdays(nextBirthdays);
+          if (changed || birthdaysChanged) {
             this._notify('server-sync');
           }
         }
@@ -1234,6 +1289,7 @@
     extractSolidHex,
     getCurrentUser: () => store.getCurrentUser(),
     getConfig: () => store.getConfig(),
+    getBirthdays: () => store.getBirthdays(),
     getTheme: (id) => store.getTheme(id),
     getEffectiveTheme: () => store.getEffectiveTheme(),
     getBrandFx: (id) => store.getBrandFx(id),

@@ -50,7 +50,22 @@ __all__ = [
 
 
 async def async_get_scanner_config(hass: HomeAssistant) -> dict[str, Any]:
-    """Read scanner URL from env_config and API key from /config/secrets.yaml."""
+    """Read the security scanner base URL and API key from local config stores.
+
+    Offloads synchronous `/config/secrets.yaml` access to Home Assistant's
+    executor thread pool so the asyncio event loop is never blocked.
+
+    Args:
+        hass: Active Home Assistant instance used for executor offload and
+            config directory resolution.
+
+    Returns:
+        Configuration dict with keys:
+        - ``url``: Stripped scanner base URL without a trailing slash.
+        - ``api_key``: Stripped ``sec_scanner_api_key`` secret string.
+        - ``configured``: ``True`` when both ``url`` and ``api_key`` are set.
+        - ``api_key_configured``: ``True`` when ``api_key`` is non-empty.
+    """
     url = str(env_config.SEC_SCANNER_URL or "").strip().rstrip("/")
     # Offload synchronous secrets.yaml I/O to HA's executor thread pool.
     api_key = await hass.async_add_executor_job(
@@ -75,7 +90,29 @@ async def _scanner_request(
     require_key: bool = True,
     timeout: float = 15.0,
 ) -> tuple[bool, int, Any]:
-    """Perform an authenticated HTTP request against the LXC 105 sec-scanner API."""
+    """Perform an HTTP request against the local security scanner FastAPI service.
+
+    Attaches ``X-API-Key`` whenever configured (even when ``require_key=False``)
+    and strips ``None`` or blank query values so FastAPI optional query params
+    validate cleanly.
+
+    Args:
+        hass: Active Home Assistant instance.
+        method: HTTP verb (e.g. ``"GET"``, ``"POST"``).
+        path: Endpoint path relative to ``SEC_SCANNER_URL``.
+        params: Optional query parameters dict; blank/``None`` values are omitted.
+        data: Optional request body (such as ``aiohttp.FormData`` for uploads).
+        require_key: If ``True``, fail fast when ``sec_scanner_api_key`` is unset.
+        timeout: Total request timeout in seconds.
+
+    Returns:
+        3-tuple ``(ok, status_code, payload_or_error)``:
+        - On 2xx responses: ``(True, status, parsed_json_or_dict_or_text)`` with
+          empty bodies returning ``{}`` and non-JSON 2xx bodies returning raw text.
+        - On missing config, non-2xx status, timeout, or transport failure:
+          ``(False, status_or_0, error_message)``.
+    """
+    # Fail fast before opening a socket if required endpoint config is missing.
     cfg = await async_get_scanner_config(hass)
     if not cfg["url"]:
         return False, 0, "SEC_SCANNER_URL is not configured in /config/.env"
@@ -113,6 +150,7 @@ async def _scanner_request(
                     try:
                         return True, status, json.loads(body_text)
                     except Exception:
+                        # Preserve plain-text 2xx bodies (e.g. simple health strings).
                         return True, status, body_text
                 return False, status, extract_error_message(status, body_text)
     except asyncio.TimeoutError:
@@ -126,7 +164,26 @@ async def _scanner_request(
 
 
 async def async_get_health(hass: HomeAssistant, *, timeout: float = 6.0) -> dict[str, Any]:
-    """Check GET /health on the security scanner (works with or without API key)."""
+    """Probe ``GET /health`` on the security scanner and normalize tool availability.
+
+    Works with or without a configured API key (``require_key=False``) and
+    normalizes reported scanner tools whether the service returns a mapping
+    or a flat list under ``tools`` or ``scanners``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        timeout: Request timeout in seconds.
+
+    Returns:
+        Health dict with keys:
+        - ``online``: ``True`` if ``GET /health`` returned a 2xx response.
+        - ``status_code``: HTTP status code (``0`` on connection/config error).
+        - ``url``: Configured scanner base URL.
+        - ``api_key_configured``: Whether ``sec_scanner_api_key`` is set.
+        - ``error``: Error message string (``""`` when online).
+        - ``tools``: Mapping of scanner tool names to availability/metadata.
+        - ``raw``: Raw response dict when online, or ``None`` when offline.
+    """
     cfg = await async_get_scanner_config(hass)
     ok, status, payload = await _scanner_request(
         hass, "GET", "/health", require_key=False, timeout=timeout
@@ -142,6 +199,7 @@ async def async_get_health(hass: HomeAssistant, *, timeout: float = 6.0) -> dict
             "raw": None,
         }
 
+    # Normalize scanner tool inventory across both dict-shaped and list-shaped health schemas.
     tools_map: dict[str, Any] = {}
     if isinstance(payload, dict):
         raw_tools = payload.get("tools") or payload.get("scanners") or {}
@@ -162,11 +220,24 @@ async def async_get_health(hass: HomeAssistant, *, timeout: float = 6.0) -> dict
 
 
 async def async_get_openapi(hass: HomeAssistant, *, timeout: float = 8.0) -> tuple[bool, Any]:
-    """Fetch GET /openapi.json from the FastAPI scanner service."""
+    """Fetch ``GET /openapi.json`` from the FastAPI scanner service.
+
+    Side effect: updates module-level ``_CACHED_UPLOAD_FIELD`` whenever the
+    returned OpenAPI schema exposes a recognizable multipart upload field name.
+
+    Args:
+        hass: Active Home Assistant instance.
+        timeout: Request timeout in seconds.
+
+    Returns:
+        2-tuple ``(ok, payload_or_error)`` where ``payload_or_error`` is the
+        parsed OpenAPI schema dict on success or an error string on failure.
+    """
     global _CACHED_UPLOAD_FIELD
     ok, _status, payload = await _scanner_request(
         hass, "GET", "/openapi.json", require_key=False, timeout=timeout
     )
+    # Prime the cached multipart field name ("file" vs "archive") from the live schema.
     if ok and isinstance(payload, dict):
         detected = detect_upload_field_name(payload)
         if detected:
@@ -175,7 +246,19 @@ async def async_get_openapi(hass: HomeAssistant, *, timeout: float = 8.0) -> tup
 
 
 async def _resolve_upload_field(hass: HomeAssistant) -> str:
-    """Resolve the multipart file field name from /openapi.json once per reload."""
+    """Resolve and cache the multipart upload file field name from ``/openapi.json``.
+
+    Caches the discovered field name in ``_CACHED_UPLOAD_FIELD`` for the
+    lifetime of the loaded module (until hot-reload) to avoid fetching the
+    OpenAPI document on every upload.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        Multipart form field name (e.g. ``"file"`` or ``"archive"``), falling
+        back to ``"file"`` if OpenAPI discovery is unavailable.
+    """
     global _CACHED_UPLOAD_FIELD
     if _CACHED_UPLOAD_FIELD:
         return _CACHED_UPLOAD_FIELD
@@ -192,7 +275,21 @@ async def async_list_scans(
     limit: int = 50,
     timeout: float = 10.0,
 ) -> tuple[bool, list[dict[str, Any]], str]:
-    """Fetch GET /scans and return normalized scan summaries."""
+    """Fetch recent scan jobs from ``GET /scans`` and return normalized summaries.
+
+    Accepts both bare JSON arrays and common wrapper keys (``scans``, ``items``,
+    ``jobs``, ``results``, ``data``) across scanner API versions, drops entries
+    missing a ``job_id``, and sorts results newest-first.
+
+    Args:
+        hass: Active Home Assistant instance.
+        limit: Maximum number of scan summaries to request from the scanner.
+        timeout: Request timeout in seconds.
+
+    Returns:
+        3-tuple ``(ok, scans, error)`` where ``scans`` is the sorted list of
+        normalized scan summary dicts and ``error`` is ``""`` on success.
+    """
     ok, _status, payload = await _scanner_request(
         hass, "GET", "/scans", params={"limit": limit}, require_key=True, timeout=timeout
     )
@@ -209,6 +306,7 @@ async def async_list_scans(
                 items = payload[key]
                 break
 
+    # Normalize each summary, drop malformed items lacking a job_id, and sort newest-first.
     normalized = [normalize_scan_summary(it) for it in items if isinstance(it, dict)]
     normalized = [it for it in normalized if it.get("job_id")]
     normalized.sort(
@@ -224,7 +322,22 @@ async def async_get_scan(
     *,
     timeout: float = 12.0,
 ) -> tuple[bool, dict[str, Any] | None, str]:
-    """Fetch GET /scans/{job_id} and return normalized scan detail + findings."""
+    """Fetch ``GET /scans/{job_id}`` and return normalized scan detail and findings.
+
+    Validates ``job_id`` via ``is_valid_job_id`` before URL interpolation to
+    block path-traversal or malformed identifiers.
+
+    Args:
+        hass: Active Home Assistant instance.
+        job_id: Scanner job identifier to query.
+        timeout: Request timeout in seconds.
+
+    Returns:
+        3-tuple ``(ok, detail, error)`` where ``detail`` is the normalized scan
+        detail dict on success (``None`` on validation/request error) and
+        ``error`` is ``""`` on success.
+    """
+    # Reject invalid characters before interpolating job_id into the request path.
     clean_id = str(job_id or "").strip()
     if not is_valid_job_id(clean_id):
         return False, None, "Invalid job_id"
@@ -249,7 +362,26 @@ async def async_upload_scan(
     filename: str = "archive.zip",
     timeout: float = 60.0,
 ) -> tuple[bool, dict[str, Any] | None, str]:
-    """Submit a .zip archive to POST /scans/upload with multipart/form-data."""
+    """Submit a ``.zip`` archive to ``POST /scans/upload`` via ``multipart/form-data``.
+
+    Automatically retries once on HTTP 422 by toggling the file part field name
+    between ``"file"`` and ``"archive"``, updating ``_CACHED_UPLOAD_FIELD`` when
+    the alternate field succeeds. Backfills ``target_name`` and ``tools`` if
+    the scanner returns a minimal queued-job acknowledgment.
+
+    Args:
+        hass: Active Home Assistant instance.
+        target_name: Human-readable scan target label (sanitized before upload).
+        tools: Requested scanner tool identifiers (normalized to CSV).
+        zip_bytes: Raw ``.zip`` archive bytes to upload.
+        filename: Multipart filename metadata (defaults to ``"archive.zip"``).
+        timeout: Upload request timeout in seconds.
+
+    Returns:
+        3-tuple ``(ok, summary, error)`` where ``summary`` is the normalized
+        scan summary dict on success (``None`` on failure) and ``error`` is
+        ``""`` on success.
+    """
     global _CACHED_UPLOAD_FIELD
     if not zip_bytes:
         return False, None, "Archive payload is empty"
@@ -260,7 +392,18 @@ async def async_upload_scan(
     field_name = await _resolve_upload_field(hass)
 
     def _build_form(file_field: str) -> aiohttp.FormData:
-        """Build a fresh multipart/form-data payload for each upload attempt."""
+        """Build a fresh ``multipart/form-data`` payload for a single upload attempt.
+
+        ``aiohttp.FormData`` writers are consumed on send, so retries require a
+        newly constructed instance.
+
+        Args:
+            file_field: Multipart file field name (``"file"`` or ``"archive"``).
+
+        Returns:
+            Populated ``aiohttp.FormData`` containing ``target_name``, ``tools``,
+            and the zip archive payload.
+        """
         form = aiohttp.FormData()
         form.add_field("target_name", clean_target)
         form.add_field("tools", tools_csv)
@@ -280,7 +423,7 @@ async def async_upload_scan(
         require_key=True,
         timeout=timeout,
     )
-    # If FastAPI rejected field name with 422, retry once with alternate field name
+    # If FastAPI rejected the multipart file field name with 422, retry once with the alternate name.
     if not ok and status == 422:
         alt_field = "archive" if field_name == "file" else "file"
         ok2, _status2, payload2 = await _scanner_request(
@@ -292,6 +435,7 @@ async def async_upload_scan(
             timeout=timeout,
         )
         if ok2:
+            # Persist the working field name so subsequent uploads succeed on the first try.
             _CACHED_UPLOAD_FIELD = alt_field
             ok, payload = ok2, payload2
 
@@ -313,9 +457,21 @@ async def async_fetch_lan_spec(
     *,
     timeout: float = 10.0,
 ) -> tuple[bool, bytes, str, str]:
-    """Fetch a local LAN OpenAPI JSON/YAML spec safely for Vacuum scanning.
+    """Fetch a private-LAN OpenAPI JSON or YAML spec safely for Vacuum scanning.
 
-    Returns (ok, raw_bytes, suggested_filename, error).
+    Enforces SSRF protection via ``validate_lan_spec_url`` (restricting fetches
+    to private-LAN targets) and rejects empty payloads or specs exceeding 15 MB
+    to protect Home Assistant memory.
+
+    Args:
+        hass: Active Home Assistant instance.
+        raw_url: User-supplied LAN URL pointing to an OpenAPI JSON/YAML spec.
+        timeout: HTTP GET timeout in seconds.
+
+    Returns:
+        4-tuple ``(ok, raw_bytes, suggested_filename, error)`` where
+        ``suggested_filename`` is ``"openapi.yaml"`` or ``"openapi.json"`` on
+        success (``""`` on failure) and ``error`` is ``""`` on success.
     """
     # Enforce private-LAN URL allowlisting to prevent SSRF to external or metadata hosts.
     valid, clean_url, err = validate_lan_spec_url(raw_url)
@@ -337,6 +493,7 @@ async def async_fetch_lan_spec(
                 # Cap spec size before forwarding to the scanner to protect HA memory.
                 if len(raw) > 15 * 1024 * 1024:
                     return False, b"", "", "OpenAPI spec exceeds 15 MB limit"
+                # Infer YAML vs JSON filename from the URL extension or Content-Type header.
                 ct = (resp.headers.get("Content-Type") or "").lower()
                 is_yaml = (
                     clean_url.lower().endswith((".yaml", ".yml"))

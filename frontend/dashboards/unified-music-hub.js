@@ -22,7 +22,7 @@ class UnifiedMusicHub extends (window.HubCardBase || HTMLElement) {
     this._hass = null;
     this._config = {};
     this._initialized = false;
-    this._musicHubVersion = 53;
+    this._musicHubVersion = 54;
     this._optimisticVolumes = {};
     this._liveGroupMembers = {};
     this._hasAutoSelectedTarget = false;
@@ -669,7 +669,7 @@ class UnifiedMusicHub extends (window.HubCardBase || HTMLElement) {
         speakerEntityIds: [...this._selectedSpeakers],
         shortName: shortLbl,
         subtitle: names.join(', '),
-        metaKey: `custom:${[...this._selectedSpeakers].sort().join(',')}`,
+        metaKey: `custom:${[...this._selectedSpeakers].sort((a, b) => String(a).localeCompare(String(b))).join(',')}`,
       };
     }
 
@@ -736,7 +736,7 @@ class UnifiedMusicHub extends (window.HubCardBase || HTMLElement) {
       return {
         entityId: playingRooms[0].entityId,
         entityIds: playingRooms.map((r) => r.entityId),
-        metaKey: playingRooms.length === 1 ? playingRooms[0].id : `custom:${playingRooms.map((r) => r.entityId).sort().join(',')}`,
+        metaKey: playingRooms.length === 1 ? playingRooms[0].id : `custom:${playingRooms.map((r) => r.entityId).sort((a, b) => a.localeCompare(b)).join(',')}`,
         track: this._getResolvedTrackForEntity(playingRooms[0].entityId, playingRooms[0].id),
       };
     }
@@ -3776,7 +3776,7 @@ class UnifiedMusicHub extends (window.HubCardBase || HTMLElement) {
 
 // === Card Registration & Hot-Upgrade Hook ===
 
-const MUSIC_HUB_VER = 53;
+const MUSIC_HUB_VER = 54;
 window.HubCore.registerCard(
   'unified-music-hub',
   UnifiedMusicHub,

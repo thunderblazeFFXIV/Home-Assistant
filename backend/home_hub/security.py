@@ -96,7 +96,25 @@ _DEFAULT_STORE: dict[str, Any] = {
 
 
 async def _load_store(hass: HomeAssistant) -> dict[str, Any]:
-    """Load security_hub.json, normalize custom targets/suppressions/test history, and seed default suppressions once."""
+    """Load and normalize the persisted Security Hub store, seeding defaults once.
+
+    Reads ``security_hub.json`` from Home Assistant domain storage, validates
+    custom targets, normalizes suppression rules, trims unit-test history to
+    ``MAX_TEST_HISTORY``, and injects ``DEFAULT_SUPPRESSIONS`` on first load.
+
+    Args:
+        hass: Active Home Assistant instance used to resolve storage paths.
+
+    Returns:
+        Normalized store dict with keys ``custom_targets`` (list of target
+        dicts), ``suppressions`` (list of normalized suppression dicts),
+        ``suppressions_seeded`` (bool), and ``test_results`` (dict with
+        ``latest`` and ``history``).
+
+    Side Effects:
+        Persists the initialized store back to disk if ``suppressions_seeded``
+        was False so default false-positive rules are seeded only once.
+    """
     data = await async_load_storage_json(
         hass,
         STORAGE_FILE,
@@ -113,6 +131,7 @@ async def _load_store(hass: HomeAssistant) -> dict[str, Any]:
     if not isinstance(raw_targets, list):
         raw_targets = []
 
+    # Re-validate every stored suppression rule so legacy or malformed entries are dropped safely.
     raw_sups = data.get("suppressions")
     seeded = bool(data.get("suppressions_seeded"))
     suppressions: list[dict[str, str]] = []
@@ -122,6 +141,7 @@ async def _load_store(hass: HomeAssistant) -> dict[str, Any]:
             if norm is not None:
                 suppressions.append(norm)
 
+    # Guard against partial/corrupt test_results blocks and enforce history retention cap.
     raw_tests = data.get("test_results")
     if not isinstance(raw_tests, dict):
         raw_tests = {"latest": None, "history": []}
@@ -129,6 +149,7 @@ async def _load_store(hass: HomeAssistant) -> dict[str, Any]:
     hist_tests = raw_tests.get("history") if isinstance(raw_tests.get("history"), list) else []
     test_results = {"latest": latest_test, "history": hist_tests[:MAX_TEST_HISTORY]}
 
+    # Seed baseline false-positive suppressions on first initialization without duplicating existing IDs.
     if not seeded:
         existing_ids = {s["id"] for s in suppressions}
         for ds in DEFAULT_SUPPRESSIONS:
@@ -152,12 +173,37 @@ async def _load_store(hass: HomeAssistant) -> dict[str, Any]:
 
 
 async def _save_store(hass: HomeAssistant, store: dict[str, Any]) -> None:
-    """Persist the Security Hub store (custom targets, suppressions, and test history) to HA storage."""
+    """Persist the Security Hub store atomically to Home Assistant storage.
+
+    Args:
+        hass: Active Home Assistant instance.
+        store: Store payload containing ``custom_targets``, ``suppressions``,
+            ``suppressions_seeded``, and ``test_results``.
+
+    Returns:
+        None.
+
+    Side Effects:
+        Writes ``security_hub.json`` atomically via ``async_save_storage_json``.
+    """
     await async_save_storage_json(hass, STORAGE_FILE, store)
 
 
 def _clear_suppression_cache(hass: HomeAssistant) -> None:
-    """Invalidate cached post-suppression scan counts after any suppression rule change."""
+    """Invalidate in-memory post-suppression scan count cache entries.
+
+    Called whenever a suppression rule is added or removed so subsequent status
+    polls recompute adjusted severity counts against the updated rule set.
+
+    Args:
+        hass: Active Home Assistant instance hosting ``hass.data[DOMAIN]``.
+
+    Returns:
+        None.
+
+    Side Effects:
+        Resets ``hass.data[DOMAIN]["sec_suppression_cache"]`` to an empty dict.
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
     domain_data["sec_suppression_cache"] = {}
 
@@ -168,7 +214,29 @@ async def _adjust_scan_summary_counts(
     suppressions: list[dict[str, str]],
     sup_sig: str,
 ) -> None:
-    """Apply active scanner suppressions to a completed scan summary's counts (cached per job_id)."""
+    """Adjust a completed scan summary's severity counts for active suppressions.
+
+    Looks up the full scan detail from ``sec-scanner`` on a cache miss, applies
+    ``suppressions`` to its findings, caches the recomputed counts keyed by
+    ``(job_id, sup_sig)`` in ``hass.data[DOMAIN]["sec_suppression_cache"]``, and
+    mutates ``scan_summary`` in place with ``raw_counts``, adjusted ``counts``,
+    and ``suppressed_count``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        scan_summary: Scan summary dict returned by ``sec-scanner`` list API;
+            mutated in place when completed and non-empty.
+        suppressions: Active scanner-applicable suppression rules.
+        sup_sig: Stable hash/signature of ``suppressions`` used as cache key
+            discriminator.
+
+    Returns:
+        None.
+
+    Side Effects:
+        May perform an HTTP lookup via ``scanner_conn.async_get_scan``, updates
+        the bounded (120-entry) in-memory cache, and mutates ``scan_summary``.
+    """
     if not suppressions or not isinstance(scan_summary, dict):
         return
     if str(scan_summary.get("status") or "").lower() != "completed":
@@ -187,6 +255,7 @@ async def _adjust_scan_summary_counts(
     cache_key = f"{job_id}:{sup_sig}"
     cached = cache.get(cache_key)
     if cached is None:
+        # Cache miss: fetch full finding list from sec-scanner to evaluate suppression matches.
         ok, detail, _ = await scanner_conn.async_get_scan(hass, job_id, timeout=8.0)
         if not ok or not isinstance(detail, dict):
             return
@@ -199,17 +268,29 @@ async def _adjust_scan_summary_counts(
             "counts": normalize_counts(None, findings=active_f),
             "suppressed_count": len(sup_f),
         }
+        # Cap cache growth during long uptimes before inserting the new entry.
         if len(cache) > 120:
             cache.clear()
         cache[cache_key] = cached
 
+    # Preserve original scanner counts under raw_counts and expose post-suppression counts to UI KPIs.
     scan_summary["raw_counts"] = dict(raw_counts)
     scan_summary["counts"] = dict(cached["counts"])
     scan_summary["suppressed_count"] = int(cached["suppressed_count"])
 
 
 def _builtin_openapi_targets() -> list[dict[str, Any]]:
-    """Build dynamic built-in LAN OpenAPI scan targets derived from active env_config hosts."""
+    """Build dynamic built-in LAN OpenAPI scan targets from active ``env_config`` hosts.
+
+    Inspects configured companion service URLs (such as ``MEALIE_DEFAULT_HOST``)
+    so built-in Vacuum OpenAPI targets track environment changes without
+    hardcoding host addresses.
+
+    Returns:
+        List of built-in target descriptor dicts (each containing ``id``,
+        ``name``, ``target_name``, ``kind``, ``url``, ``description``,
+        ``default_tools``, ``icon``, and ``builtin=True``).
+    """
     targets: list[dict[str, Any]] = []
     mealie_url = str(env_config.MEALIE_DEFAULT_HOST or "").strip().rstrip("/")
     if mealie_url:
@@ -228,13 +309,24 @@ def _builtin_openapi_targets() -> list[dict[str, Any]]:
 
 
 def _all_targets(store: dict[str, Any]) -> list[dict[str, Any]]:
-    """Combine built-in HA presets, dynamic OpenAPI targets, and user-defined custom targets into one catalog."""
+    """Merge built-in HA presets, dynamic OpenAPI targets, and custom targets.
+
+    Args:
+        store: Normalized Security Hub store dict containing ``custom_targets``.
+
+    Returns:
+        Ordered list of scan target dicts, tagged with ``builtin`` (bool) and
+        normalized ``default_tools`` lists.
+    """
     out: list[dict[str, Any]] = []
+    # Start with static Home Assistant directory/YAML presets.
     for preset in HA_PRESET_TARGETS:
         item = dict(preset)
         item["builtin"] = True
         out.append(item)
+    # Append environment-derived LAN OpenAPI endpoints (e.g., Mealie).
     out.extend(_builtin_openapi_targets())
+    # Append user-defined custom targets after normalizing their tool lists.
     for raw in store.get("custom_targets") or []:
         if not isinstance(raw, dict):
             continue
@@ -249,11 +341,28 @@ def _all_targets(store: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _upsert_env_key_sync(hass: HomeAssistant, key: str, value: str) -> None:
-    """Update or append a non-secret key in /config/.env (UTF-8 without BOM)."""
+    """Synchronously update or append a non-secret key in ``/config/.env``.
+
+    Preserves existing lines, comments, and ordering while replacing the first
+    matching ``KEY=...`` (or ``export KEY=...``) line or appending a new entry
+    at EOF. Intended to be invoked via ``hass.async_add_executor_job``.
+
+    Args:
+        hass: Active Home Assistant instance used to locate ``/config/.env``.
+        key: Environment variable name to write.
+        value: Non-secret string value to assign.
+
+    Returns:
+        None.
+
+    Side Effects:
+        Writes ``/config/.env`` encoded as UTF-8 without BOM.
+    """
     env_path = Path(hass.config.path(".env"))
     lines: list[str] = []
     if env_path.is_file():
         try:
+            # Read with utf-8-sig to tolerate files written with a BOM, then normalize to BOM-free UTF-8 on write.
             lines = env_path.read_text(encoding="utf-8-sig").splitlines()
         except OSError:
             lines = []
@@ -277,10 +386,28 @@ def _upsert_env_key_sync(hass: HomeAssistant, key: str, value: str) -> None:
 
 
 async def async_get_status(hass: HomeAssistant, *, include_openapi: bool = False) -> dict[str, Any]:
-    """Assemble full Security Hub status: scanner health, targets, recent scans & KPIs."""
+    """Assemble full Security Hub status: scanner health, SonarQube, tests, targets, scans, and KPIs.
+
+    Concurrently polls ``sec-scanner`` health/scans/OpenAPI and SonarQube
+    server/runner health, adjusts latest completed scan counts against active
+    false-positive suppressions, enriches catalog targets with their latest scan
+    summary, and bundles unit-test runner readiness and history.
+
+    Args:
+        hass: Active Home Assistant instance.
+        include_openapi: When True, also fetches ``sec-scanner``'s OpenAPI
+            document and includes ``openapi_ok`` / ``openapi_info`` in the response.
+
+    Returns:
+        Dict with keys ``ok``, ``timestamp``, ``scanner``, ``sonarqube``,
+        ``test_results``, ``valid_tools``, ``targets``, ``scans``, ``scans_ok``,
+        ``scans_error``, ``suppressions``, ``kpis``, and optionally
+        ``openapi_ok`` and ``openapi_info``.
+    """
     store = await _load_store(hass)
     cfg = await scanner_conn.async_get_scanner_config(hass)
 
+    # Fan out independent service health/list checks in parallel; skip auth-protected scan list if unconfigured.
     health_task = scanner_conn.async_get_health(hass, timeout=6.0)
     scans_task = (
         scanner_conn.async_list_scans(hass, limit=50, timeout=10.0)
@@ -298,6 +425,7 @@ async def async_get_status(hass: HomeAssistant, *, include_openapi: bool = False
     health, (scans_ok, scans, scans_err), (oa_ok, oa_doc), sonar_status, sonar_runner = await asyncio.gather(
         health_task, scans_task, openapi_task, sonar_task, sonar_runner_task
     )
+    # Only query runner job history when the sonar-runner sidecar reported online.
     sonar_runner_jobs = (
         await sonar_conn.list_runner_jobs(hass, timeout=5.0)
         if sonar_runner.get("online")
@@ -345,6 +473,7 @@ async def async_get_status(hass: HomeAssistant, *, include_openapi: bool = False
             agg_counts[k] += int(c.get(k) or 0)
     agg_counts["total"] = sum(agg_counts[k] for k in SEVERITY_ORDER)
 
+    # Attach the most recent scan summary to each target card for dashboard status badges.
     targets = _all_targets(store)
     for t in targets:
         key = str(t.get("target_name") or t.get("name") or "").strip().lower()
@@ -408,13 +537,29 @@ async def async_get_status(hass: HomeAssistant, *, include_openapi: bool = False
 
 
 async def async_get_scan_detail(hass: HomeAssistant, job_id: str) -> dict[str, Any]:
-    """Fetch full normalized scan report for job_id plus diff vs. previous scan of same target."""
+    """Fetch a normalized scan report and diff it against the previous scan of the same target.
+
+    Applies persisted false-positive suppressions to the current scan's findings,
+    recomputes severity and per-scanner breakdowns, then locates the immediately
+    preceding completed scan for the same target to compute new/resolved finding
+    fingerprints and annotate active findings with ``is_new``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        job_id: ``sec-scanner`` job identifier to retrieve.
+
+    Returns:
+        Dict containing ``ok=True``, ``scan`` (normalized report dict), ``diff``
+        (new/resolved/persisted fingerprint summary), ``previous_job_id``, and
+        ``suppressions``; or ``{"ok": False, "error": ...}`` on failure.
+    """
     store = await _load_store(hass)
     suppressions = store.get("suppressions") or []
     ok, detail, err = await scanner_conn.async_get_scan(hass, job_id)
     if not ok or detail is None:
         return {"ok": False, "error": err or "Failed to load scan detail"}
 
+    # Partition findings into active vs. suppressed and recompute counts excluding suppressed entries.
     cur_target_name = str(detail.get("target_name") or "")
     raw_counts = dict(detail.get("counts") or {})
     active_findings, suppressed_findings = apply_suppressions_to_findings(
@@ -431,6 +576,7 @@ async def async_get_scan_detail(hass: HomeAssistant, job_id: str) -> dict[str, A
     detail["by_scanner"] = active_by_scanner
     detail["suppressed_count"] = len(suppressed_findings)
 
+    # Seed baseline diff (no previous scan) before searching scan history for an earlier completed run.
     diff = compute_finding_diff(active_findings, None)
     prev_job_id = ""
     if detail.get("status") == "completed":
@@ -449,6 +595,7 @@ async def async_get_scan_detail(hass: HomeAssistant, job_id: str) -> dict[str, A
                         prev_job_id = sid
                         break
             if prev_job_id:
+                # Apply the same current suppression set to the prior scan so diffing compares apples to apples.
                 p_ok, p_detail, _ = await scanner_conn.async_get_scan(hass, prev_job_id, timeout=8.0)
                 if p_ok and p_detail is not None:
                     prev_active, _ = apply_suppressions_to_findings(
@@ -474,7 +621,17 @@ async def async_get_scan_detail(hass: HomeAssistant, job_id: str) -> dict[str, A
 
 
 async def async_get_test_results(hass: HomeAssistant) -> dict[str, Any]:
-    """Return the latest persisted unit test & coverage run plus recent history."""
+    """Return the latest persisted unit-test and coverage run plus recent history.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        Dict with keys ``ok``, ``runner_available`` (bool),
+        ``coverage_xml_ready`` (bool), ``running`` (bool), ``running_since``
+        (ISO timestamp or empty), ``running_trigger`` (str), ``latest`` (full
+        normalized test run or None), and ``history`` (compact run summaries).
+    """
     store = await _load_store(hass)
     tr_store = store.get("test_results") or {}
     runner_py = hass.config.path("testing", "run_tests.py")
@@ -501,7 +658,34 @@ async def async_run_unit_tests(
     timeout: float = 180.0,
     include_xml_bytes: bool = False,
 ) -> dict[str, Any]:
-    """Execute /config/testing/run_tests.py to generate coverage.xml & structured test results."""
+    """Execute ``/config/testing/run_tests.py`` to produce coverage XML and test results.
+
+    Serialized via ``_TEST_RUN_LOCK`` so concurrent triggers cannot overwrite
+    shared ``testing/reports/coverage.xml`` and ``test_results.json`` artifacts.
+    Updates ``_TEST_RUN_STATE`` for live UI polling and persists the normalized
+    run plus compact history into ``security_hub.json``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        trigger: Label describing what initiated the run (e.g. ``"manual"`` or
+            ``"pre_sonar:<target>"``); sanitized to safe CLI characters.
+        all_backend: When True, passes ``--all-backend`` so coverage includes
+            all ``home_hub`` backend modules (used before SonarQube upload).
+        threshold: Minimum coverage percentage gate clamped to ``[0.0, 100.0]``.
+        timeout: Maximum subprocess execution time in seconds before killing it.
+        include_xml_bytes: When True, attaches raw ``coverage.xml`` bytes under
+            ``_coverage_xml_bytes`` for direct ZIP injection into SonarQube.
+
+    Returns:
+        Dict with ``ok=True``, ``runner_available``, ``coverage_xml_ready``,
+        ``latest``, ``history`` (and optional ``_coverage_xml_bytes``); or
+        ``{"ok": False, "error": ..., "runner_available": ...}`` on error/timeout.
+
+    Side Effects:
+        Spawns a ``python3`` subprocess under ``hass.config.config_dir``, writes
+        report files under ``testing/reports/``, toggles ``_TEST_RUN_STATE``,
+        and persists updated test history to storage.
+    """
     runner_py = hass.config.path("testing", "run_tests.py")
     if not os.path.isfile(runner_py):
         return {
@@ -514,6 +698,7 @@ async def async_run_unit_tests(
     xml_path = os.path.join(reports_dir, "coverage.xml")
     json_path = os.path.join(reports_dir, "test_results.json")
 
+    # Sanitize caller-supplied trigger and threshold before passing as subprocess CLI arguments.
     safe_trigger = re.sub(r"[^A-Za-z0-9_.:-]", "", str(trigger or "manual")).lstrip("-")[:64] or "manual"
     try:
         safe_threshold = max(0.0, min(100.0, float(threshold)))
@@ -576,6 +761,7 @@ async def async_run_unit_tests(
             try:
                 stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
             except asyncio.TimeoutError:
+                # Force-terminate stalled runner processes so the lock is released cleanly.
                 try:
                     proc.kill()
                     await proc.wait()
@@ -592,6 +778,14 @@ async def async_run_unit_tests(
             raw_err = (stderr_b or b"").decode("utf-8", errors="replace")
 
             def _read_artifacts() -> tuple[dict[str, Any] | None, bytes]:
+                """Read generated ``test_results.json`` and ``coverage.xml`` from disk.
+
+                Executed in HA's executor thread pool to avoid blocking the
+                event loop on filesystem I/O.
+
+                Returns:
+                    Tuple of ``(parsed_json_or_none, raw_coverage_xml_bytes)``.
+                """
                 parsed: dict[str, Any] | None = None
                 if os.path.isfile(json_path):
                     try:
@@ -608,6 +802,7 @@ async def async_run_unit_tests(
 
             parsed_json, xml_bytes = await hass.async_add_executor_job(_read_artifacts)
 
+            # Synthesize a structured error summary if the runner crashed before writing test_results.json.
             if parsed_json is None:
                 tail = (raw_err or raw_out).strip()[-600:]
                 parsed_json = {
@@ -637,6 +832,7 @@ async def async_run_unit_tests(
             normalized = normalize_test_run_summary(parsed_json, include_tests=True)
             compact = normalize_test_run_summary(parsed_json, include_tests=False)
 
+            # Prepend compact summary to rolling history and persist full details as latest.
             store = await _load_store(hass)
             hist = [h for h in (store["test_results"].get("history") or []) if isinstance(h, dict)]
             hist.insert(0, compact)
@@ -677,13 +873,37 @@ async def _dispatch_dual_scan(
     sonar_project_name: str = "",
     run_pre_sonar_tests: bool = False,
 ) -> dict[str, Any]:
-    """Run sec-scanner and/or sonar-runner concurrently using one packaged .zip archive.
+    """Run ``sec-scanner`` and/or ``sonar-runner`` concurrently using one ZIP archive.
 
-    When ``run_sonar`` and ``run_pre_sonar_tests`` are both True, runs the Home Hub unit test
-    suite first to generate fresh ``coverage.xml`` and injects both ``coverage.xml`` and
-    ``sonar-project.properties`` into the SonarQube archive while sec-scanner starts immediately.
+    When ``run_sonar`` and ``run_pre_sonar_tests`` are both True, executes the
+    Home Hub unit-test suite first to generate fresh ``coverage.xml`` and injects
+    both ``coverage.xml`` and ``sonar-project.properties`` into the SonarQube
+    archive while ``sec-scanner`` starts immediately in parallel.
+
+    Args:
+        hass: Active Home Assistant instance.
+        target_name: Sanitized target name reported to ``sec-scanner`` and used
+            as default SonarQube project name/key seed.
+        zip_bytes: In-memory compressed ``.zip`` archive of source or spec files.
+        filename: Archive filename sent in multipart upload headers.
+        sec_tools: List of ``sec-scanner`` tools (e.g. ``gitleaks``,
+            ``semgrep``, ``vacuum``); empty to skip ``sec-scanner``.
+        run_sonar: When True, also triggers a SonarQube analysis via
+            ``sonar-runner``.
+        sonar_project_key: Explicit SonarQube project key override (defaults to
+            ``target_to_sonar_key(target_name)``).
+        sonar_project_name: Explicit SonarQube display name override.
+        run_pre_sonar_tests: When True alongside ``run_sonar``, runs unit tests
+            first so coverage XML is bundled into the SonarQube upload.
+
+    Returns:
+        Dict with ``ok=True``, ``job``, ``sonar_job``, ``scanner_error``,
+        ``sonar_error``, ``test_run``, and ``test_error`` if at least one
+        requested pipeline succeeded; otherwise ``{"ok": False, "error": ...,
+        "test_run": ..., "test_error": ...}``.
     """
     tasks: list[Any] = []
+    # Launch sec-scanner immediately if any scanner tool was requested; otherwise insert a no-op placeholder.
     if sec_tools:
         tasks.append(
             scanner_conn.async_upload_scan(
@@ -700,12 +920,28 @@ async def _dispatch_dual_scan(
     test_summary_box: dict[str, Any] = {}
 
     async def _run_sonar_pipeline() -> tuple[bool, dict[str, Any] | None, str]:
+        """Prepare SonarQube metadata/coverage ZIP overlays and trigger ``sonar-runner``.
+
+        Optionally executes the backend unit-test suite to collect fresh
+        ``coverage.xml`` bytes, builds ``sonar-project.properties`` with active
+        suppression exclusions, injects both into a copy of ``zip_bytes``, and
+        submits the archive to ``sonar_conn.trigger_runner_scan``.
+
+        Returns:
+            Tuple of ``(ok, sonar_job_dict_or_none, error_message)`` from
+            ``sonar_conn.trigger_runner_scan``.
+
+        Side Effects:
+            May execute unit tests via ``async_run_unit_tests`` and populate
+            ``test_summary_box["summary"]`` or ``test_summary_box["error"]``.
+        """
         eff_key = sonar_project_key.strip() or target_to_sonar_key(target_name)
         eff_name = sonar_project_name.strip() or ("Home Assistant" if eff_key == "Home-Assistant" else target_name)
         sonar_zip = zip_bytes
         extra_files: dict[str, bytes] = {}
         has_cov = False
 
+        # Generate fresh backend Python coverage XML before building sonar-project.properties when requested.
         if run_pre_sonar_tests:
             test_res = await async_run_unit_tests(
                 hass,
@@ -724,6 +960,7 @@ async def _dispatch_dual_scan(
             elif test_res.get("error"):
                 test_summary_box["error"] = str(test_res["error"])
 
+        # Inject generated sonar-project.properties (including suppression rules) and coverage.xml into the archive.
         store_for_props = await _load_store(hass)
         props_txt = build_sonar_project_properties(
             has_python_coverage=has_cov,
@@ -747,6 +984,7 @@ async def _dispatch_dual_scan(
 
     (sec_ok, sec_job, sec_err), (sq_ok, sq_job, sq_err) = await asyncio.gather(*tasks)
 
+    # Treat dispatch as successful if at least one requested pipeline queued a job, surfacing partial errors separately.
     any_ok = bool((sec_tools and sec_ok) or (run_sonar and sq_ok))
     if not any_ok:
         errs = [e for e in (sec_err if sec_tools else "", sq_err if run_sonar else "") if e]
@@ -777,7 +1015,28 @@ async def async_scan_ha_target(
     tools: Any = None,
     sonar_project_key: str = "",
 ) -> dict[str, Any]:
-    """Package a Home Assistant preset or custom subpath in memory and submit to sec-scanner and/or SonarQube."""
+    """Package a Home Assistant preset or validated subpath and submit for scanning.
+
+    Resolves either an explicit relative ``subpath`` inside ``/config`` or a
+    catalog preset (``ha_path``, ``ha_yaml``, ``ha_full``), packs scannable
+    files in an executor thread, and dispatches to ``sec-scanner`` and/or
+    SonarQube (automatically running pre-SonarQube backend unit tests when
+    ``home_hub`` code is included and ``testing/run_tests.py`` is deployed).
+
+    Args:
+        hass: Active Home Assistant instance.
+        target_id: Built-in or custom catalog target ID (default ``"ha_home_hub"``).
+        subpath: Optional relative path under ``/config`` overriding ``target_id``.
+        target_name: Optional custom scan target name override.
+        tools: Tool list or comma-separated string (defaults to preset tools).
+        sonar_project_key: Optional SonarQube project key (defaults to
+            ``"Home-Assistant"``).
+
+    Returns:
+        Dispatch response dict augmented with ``packaging`` metadata
+        (``files_packed``, ``zip_size``, ``raw_bytes``, ``skipped``), or
+        ``{"ok": False, "error": ...}`` on validation/packaging failure.
+    """
     store = await _load_store(hass)
     all_t = {t["id"]: t for t in _all_targets(store)}
     preset = all_t.get(str(target_id or "").strip())
@@ -789,6 +1048,7 @@ async def async_scan_ha_target(
     eff_target_name = ""
     default_tools: list[str] = ["gitleaks", "semgrep"]
 
+    # Prefer explicit subpath override (with traversal check) over catalog preset lookup.
     if subpath:
         ok_p, abs_p, clean_rel = resolve_safe_subpath(config_root, subpath)
         if not ok_p or not os.path.exists(abs_p):
@@ -804,6 +1064,7 @@ async def async_scan_ha_target(
     else:
         return {"ok": False, "error": f"Unknown HA scan target: {target_id}"}
 
+    # Partition requested tools into sec-scanner tools vs. the optional SonarQube pipeline flag.
     sec_tools, run_sonar = split_requested_tools(tools, default_tools)
 
     packed = await hass.async_add_executor_job(
@@ -820,6 +1081,7 @@ async def async_scan_ha_target(
             "error": "No scannable files were found in the selected Home Assistant path.",
         }
 
+    # Only trigger pre-SonarQube Python unit tests when backend home_hub code is part of the archive.
     includes_backend = any("home_hub" in str(p or "").lower() for p in rel_paths)
     runner_exists = os.path.isfile(hass.config.path("testing", "run_tests.py"))
 
@@ -856,7 +1118,21 @@ async def async_scan_openapi_target(
     target_name: str = "",
     tools: Any = None,
 ) -> dict[str, Any]:
-    """Fetch a local LAN OpenAPI spec, zip it in memory, and submit to sec-scanner."""
+    """Fetch a local LAN OpenAPI spec, wrap it as a ZIP, and submit to ``sec-scanner``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        target_id: Optional catalog target ID providing default URL/name/tools.
+        url: Explicit LAN OpenAPI URL overriding the preset URL.
+        target_name: Optional scan target name override.
+        tools: Tool list or comma-separated string (defaults to preset tools or
+            ``["vacuum"]``).
+
+    Returns:
+        Dict with ``ok=True``, ``job``, and ``packaging`` metadata
+        (``files_packed``, ``zip_size``, ``raw_bytes``, ``source_url``); or
+        ``{"ok": False, "error": ...}`` if spec fetch or upload fails.
+    """
     store = await _load_store(hass)
     all_t = {t["id"]: t for t in _all_targets(store)}
     preset = all_t.get(str(target_id or "").strip()) if target_id else None
@@ -867,6 +1143,7 @@ async def async_scan_openapi_target(
     )
     eff_tools = normalize_tools(tools, (preset.get("default_tools") if preset else None) or ["vacuum"])
 
+    # Fetch spec from private LAN host (SSRF-validated inside connector) before wrapping into a ZIP archive.
     ok_f, raw_bytes, fname, ferr = await scanner_conn.async_fetch_lan_spec(hass, eff_url)
     if not ok_f:
         return {"ok": False, "error": ferr}
@@ -903,10 +1180,32 @@ async def async_upload_custom_scan(
     tools: Any = None,
     sonar_project_key: str = "",
 ) -> dict[str, Any]:
-    """Decode a base64 .zip or single spec/source file and submit it to sec-scanner and/or SonarQube."""
+    """Decode a base64 upload (ZIP or single source/spec file) and dispatch scans.
+
+    Accepts raw base64 or ``data:`` URI payloads up to ``MAX_UPLOAD_BYTES``.
+    Automatically passes valid ZIP archives through untouched and wraps single
+    files (such as standalone OpenAPI JSON/YAML specs or source files) in an
+    in-memory ZIP before calling ``_dispatch_dual_scan``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        file_b64: Base64-encoded file bytes (optionally prefixed with a data URI).
+        filename: Original uploaded filename used for extension detection and
+            ZIP member naming.
+        target_name: Optional target name override (defaults to filename stem).
+        tools: Tool list or comma-separated string; defaults to ``["vacuum"]``
+            for JSON/YAML spec files and ``["gitleaks", "semgrep"]`` otherwise.
+        sonar_project_key: Optional SonarQube project key override.
+
+    Returns:
+        Dispatch response dict augmented with ``packaging`` metadata
+        (``zip_size``, ``raw_bytes``, ``filename``); or
+        ``{"ok": False, "error": ...}`` on decode/size/dispatch error.
+    """
     raw_b64 = str(file_b64 or "").strip()
     if not raw_b64:
         return {"ok": False, "error": "Missing file payload"}
+    # Strip browser FileReader data:<mime>;base64, prefix when present.
     if "," in raw_b64 and raw_b64[:64].lower().startswith("data:"):
         raw_b64 = raw_b64.split(",", 1)[1]
 
@@ -920,6 +1219,7 @@ async def async_upload_custom_scan(
     if len(decoded) > MAX_UPLOAD_BYTES:
         return {"ok": False, "error": f"Upload exceeds {MAX_UPLOAD_BYTES // (1024 * 1024)} MB limit"}
 
+    # Normalize uploaded filename to a safe basename and infer default tools from extension.
     clean_fname = os.path.basename(str(filename or "archive.zip").replace("\\", "/")) or "archive.zip"
     default_tname = os.path.splitext(clean_fname)[0] or "uploaded-project"
     eff_target_name = sanitize_target_name(target_name or default_tname)
@@ -927,6 +1227,15 @@ async def async_upload_custom_scan(
     sec_tools, run_sonar = split_requested_tools(tools, ["vacuum"] if is_spec_file else ["gitleaks", "semgrep"])
 
     def _prepare_zip() -> tuple[bytes, str]:
+        """Return valid ZIP archive bytes and archive filename for the decoded upload.
+
+        Checks for ZIP magic bytes and structural validity before reusing the
+        uploaded archive; falls back to wrapping non-ZIP bytes as a single
+        member inside a freshly created ZIP archive.
+
+        Returns:
+            Tuple of ``(zip_bytes, archive_filename)``.
+        """
         if decoded[:4] == b"PK\x03\x04":
             try:
                 if zipfile.is_zipfile(io.BytesIO(decoded)):
@@ -972,13 +1281,38 @@ async def async_save_config(
     sonarqube_url: str = "",
     sonarqube_runner_url: str = "",
 ) -> dict[str, Any]:
-    """Save sec-scanner & SonarQube URLs to /config/.env and API keys to /config/secrets.yaml."""
+    """Save ``sec-scanner`` and SonarQube URLs to ``.env`` and API keys to ``secrets.yaml``.
+
+    Validates all supplied URLs against private LAN rules, updates non-secret
+    URLs in ``/config/.env`` (followed by ``env_config.reload_env``), upserts
+    API keys into ``/config/secrets.yaml``, and immediately probes service
+    health and scanner authentication.
+
+    Args:
+        hass: Active Home Assistant instance.
+        api_key: Optional ``sec-scanner`` API key to store in ``secrets.yaml``.
+        scanner_url: Optional ``sec-scanner`` base URL for ``SEC_SCANNER_URL``.
+        sonarqube_api_key: Optional SonarQube token for ``secrets.yaml``.
+        sonarqube_url: Optional SonarQube base URL for ``SONARQUBE_URL``.
+        sonarqube_runner_url: Optional runner sidecar URL for
+            ``SONARQUBE_RUNNER_URL``.
+
+    Returns:
+        Dict with ``ok=True``, verified ``scanner`` status (including
+        ``auth_verified`` and ``auth_error``), and ``sonarqube`` status; or
+        ``{"ok": False, "error": ...}`` if any URL fails LAN validation.
+
+    Side Effects:
+        Writes ``/config/.env``, reloads ``env_config`` globals, and updates
+        ``/config/secrets.yaml``.
+    """
     clean_url = str(scanner_url or "").strip().rstrip("/")
     clean_key = str(api_key or "").strip()
     clean_sq_url = str(sonarqube_url or "").strip().rstrip("/")
     clean_sq_runner_url = str(sonarqube_runner_url or "").strip().rstrip("/")
     clean_sq_key = str(sonarqube_api_key or "").strip()
 
+    # Validate each provided LAN service URL before writing to /config/.env.
     env_dirty = False
     if clean_url:
         valid, norm_url, err = validate_lan_spec_url(clean_url)
@@ -1004,6 +1338,7 @@ async def async_save_config(
     if env_dirty:
         await hass.async_add_executor_job(env_config.reload_env)
 
+    # Keep credentials strictly isolated in /config/secrets.yaml (never in .env or .storage).
     secret_updates: dict[str, str] = {}
     if clean_key:
         secret_updates["sec_scanner_api_key"] = clean_key
@@ -1018,6 +1353,7 @@ async def async_save_config(
             )
         )
 
+    # Immediately verify connectivity and API key auth against the updated endpoints.
     health, sonar_status, sonar_runner = await asyncio.gather(
         scanner_conn.async_get_health(hass, timeout=6.0),
         sonar_conn.get_status(hass, timeout=6.0),
@@ -1052,7 +1388,25 @@ async def async_get_sonarqube_status(
     project_key: str = "",
     limit: int = 2000,
 ) -> dict[str, Any]:
-    """Fetch SonarQube server status, runner status, project list, and selected project summary & open issues."""
+    """Fetch SonarQube server/runner status, project catalog, and selected project issues.
+
+    Queries SonarQube health and ``sonar-runner`` health in parallel, loads the
+    project list when online and authenticated, defaults ``selected_project`` to
+    the first returned project if ``project_key`` is missing/unknown, fetches
+    summary and paged open issues concurrently, and applies local suppression
+    rules to compute active vs. suppressed counts.
+
+    Args:
+        hass: Active Home Assistant instance.
+        project_key: Optional SonarQube project key to inspect.
+        limit: Maximum number of open issues to retrieve via paged API calls.
+
+    Returns:
+        Dict with keys ``ok``, ``timestamp``, ``server``, ``runner``,
+        ``runner_jobs``, ``projects``, ``projects_error``, ``selected_project``,
+        ``summary``, ``issues``, ``total_issues``, ``active_issues_count``,
+        ``suppressed_count``, ``suppressions``, and ``issues_error``.
+    """
     status, runner = await asyncio.gather(
         sonar_conn.get_status(hass, timeout=6.0),
         sonar_conn.get_runner_health(hass, timeout=4.0),
@@ -1072,6 +1426,7 @@ async def async_get_sonarqube_status(
         except Exception as err:
             projects_error = str(err)
 
+        # Fall back to the first available project if no key was requested or the requested key is absent.
         if projects:
             if not selected_key or not any(p.get("key") == selected_key for p in projects):
                 selected_key = str(projects[0].get("key") or "")
@@ -1090,6 +1445,7 @@ async def async_get_sonarqube_status(
             elif isinstance(iss_res, Exception):
                 issues_error = str(iss_res)
 
+    # Annotate issues against stored false-positive suppression rules so UI counts match HA state.
     store = await _load_store(hass)
     suppressions = store.get("suppressions") or []
     active_issues, suppressed_issues = apply_suppressions_to_sonar_issues(
@@ -1123,7 +1479,19 @@ async def async_get_sonarqube_project(
     *,
     limit: int = 2000,
 ) -> dict[str, Any]:
-    """Fetch Quality Gate, measures, and open issues for a single SonarQube project."""
+    """Fetch Quality Gate, measures, and open issues for a single SonarQube project.
+
+    Args:
+        hass: Active Home Assistant instance.
+        project_key: Non-empty SonarQube project key.
+        limit: Maximum number of open issues to fetch across pages.
+
+    Returns:
+        Dict with ``ok=True``, ``project_key``, ``summary``, ``issues``,
+        ``total_issues``, ``active_issues_count``, ``suppressed_count``,
+        ``suppressions``, and ``issues_error``; or ``{"ok": False, "error": ...}``
+        if ``project_key`` is empty or both summary and issue queries fail.
+    """
     clean_key = str(project_key or "").strip()
     if not clean_key:
         return {"ok": False, "error": "Missing project_key"}
@@ -1167,7 +1535,18 @@ async def async_create_sonarqube_project(
     project_key: str,
     name: str,
 ) -> dict[str, Any]:
-    """Provision a new SonarQube project and return refreshed project list."""
+    """Provision a new SonarQube project and return the refreshed project list.
+
+    Args:
+        hass: Active Home Assistant instance.
+        project_key: Unique SonarQube project key to create.
+        name: Human-readable display name for the project.
+
+    Returns:
+        Dict with ``ok=True``, ``project`` (created project payload), and
+        ``projects`` (refreshed project list); or the error dict from
+        ``sonar_conn.create_project`` on failure.
+    """
     res = await sonar_conn.create_project(hass, project_key, name, timeout=12.0)
     if not res.get("ok"):
         return res
@@ -1187,7 +1566,15 @@ async def async_get_sonarqube_breakdown(
     hass: HomeAssistant,
     project_key: str = "",
 ) -> dict[str, Any]:
-    """Return folder, language, and per-file Lines of Code breakdown for a SonarQube project."""
+    """Return folder, language, and per-file Lines of Code breakdown for a project.
+
+    Args:
+        hass: Active Home Assistant instance.
+        project_key: SonarQube project key (defaults to ``"Home-Assistant"``).
+
+    Returns:
+        Breakdown dict returned by ``sonar_conn.get_project_ncloc_breakdown``.
+    """
     clean_key = str(project_key or "").strip() or "Home-Assistant"
     return await sonar_conn.get_project_ncloc_breakdown(hass, clean_key, timeout=15.0)
 
@@ -1196,7 +1583,26 @@ async def async_get_sonarqube_breakdown(
 
 
 async def async_save_custom_target(hass: HomeAssistant, params: dict[str, Any]) -> dict[str, Any]:
-    """Create or update a user-defined custom scan target (HA subpath or LAN OpenAPI URL)."""
+    """Create or update a user-defined custom scan target (HA subpath or LAN OpenAPI URL).
+
+    Validates target kind, name, and either the private LAN URL (for
+    ``openapi_url``) or safe ``/config`` subpath (for ``ha_path``), then upserts
+    the target into ``security_hub.json``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        params: Request parameter dict containing ``kind`` (``"openapi_url"`` or
+            ``"ha_path"``), ``name``, optional ``id``, ``target_name``,
+            ``description``, ``default_tools``/``tools``, and either ``url`` or
+            ``path``.
+
+    Returns:
+        Dict with ``ok=True``, saved ``target``, and refreshed full ``targets``
+        catalog; or ``{"ok": False, "error": ...}`` on validation error.
+
+    Side Effects:
+        Persists updated ``custom_targets`` to ``security_hub.json``.
+    """
     kind = str(params.get("kind") or "openapi_url").strip().lower()
     if kind not in ("ha_path", "openapi_url"):
         return {"ok": False, "error": "Target kind must be 'ha_path' or 'openapi_url'"}
@@ -1221,6 +1627,7 @@ async def async_save_custom_target(hass: HomeAssistant, params: dict[str, Any]) 
         "icon": "📐" if kind == "openapi_url" else "📁",
     }
 
+    # Validate kind-specific locator (private LAN URL vs. existing subpath inside /config).
     if kind == "openapi_url":
         raw_url = str(params.get("url") or "").strip()
         valid, clean_url, err = validate_lan_spec_url(raw_url)
@@ -1248,7 +1655,19 @@ async def async_save_custom_target(hass: HomeAssistant, params: dict[str, Any]) 
 
 
 async def async_delete_custom_target(hass: HomeAssistant, target_id: str) -> dict[str, Any]:
-    """Remove a user-defined custom scan target."""
+    """Remove a user-defined custom scan target from persistent storage.
+
+    Args:
+        hass: Active Home Assistant instance.
+        target_id: Custom target ID to delete.
+
+    Returns:
+        Dict with ``ok=True`` and refreshed ``targets`` catalog, or
+        ``{"ok": False, "error": ...}`` if ``target_id`` is missing/not found.
+
+    Side Effects:
+        Persists the updated ``custom_targets`` list to ``security_hub.json``.
+    """
     tid = str(target_id or "").strip()
     if not tid:
         return {"ok": False, "error": "Missing target id"}
@@ -1264,7 +1683,28 @@ async def async_delete_custom_target(hass: HomeAssistant, target_id: str) -> dic
 
 
 async def async_add_suppression(hass: HomeAssistant, params: dict[str, Any]) -> dict[str, Any]:
-    """Persist a new false-positive suppression rule for future scanner/SonarQube runs."""
+    """Persist a false-positive suppression rule and optionally sync it to SonarQube.
+
+    Normalizes the rule, saves it to ``security_hub.json``, invalidates the
+    in-memory post-suppression scan count cache, and—for rules targeting
+    ``sonarqube`` or ``any``—immediately transitions matching open issues in
+    SonarQube.
+
+    Args:
+        hass: Active Home Assistant instance.
+        params: Rule parameter dict supporting ``id``, ``source``
+            (``"scanner"``, ``"sonarqube"``, or ``"any"``), ``rule_id``/``rule``,
+            ``file``, ``target``, ``reason``, and optional ``project_key``.
+
+    Returns:
+        Dict with ``ok=True``, saved ``suppression``, full ``suppressions``
+        list, and ``sonar_sync`` result (or None); or ``{"ok": False,
+        "error": ...}`` if ``rule_id`` is missing.
+
+    Side Effects:
+        Writes ``security_hub.json``, clears ``sec_suppression_cache``, and may
+        mutate SonarQube issue statuses via ``sonar_conn.sync_suppressions_to_project``.
+    """
     raw = {
         "id": str(params.get("id") or "").strip(),
         "source": str(params.get("source") or "scanner").strip().lower(),
@@ -1286,6 +1726,7 @@ async def async_add_suppression(hass: HomeAssistant, params: dict[str, Any]) -> 
     await _save_store(hass, store)
     _clear_suppression_cache(hass)
 
+    # Best-effort sync to SonarQube when the suppression covers SonarQube issues; local save still succeeds on error.
     sonar_sync: dict[str, Any] | None = None
     if entry["source"] in ("sonarqube", "any"):
         p_key = str(params.get("project_key") or entry.get("target") or "Home-Assistant").strip() or "Home-Assistant"
@@ -1303,7 +1744,29 @@ async def async_delete_suppression(
     *,
     project_key: str = "",
 ) -> dict[str, Any]:
-    """Delete a persisted false-positive suppression rule by id (and reopen matching SonarQube issues)."""
+    """Delete a persisted suppression rule by ID and reopen matching SonarQube issues.
+
+    Removes the matching suppression from ``security_hub.json``, clears the
+    cached post-suppression scan counts, and—when the deleted rule applied to
+    ``sonarqube`` or ``any``—attempts to reopen corresponding resolved issues in
+    SonarQube.
+
+    Args:
+        hass: Active Home Assistant instance.
+        sup_id: Identifier of the suppression rule to delete.
+        project_key: Optional SonarQube project key override for reopening
+            matching issues (falls back to the rule's ``target`` or
+            ``"Home-Assistant"``).
+
+    Returns:
+        Dict with ``ok=True``, remaining ``suppressions``, and ``sonar_sync``
+        result (or None); or ``{"ok": False, "error": ...}`` if ``sup_id`` is
+        missing or not found.
+
+    Side Effects:
+        Writes ``security_hub.json``, clears ``sec_suppression_cache``, and may
+        reopen issues in SonarQube via ``sonar_conn.reopen_suppressed_in_project``.
+    """
     clean_id = str(sup_id or "").strip()
     if not clean_id:
         return {"ok": False, "error": "Missing suppression id"}
@@ -1318,6 +1781,7 @@ async def async_delete_suppression(
     await _save_store(hass, store)
     _clear_suppression_cache(hass)
 
+    # Reopen any SonarQube issues previously transitioned by this rule (best-effort).
     sonar_sync: dict[str, Any] | None = None
     if str(removed.get("source") or "").lower() in ("sonarqube", "any"):
         p_key = str(project_key or removed.get("target") or "Home-Assistant").strip() or "Home-Assistant"
@@ -1333,7 +1797,16 @@ async def async_sync_suppressions_to_sonarqube(
     hass: HomeAssistant,
     project_key: str = "",
 ) -> dict[str, Any]:
-    """Push all active SonarQube/Any suppression rules in HA directly to SonarQube."""
+    """Push all active SonarQube-applicable suppression rules from HA to SonarQube.
+
+    Args:
+        hass: Active Home Assistant instance.
+        project_key: Target SonarQube project key (defaults to
+            ``"Home-Assistant"``).
+
+    Returns:
+        Sync summary dict returned by ``sonar_conn.sync_suppressions_to_project``.
+    """
     store = await _load_store(hass)
     sups = list(store.get("suppressions") or [])
     p_key = str(project_key or "").strip() or "Home-Assistant"
@@ -1344,10 +1817,36 @@ async def async_sync_suppressions_to_sonarqube(
 
 
 def _ensure_security_engine(hass: HomeAssistant) -> None:
-    """Hot-register HA WebSocket-callable Security Hub services (zero restart required)."""
+    """Hot-register HA WebSocket-callable Security Hub services without restarting HA.
+
+    Registers ``home_hub.security_upload_scan``, ``home_hub.security_save_config``,
+    ``home_hub.security_scan_ha``, and ``home_hub.security_run_tests`` with
+    ``SupportsResponse.OPTIONAL`` so large upload payloads and secret-bearing
+    config updates bypass HTTP ``GET`` query-string limits and access logs.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+
+    Side Effects:
+        Ensures ``hass.data[DOMAIN]`` exists and registers/re-binds the four
+        ``home_hub.security_*`` services on ``hass.services``.
+    """
     hass.data.setdefault(DOMAIN, {})
 
     async def _svc_upload_scan(call: Any) -> dict[str, Any]:
+        """Handle HA WebSocket service ``home_hub.security_upload_scan``.
+
+        Args:
+            call: Home Assistant ``ServiceCall`` containing ``file_b64`` and
+                optional ``filename``, ``target_name``, ``tools``, and
+                ``sonar_project_key``.
+
+        Returns:
+            Result dict from ``async_upload_custom_scan``.
+        """
         return await async_upload_custom_scan(
             hass,
             file_b64=str(call.data.get("file_b64") or ""),
@@ -1358,6 +1857,16 @@ def _ensure_security_engine(hass: HomeAssistant) -> None:
         )
 
     async def _svc_save_config(call: Any) -> dict[str, Any]:
+        """Handle HA WebSocket service ``home_hub.security_save_config``.
+
+        Args:
+            call: Home Assistant ``ServiceCall`` carrying optional ``api_key``,
+                ``scanner_url``, ``sonarqube_api_key``, ``sonarqube_url``, and
+                ``sonarqube_runner_url``.
+
+        Returns:
+            Result dict from ``async_save_config``.
+        """
         return await async_save_config(
             hass,
             api_key=str(call.data.get("api_key") or ""),
@@ -1368,6 +1877,16 @@ def _ensure_security_engine(hass: HomeAssistant) -> None:
         )
 
     async def _svc_scan_ha(call: Any) -> dict[str, Any]:
+        """Handle HA WebSocket service ``home_hub.security_scan_ha``.
+
+        Args:
+            call: Home Assistant ``ServiceCall`` carrying optional ``target_id``,
+                ``subpath``, ``target_name``, ``tools``, and
+                ``sonar_project_key``.
+
+        Returns:
+            Result dict from ``async_scan_ha_target``.
+        """
         return await async_scan_ha_target(
             hass,
             target_id=str(call.data.get("target_id") or "ha_home_hub"),
@@ -1378,6 +1897,15 @@ def _ensure_security_engine(hass: HomeAssistant) -> None:
         )
 
     async def _svc_run_tests(call: Any) -> dict[str, Any]:
+        """Handle HA WebSocket service ``home_hub.security_run_tests``.
+
+        Args:
+            call: Home Assistant ``ServiceCall`` carrying optional ``trigger``
+                and boolean-like ``all_backend``.
+
+        Returns:
+            Result dict from ``async_run_unit_tests``.
+        """
         all_b = str(call.data.get("all_backend") or "").strip().lower() in ("1", "true", "yes")
         return await async_run_unit_tests(
             hass,
@@ -1415,7 +1943,21 @@ def _ensure_security_engine(hass: HomeAssistant) -> None:
 
 
 async def handle_security_hub(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """HTTP GET/POST handler for action=security_hub."""
+    """HTTP GET/POST command router for ``action=security_hub``.
+
+    Ensures WebSocket services are hot-registered, merges query parameters with
+    optional JSON ``POST`` body fields, and dispatches ``cmd`` across scanner
+    status/health/scans/detail/export/dispatch, SonarQube management, unit-test
+    execution, custom target CRUD, and suppression rule management.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming ``aiohttp.web.Request`` for ``/api/home_hub/status``.
+
+    Returns:
+        ``aiohttp.web.Response`` (JSON payload for standard commands, or a file
+        download response when ``cmd=export&download=1``).
+    """
     _ensure_security_engine(hass)
     params: dict[str, Any] = dict(request.query)
     if request.method.upper() == "POST":
@@ -1465,6 +2007,7 @@ async def handle_security_hub(hass: HomeAssistant, request: web.Request) -> web.
         if not detail_res.get("ok") or not detail_res.get("scan"):
             return web.json_response(detail_res, status=404)
 
+        # Apply suppression visibility and caller-requested severity/tool/new_only/search filters before formatting.
         scan = detail_res["scan"]
         diff = detail_res.get("diff")
         new_only = str(params.get("new_only") or "").strip().lower() in ("1", "true", "yes")
@@ -1481,6 +2024,7 @@ async def handle_security_hub(hass: HomeAssistant, request: web.Request) -> web.
             query=str(params.get("q") or ""),
         )
 
+        # Serialize filtered findings into SARIF, structured JSON, or Markdown (prompt-ready vs. standard report).
         if fmt == "sarif":
             ext = "sarif"
             ctype = "application/sarif+json"

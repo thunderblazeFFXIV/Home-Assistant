@@ -171,9 +171,26 @@ PROVISION_RECIPES: dict[str, dict[str, Any]] = {
 
 
 def get_provision_recipe(game_id: str, *, steam_app_id: str = "", platform: str = "", linux_executable: str = "") -> dict[str, Any]:
-    """Return provisioning metadata for a catalog game or generic SteamCMD Linux app."""
+    """Return provisioning metadata for a catalog game or generic SteamCMD Linux app.
+
+    Checks ``PROVISION_RECIPES`` first, then falls back to generic ``steamcmd_linux``
+    provisioning for any numeric Steam App ID supporting Linux, and finally to
+    ``method="manual"`` when automated installation is unavailable.
+
+    Args:
+        game_id: Raw or sanitized catalog game identifier.
+        steam_app_id: Optional SteamCMD dedicated server App ID.
+        platform: Optional runtime platform label (checked for ``"linux"``).
+        linux_executable: Optional relative Linux binary path discovered via SteamCMD.
+
+    Returns:
+        Provisioning dictionary containing ``method``, ``save_subdir``,
+        ``auto_installable``, and method-specific keys (``exec_start``,
+        ``docker_image``, or ``needs_password``).
+    """
     gid = sanitize_game_id(game_id)
     if gid in PROVISION_RECIPES:
+        # Return a shallow copy so callers cannot mutate the global recipe table.
         rec = dict(PROVISION_RECIPES[gid])
         rec["auto_installable"] = True
         return rec
@@ -823,11 +840,21 @@ HOSTABLE_GAMES_CATALOG: tuple[dict[str, Any], ...] = (
 
 
 def _build_template_fields(item: dict[str, Any]) -> dict[str, Any]:
-    """Hydrate a raw catalog or SteamCMD dict with default service/backup paths and recipe."""
+    """Hydrate a raw catalog or SteamCMD dict with default service/backup paths and recipe.
+
+    Args:
+        item: Raw entry from ``HOSTABLE_GAMES_CATALOG`` or :func:`parse_steamcmd_app_info`.
+
+    Returns:
+        Uniform frontend-ready game template dict containing canonical ``service``,
+        ``install_dir``, ``backup_script``, ``backup_dir``, ``backup_mount_expected``,
+        metadata fields, and nested ``provision`` recipe.
+    """
     gid = sanitize_game_id(item.get("id") or item.get("name"))
     steam_app_id = str(item.get("steam_app_id") or "")
     platform = str(item.get("platform") or "Linux Native")
     linux_exe = str(item.get("linux_executable") or "")
+    # Attach verified recipe (or generic Linux SteamCMD / manual fallback).
     recipe = get_provision_recipe(
         gid,
         steam_app_id=steam_app_id,
@@ -866,7 +893,19 @@ def search_hostable_games(
     category: str = "All",
     limit: int = 30,
 ) -> list[dict[str, Any]]:
-    """Rank and filter hostable dedicated game servers by name, alias, category, or Steam App ID."""
+    """Rank and filter hostable dedicated game servers by name, alias, category, or Steam App ID.
+
+    Args:
+        query: Free-text search string or numeric Steam App ID; empty string browses
+            alphabetically within the selected category.
+        category: Category filter tab from ``CATALOG_CATEGORIES`` (case-insensitive;
+            ``"All"`` matches every category).
+        limit: Maximum number of results to return, clamped to ``[1, 100]``.
+
+    Returns:
+        List of hydrated template dicts from :func:`_build_template_fields` sorted by
+        descending relevance score, then alphabetically by lowercase game name.
+    """
     q = str(query or "").strip().lower()
     cat = str(category or "All").strip().lower()
     tokens = [t for t in re.split(r"[\s:_-]+", q) if t]
@@ -877,6 +916,7 @@ def search_hostable_games(
         if cat and cat != "all" and item_cat != cat:
             continue
 
+        # Empty query returns all matching category entries in alphabetical order.
         if not q:
             scored.append((100, str(raw["name"]).lower(), _build_template_fields(raw)))
             continue
@@ -907,6 +947,7 @@ def search_hostable_games(
         if score > 0:
             scored.append((score, name_l, _build_template_fields(raw)))
 
+    # Sort highest relevance first, breaking ties alphabetically by display name.
     scored.sort(key=lambda t: (-t[0], t[1]))
     return [entry for _sc, _nm, entry in scored[: max(1, min(100, int(limit or 30)))]]
 
@@ -919,7 +960,23 @@ def parse_steamcmd_app_info(
     protocol_hint: str = "UDP",
     notes_hint: str = "",
 ) -> dict[str, Any] | None:
-    """Parse a live ``api.steamcmd.net/v1/info/<appid>`` JSON payload into a catalog entry."""
+    """Parse a live ``api.steamcmd.net/v1/info/<appid>`` JSON payload into a catalog entry.
+
+    Inspects ``common``, ``config.launch``, and ``depots`` blocks to infer Linux vs
+    Windows/Proton runtime support, primary Linux launch binary, approximate install
+    size in GiB, and anonymous download eligibility.
+
+    Args:
+        app_id: Numeric Steam App ID (string or int).
+        raw_payload: Decoded JSON object from ``api.steamcmd.net``.
+        port_hint: Optional game port fallback (defaults to ``7777`` when falsy).
+        protocol_hint: Optional transport protocol hint (defaults to ``"UDP"``).
+        notes_hint: Optional caller-supplied note overriding the auto-generated type label.
+
+    Returns:
+        Hydrated catalog template dict from :func:`_build_template_fields` with
+        ``source="steamcmd_live"``, or ``None`` if the payload is malformed or lacks a name.
+    """
     clean_id = str(app_id or "").strip()
     if not clean_id.isdigit() or not isinstance(raw_payload, dict):
         return None
@@ -957,6 +1014,7 @@ def parse_steamcmd_app_info(
                 linux_exe = exe
                 break
 
+    # Sum public-branch depot byte sizes to estimate disk footprint in GiB.
     size_bytes = 0
     for dep_k, dep_v in depots.items():
         if not str(dep_k).isdigit() or not isinstance(dep_v, dict):
@@ -986,6 +1044,7 @@ def parse_steamcmd_app_info(
     free_dl = str(common.get("freetodownload") or "") == "1"
     app_type = str(common.get("type") or "").strip()
 
+    # Compose concise metadata summary shown on live-lookup catalog cards.
     auto_note_parts: list[str] = []
     if notes_hint:
         auto_note_parts.append(notes_hint)

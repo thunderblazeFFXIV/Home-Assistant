@@ -36,7 +36,18 @@ WEATHER_CACHE_TTL_SEC = 600.0
 
 
 def _ha_condition_to_info(raw_cond: Any, is_day: int = 1) -> tuple[str, str]:
-    """Map an HA weather entity condition slug to a (label, emoji) pair."""
+    """Map an HA weather entity condition slug to a `(label, emoji)` display pair.
+
+    Args:
+        raw_cond: Raw state string from an HA `weather.*` entity (e.g. `"partlycloudy"`,
+            `"snowy-rainy"`, or `None`).
+        is_day: `1` for daytime icons or `0` for nighttime variants on clear/partly-cloudy skies.
+
+    Returns:
+        Two-tuple `(condition_label, emoji_str)`, falling back to title-cased text and `"⛅"`
+        for unrecognized slugs.
+    """
+    # Normalize underscore/case differences before lookup
     key = str(raw_cond or "").strip().lower().replace("_", "-")
     mapping: dict[str, tuple[str, str]] = {
         "sunny": ("Sunny", "☀️"),
@@ -68,10 +79,22 @@ def _build_outfit_advisor(
     pm_bus_win: dict[str, Any],
     daily_pop: int,
 ) -> list[dict[str, str]]:
-    """Generate layered clothing and rain-gear tips from school-day weather windows."""
+    """Generate layered clothing and rain-gear tips from school-day weather windows.
+
+    Args:
+        am_bus_win: Morning bus-stop forecast window dict (`temp_f`, `feels_like_f`, `precip_prob`).
+        recess_win: Midday/recess forecast window dict (`precip_prob`).
+        pm_bus_win: Afternoon drop-off forecast window dict (`temp_f`, `precip_prob`).
+        daily_pop: Maximum daily precipitation probability percentage (`0`–`100`).
+
+    Returns:
+        List of recommendation dicts (`{"icon", "title", "detail"}`) covering outerwear
+        based on morning wind chill and footwear/rain gear based on peak school-hour PoP.
+    """
     am_fl = float(am_bus_win.get("feels_like_f", am_bus_win.get("temp_f", 45.0)))
     am_t = am_bus_win.get("temp_f", am_fl)
     pm_t = pm_bus_win.get("temp_f", am_t)
+    # Take the worst-case rain chance across all school windows plus the full-day max
     max_school_pop = max(
         int(am_bus_win.get("precip_prob", 0)),
         int(recess_win.get("precip_prob", 0)),
@@ -79,6 +102,7 @@ def _build_outfit_advisor(
         int(daily_pop),
     )
 
+    # Tier 1: Select coat/layer guidance from morning feels-like temperature thresholds
     outfit_items: list[dict[str, str]] = []
     if am_fl <= 32:
         outfit_items.append({
@@ -110,6 +134,7 @@ def _build_outfit_advisor(
             "detail": f"Warm {am_t}°F morning and {pm_t}°F afternoon",
         })
 
+    # Tier 2: Add wet-weather vs dry-gear guidance at the 40% precipitation threshold
     if max_school_pop >= 40:
         outfit_items.append({
             "icon": "☔",
@@ -131,12 +156,23 @@ def _build_outfit_advisor(
 
 
 def _build_ha_fallback_weather(hass: HomeAssistant, cfg: dict[str, Any]) -> dict[str, Any]:
-    """Build a safe unified weather payload from HA's weather.forecast_home entity when offline."""
+    """Build a safe unified weather payload from HA's `weather.forecast_home` entity when offline.
+
+    Args:
+        hass: Active Home Assistant instance for reading `weather.forecast_home` state.
+        cfg: Optional caller config providing `am_pickup_time` and `pm_dropoff_time` labels.
+
+    Returns:
+        Full unified weather dict matching `async_get_unified_weather`'s schema (`location`,
+        `station`, `current`, `today`, `school_windows`, `outfit_advisor`, `hourly`,
+        `hourly_24h`, `daily`) populated with local entity observations and safe defaults.
+    """
     ny_dt = now_ny()
     is_day = 1 if 6 <= ny_dt.hour < 19 else 0
     st = hass.states.get("weather.forecast_home")
     attrs = dict(st.attributes) if st is not None else {}
 
+    # Coerce numeric weather attributes with safe fallback values if the local entity is absent
     raw_temp = attrs.get("temperature")
     cur_temp = round(float(raw_temp), 1) if isinstance(raw_temp, (int, float)) else 45.0
     raw_app = attrs.get("apparent_temperature")
@@ -149,6 +185,7 @@ def _build_ha_fallback_weather(hass: HomeAssistant, cfg: dict[str, Any]) -> dict
     cur_gust = round(float(raw_gust), 1) if isinstance(raw_gust, (int, float)) else cur_wind
     cur_cond, cur_icon = _ha_condition_to_info(st.state if st is not None else "partlycloudy", is_day)
 
+    # Mirror current conditions across the three school-day windows when no hourly forecast exists
     am_win = {
         "label": "Morning Bus Stop",
         "time": cfg.get("am_pickup_time", "7:45 AM"),
@@ -180,6 +217,7 @@ def _build_ha_fallback_weather(hass: HomeAssistant, cfg: dict[str, Any]) -> dict
         "icon": cur_icon,
     }
 
+    # Synthesize a flat 24-hour strip so dashboard widgets still render cleanly offline
     hourly_24h: list[dict[str, Any]] = []
     base_hour = ny_dt.replace(minute=0, second=0, microsecond=0)
     for offset in range(24):
@@ -237,7 +275,22 @@ async def async_get_unified_weather(
     *,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Fetch unified NWS station + Open-Meteo weather (with HA weather.forecast_home offline fallback)."""
+    """Fetch unified NWS station + Open-Meteo weather with caching and offline fallback.
+
+    Args:
+        hass: Active Home Assistant instance for cache storage, `zone.home` coordinates,
+            and fallback entity lookup.
+        cfg: Optional config dict supplying `am_pickup_time` and `pm_dropoff_time`.
+        force: When `True`, bypasses the 600s in-memory cache and queries upstream APIs.
+
+    Returns:
+        Unified weather payload dict with keys `location`, `station`, `current`, `today`,
+        `school_windows`, `outfit_advisor`, `hourly`, `hourly_24h`, and `daily`.
+
+    Notes:
+        - Fallback cascade on upstream errors: fresh upstream -> stale `weather_cache` ->
+          local `weather.forecast_home` entity fallback via `_build_ha_fallback_weather`.
+    """
     cfg_dict = cfg if isinstance(cfg, dict) else {}
     domain_data = hass.data.setdefault(DOMAIN, {})
     w_cache = domain_data.setdefault("weather_cache", {})
@@ -259,6 +312,7 @@ async def async_get_unified_weather(
     home_lon = float(hz_st.attributes.get("longitude", env_config.HOME_LON)) if hz_st else env_config.HOME_LON
 
     try:
+        # Pull Open-Meteo forecast and NWS station observation, then merge via pure helper
         om = await fetch_open_meteo_forecast(hass, home_lat, home_lon)
         nws_obs = await _fetch_nws_station_current(hass)
         parsed = parse_open_meteo_and_nws(
@@ -298,7 +352,16 @@ async def async_get_unified_weather(
 
 
 async def handle_weather_hub(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Handle action=weather_hub (cmd=status, optional force=1)."""
+    """HTTP router for `action=weather_hub` (`cmd=status` or `cmd=refresh`, optional `force=1`).
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp web request with optional `cmd` and `force` query params.
+
+    Returns:
+        JSON `web.Response` containing `ok`, `cmd`, `server_time`, `weather` (nested),
+        and flattened top-level weather fields for backward-compatible frontend access.
+    """
     cmd = request.query.get("cmd", "status").strip().lower()
     force = request.query.get("force", "0").strip() in ("1", "true", "yes") or cmd == "refresh"
     weather_payload = await async_get_unified_weather(hass, force=force)

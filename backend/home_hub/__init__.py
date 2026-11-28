@@ -123,8 +123,23 @@ from .shared import DOMAIN, _LOGGER
 
 
 def _reload_all_modules(hass: HomeAssistant) -> Any:
-    """Hot-reload every loaded home_hub.* submodule in dependency order, then reload home_hub."""
+    """Hot-reload every loaded ``home_hub.*`` submodule in strict DAG order, then reload ``home_hub``.
+
+    Args:
+        hass: Active Home Assistant instance whose ``hass.data[DOMAIN]`` runtime
+            references and Lovelace extra-module registrations are refreshed.
+
+    Returns:
+        The freshly reloaded ``home_hub`` root module object, or ``None`` if
+        the module is absent from ``sys.modules``.
+
+    Notes:
+        Sets ``mod._IN_SUBMODULE_RELOAD`` around ``importlib.reload(mod)`` so
+        the module-level reload guard in ``__init__.py`` does not perform a
+        second pass over ``_RELOAD_SUBMODULES``.
+    """
     pkg_name = __package__ or __name__
+    # Reload only already-imported submodules in dependency order so downstream layers see fresh bindings
     for sub_name in _RELOAD_SUBMODULES:
         full_name = f"{pkg_name}.{sub_name}"
         sub_mod = sys.modules.get(full_name)
@@ -133,6 +148,7 @@ def _reload_all_modules(hass: HomeAssistant) -> Any:
 
     mod = sys.modules.get(__name__)
     if mod is not None:
+        # Guard against recursive submodule reloading when __init__.py re-executes top-level code
         mod._IN_SUBMODULE_RELOAD = True
         try:
             importlib.reload(mod)
@@ -142,6 +158,7 @@ def _reload_all_modules(hass: HomeAssistant) -> Any:
         domain_data = hass.data.setdefault(DOMAIN, {})
         domain_data["session_cls"] = mod.RokuHeadphonesSession
         domain_data["api_mod"] = mod
+        # Re-verify frontend extra_modules registration via dashboards submodule or fallback export
         if hasattr(mod, "dashboards") and hasattr(mod.dashboards, "_ensure_global_theme_extra_module"):
             mod.dashboards._ensure_global_theme_extra_module(hass)
         elif hasattr(mod, "_ensure_global_theme_extra_module"):
@@ -157,6 +174,11 @@ class HomeHubStatusView(HomeAssistantView):
 
     Registered unauthenticated for LAN dashboard/kiosk reads and health checks;
     large mutations and privileged operations use authenticated HA WebSocket services.
+
+    Attributes:
+        url: HTTP endpoint path exposed under Home Assistant's API router.
+        name: Unique aiohttp route name for Home Assistant's HTTP component.
+        requires_auth: Disabled to allow kiosk and local polling access.
     """
 
     url = "/api/home_hub/status"
@@ -164,11 +186,29 @@ class HomeHubStatusView(HomeAssistantView):
     requires_auth = False
 
     def __init__(self, hass: HomeAssistant) -> None:
-        """Bind the view to the active Home Assistant instance."""
+        """Bind the HTTP view instance to the active Home Assistant object.
+
+        Args:
+            hass: Active Home Assistant instance passed into downstream handlers.
+        """
         self.hass = hass
 
     async def get(self, request: web.Request) -> web.Response:
-        """Handle GET status checks, live ``?reload=1`` hot-reloads, and ``?action=...`` dispatches."""
+        """Handle GET status checks, live ``?reload=1`` hot-reloads, and ``?action=...`` dispatches.
+
+        Args:
+            request: Incoming aiohttp GET request containing optional ``reload``
+                and ``action`` query parameters.
+
+        Returns:
+            An ``aiohttp.web.Response`` produced by ``handle_status_get`` from
+            the most recently reloaded ``home_hub`` module.
+
+        Notes:
+            When ``reload=1`` is present, reloads all submodules and rebinds
+            ``get``/``post`` on the boot-registered HTTP and WS view classes so
+            live aiohttp routes execute updated code without restarting HA.
+        """
         if request.query.get("reload") == "1":
             mod = _reload_all_modules(self.hass)
             if mod is not None:
@@ -188,7 +228,16 @@ class HomeHubStatusView(HomeAssistantView):
         return await handle_status_get(self, request)
 
     async def post(self, request: web.Request) -> web.Response:
-        """Handle POST ``?action=...`` requests via the latest reloaded handler module."""
+        """Handle POST ``?action=...`` requests via the latest reloaded handler module.
+
+        Args:
+            request: Incoming aiohttp POST request targeting a domain action.
+
+        Returns:
+            An ``aiohttp.web.Response`` produced by ``handle_status_post`` from
+            the active reloaded module (or this module as fallback).
+        """
+        # Prefer the reloaded module reference stored on hass.data so hot-reloads take effect immediately
         api_mod = self.hass.data.get(DOMAIN, {}).get("api_mod")
         if api_mod and hasattr(api_mod, "handle_status_post"):
             return await api_mod.handle_status_post(self, request)
@@ -196,7 +245,16 @@ class HomeHubStatusView(HomeAssistantView):
 
 
 async def handle_status_post(view: HomeHubStatusView, request: web.Request) -> web.Response:
-    """Ensure stateful domain engines are initialized, then dispatch a POST API action."""
+    """Ensure stateful domain engines are initialized, then dispatch a POST API action.
+
+    Args:
+        view: Bound ``HomeHubStatusView`` carrying the ``hass`` reference.
+        request: Incoming aiohttp POST request requiring an ``action`` query parameter.
+
+    Returns:
+        JSON ``web.Response`` from the matched domain handler, or HTTP 400
+        ``{"ok": False, "error": ...}`` when ``action`` is missing.
+    """
     hass = view.hass
     # Idempotently initialize engines that receive POST payloads after a live hot-reload
     shopping._ensure_shopping_engine(hass)
@@ -207,11 +265,32 @@ async def handle_status_post(view: HomeHubStatusView, request: web.Request) -> w
     action = request.query.get("action", "")
     if action:
         return await handle_api_action(hass, request)
+    # Reject bare POST calls that do not identify a target action
     return web.json_response({"ok": False, "error": "Missing action query parameter"}, status=400)
 
 
 async def handle_status_get(view: HomeHubStatusView, request: web.Request) -> web.Response:
-    """Ensure background engines are running, dispatch GET actions, or return audio/codec health."""
+    """Ensure background engines are running, dispatch GET actions, or return audio/codec health.
+
+    Args:
+        view: Bound ``HomeHubStatusView`` used to access ``hass`` and serialize
+            JSON health responses.
+        request: Incoming aiohttp GET request with optional ``reload`` and
+            ``action`` query parameters.
+
+    Returns:
+        An ``aiohttp.web.Response`` from the dispatched domain handler if
+        ``action`` is specified; otherwise a JSON status payload containing:
+        - ``active`` (bool): Whether a Private Listening session is open.
+        - ``av_opus_ok`` (bool): Whether PyAV can construct an Opus decoder.
+        - ``av_err`` (str | None): Exception string if Opus initialization failed.
+        - When active: ``roku_ip``, ``local_ip``, ``rtp_packets``,
+          ``rtcp_packets``, ``got_xdly``, ``got_ncli``, and ``uptime_sec``.
+
+    Notes:
+        On ``reload=1``, invalidates cached Music Assistant playlist timestamps
+        and purges retired Lovelace dashboards before dispatching.
+    """
     hass = view.hass
     # Idempotently verify every background watchdog/engine so hot-reloads recover cleanly
     remote._ensure_watch_remote_engine(hass)
@@ -241,6 +320,7 @@ async def handle_status_get(view: HomeHubStatusView, request: web.Request) -> we
     av_ok = False
     av_err = None
     try:
+        # Probe PyAV lazily so missing native codec libs degrade gracefully in status checks
         import av
         c = av.CodecContext.create("opus", "r")
         av_ok = c is not None
@@ -271,13 +351,25 @@ async def handle_status_get(view: HomeHubStatusView, request: web.Request) -> we
 # Action Routing Table
 # ---------------------------------------------------------------------------
 async def handle_hub_profile(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Return non-secret household/environment profile & enabled dashboard flags for frontend hydration."""
+    """Return non-secret household/environment profile and enabled dashboard flags for frontend hydration.
+
+    Args:
+        hass: Active Home Assistant instance (unused directly; matches router signature).
+        request: Incoming aiohttp request; passes ``reload=1`` to re-read
+            ``home_hub_profile.json`` from disk before building the payload.
+
+    Returns:
+        JSON ``web.Response`` containing the sanitized payload returned by
+        ``profile_config.build_public_profile_payload``.
+    """
+    # Force a fresh disk read when the caller explicitly requests a reload
     if request.query.get("reload") == "1":
         profile_config.reload_profile()
     all_ids = [d["id"] for d in DASHBOARD_CATALOG]
     return web.json_response(profile_config.build_public_profile_payload(all_ids))
 
 
+# Central dispatch map linking ?action=<name> query strings to async domain handlers
 _ACTION_ROUTES: dict[str, Any] = {
     # Profile & Feature Flags
     "hub_profile": handle_hub_profile,
@@ -299,7 +391,7 @@ _ACTION_ROUTES: dict[str, Any] = {
     "guest_wifi": network.handle_guest_wifi,
     "asus_radio_info": network.handle_asus_radio_info,
     "riddix_matter_hub": network.handle_riddix_matter_hub,
-    # Security Scanner (LXC 105) & Game Servers
+    # Security Scanner & Game Servers
     "security_hub": security.handle_security_hub,
     "games_hub": games.handle_games_hub,
     # Remote & Watch Controls
@@ -333,8 +425,19 @@ _ACTION_ROUTES: dict[str, Any] = {
 
 
 async def handle_api_action(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Dispatch active Home Hub HTTP API actions to their domain submodules."""
+    """Dispatch active Home Hub HTTP API actions to their domain submodules.
+
+    Args:
+        hass: Active Home Assistant instance forwarded to the target handler.
+        request: Incoming aiohttp request whose ``action`` query parameter
+            selects either a ``music.MUSIC_ACTIONS`` route or an ``_ACTION_ROUTES`` entry.
+
+    Returns:
+        An ``aiohttp.web.Response`` from the matched domain handler, or HTTP 400
+        ``{"error": "Unknown action: <action>"}`` if unrecognized.
+    """
     action = request.query.get("action", "")
+    # Music actions share a dedicated multi-action dispatcher in the music module
     if action in music.MUSIC_ACTIONS:
         return await music.handle_music_action(hass, request, action)
 
@@ -349,7 +452,20 @@ async def handle_api_action(hass: HomeAssistant, request: web.Request) -> web.Re
 # Home Assistant Integration Lifecycle
 # ---------------------------------------------------------------------------
 async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
-    """Set up Home Hub from configuration.yaml, registering views and background engines."""
+    """Set up Home Hub from ``configuration.yaml``, registering views and background engines.
+
+    Args:
+        hass: Active Home Assistant instance.
+        config: Full parsed Home Assistant configuration dictionary.
+
+    Returns:
+        ``True`` once HTTP/WS views, global frontend extra modules, retired
+        dashboard cleanup, and all domain watchdogs/engines are initialized.
+
+    Notes:
+        Guarded by ``hass.data[DOMAIN]["views_registered"]`` so simultaneous
+        YAML and config-entry setup never registers duplicate aiohttp routes.
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
     domain_data["session_cls"] = RokuHeadphonesSession
     domain_data["api_mod"] = sys.modules[__name__]
@@ -361,8 +477,10 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
         domain_data["ws_view_cls"] = HomeHubWsView
         domain_data["views_registered"] = True
         _LOGGER.info("Registered Home Hub HTTP/WS views")
+    # Ensure core Lovelace frontend modules are mounted and remove any retired panels
     _ensure_global_theme_extra_module(hass)
     await _purge_removed_dashboards(hass)
+    # Start all domain background engines and watchdogs idempotently
     remote._ensure_watch_remote_engine(hass)
     network._ensure_network_watchdog(hass)
     school._ensure_myride_signalr(hass)
@@ -379,10 +497,20 @@ async def async_setup(hass: HomeAssistant, config: dict[str, Any]) -> bool:
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Set up Home Hub from a UI config entry, ensuring HTTP/WS views are registered."""
+    """Set up Home Hub from a UI config entry, ensuring HTTP/WS views are registered.
+
+    Args:
+        hass: Active Home Assistant instance.
+        entry: Config entry created by ``HomeHubConfigFlow``.
+
+    Returns:
+        ``True`` after binding runtime module references and registering views
+        if ``async_setup`` has not already done so.
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
     domain_data["session_cls"] = RokuHeadphonesSession
     domain_data["api_mod"] = sys.modules[__name__]
+    # Register views only if YAML setup has not already mounted them
     if not domain_data.get("views_registered"):
         hass.http.register_view(HomeHubStatusView(hass))
         hass.http.register_view(HomeHubWsView(hass))
@@ -393,7 +521,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Stop active audio sessions and cancel all tracked background tasks on unload."""
+    """Stop active audio sessions and cancel all tracked background tasks on unload.
+
+    Args:
+        hass: Active Home Assistant instance.
+        entry: Config entry being unloaded by Home Assistant.
+
+    Returns:
+        ``True`` after stopping any active ``RokuHeadphonesSession`` and
+        cancelling all singleton and per-device background tasks stored under
+        ``hass.data[DOMAIN]``.
+    """
     domain_data = hass.data.get(DOMAIN, {})
     active: RokuHeadphonesSession | None = domain_data.get("active_session")
     if active is not None and not active.closed:

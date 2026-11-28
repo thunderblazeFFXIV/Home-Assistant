@@ -34,7 +34,7 @@ from aiohttp import web
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from . import env_config, profile_config
+from . import admin, env_config, profile_config
 from .dashboards import (
     _ensure_global_theme_extra_module,
     _ensure_house_map_dashboard,
@@ -49,6 +49,7 @@ from .helpers.home_helpers import (
     normalize_theme_entry,
     normalize_theme_store,
     normalize_theme_user_id,
+    parse_birthday_mmdd_list,
     resolve_assist_exposure_targets,
 )
 from .shared import (
@@ -72,11 +73,37 @@ async def _run_morning_family_briefing(
     voice: str = "sulafat",
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Build a cheerful kids-only Gemini morning briefing (weather, outfit, bus, school calendar) and skip on No School days."""
+    """Generate and optionally broadcast the kids' AI morning briefing via TTS.
+
+    Pulls live weather, outfit advice, and bus timing from the local
+    ``school_hub`` endpoint, inspects today's school/household calendars to
+    skip playback on No School days, generates a brief spoken script via
+    ``ai_task.google_ai_task`` (with a deterministic fallback), and speaks it
+    via ``tts.google_ai_tts``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        media_player_entity_id: Target media player entity ID or list of IDs.
+        voice: Google AI TTS voice name (defaults to ``"sulafat"``).
+        dry_run: When ``True``, builds the briefing text without calling TTS
+            or writing history.
+
+    Returns:
+        Result dictionary containing ``ok``, ``dry_run``, ``used_ai``,
+        ``spoken``, ``media_player``, ``voice``, ``briefing_text``, and
+        ``errors`` (plus ``skipped_no_school`` / ``no_school_reason`` when
+        skipped, or ``facts`` when generated).
+
+    Side effects:
+        Performs a loopback GET to ``school_hub``, calls HA ``calendar``,
+        ``ai_task``, and ``tts`` services, and atomically appends to
+        ``.storage/morning_briefing_history.json`` on successful playback.
+    """
     from datetime import datetime
     from . import profile_config
     from .shared import get_local_tz
 
+    # Resolve household profile settings and local timezone for today's briefing window
     errors: list[str] = []
     now_local = datetime.now(get_local_tz(hass))
     hh_prof = profile_config.get_household_profile()
@@ -98,6 +125,7 @@ async def _run_morning_family_briefing(
             if resp.status == 200:
                 school_data = await resp.json()
     except Exception as err:
+        # Continue with partial context if school_hub is slow or temporarily unavailable
         errors.append(f"school_fetch_error: {err}")
 
     # Collect today's kid-relevant calendar events and detect No School / Recess / Half Day / Delay
@@ -135,10 +163,12 @@ async def _run_morning_family_briefing(
                             continue
                         st_raw = str(ev.get("start") or "")
                         is_all_day_ev = "T" not in st_raw
+                        # Flag No School days (holidays, breaks, conference days) so the briefing is suppressed
                         if is_no_school_calendar_event(cid, summ, is_all_day=is_all_day_ev, primary_calendar_id=primary_cal, school_calendar_id=school_cal):
                             no_school_today = True
                             if not no_school_reason:
                                 no_school_reason = summ
+                        # Capture special schedules (early dismissal, half day, delay) to mention alongside bus timing
                         if is_special_school_schedule_event(summ) and not special_schedule:
                             special_schedule = summ
                         # Only read School, Birthdays, and Holidays aloud to the kids (skip adult family events unless school-related)
@@ -160,8 +190,10 @@ async def _run_morning_family_briefing(
                         else:
                             kid_events.append(f"{summ} (all day)")
     except Exception as err:
+        # Record calendar errors but avoid crashing briefing generation
         errors.append(f"calendar_fetch_error: {err}")
 
+    # Short-circuit before calling Gemini or TTS when today is a No School day
     if no_school_today:
         return {
             "ok": len(errors) == 0,
@@ -176,7 +208,7 @@ async def _run_morning_family_briefing(
             "errors": errors,
         }
 
-    # Extract concise weather, outfit & bus context
+    # Extract concise weather, outfit & bus context from school_hub payload
     wx = school_data.get("weather") if isinstance(school_data.get("weather"), dict) else {}
     wx_cur = wx.get("current") if isinstance(wx.get("current"), dict) else {}
     wx_tod = wx.get("today") if isinstance(wx.get("today"), dict) else {}
@@ -203,6 +235,7 @@ async def _run_morning_family_briefing(
         f"School/Kids events today: {', '.join(kid_events) if kid_events else 'None'}"
     )
 
+    # Attempt natural-language briefing generation via HA's Google AI Task entity
     briefing_text = ""
     used_ai = False
     try:
@@ -229,8 +262,10 @@ async def _run_morning_family_briefing(
                 briefing_text = str(ai_res["data"]).strip()
                 used_ai = True
     except Exception as err:
+        # Fall back to deterministic template if AI Task fails or times out
         errors.append(f"ai_task_error: {err}")
 
+    # Deterministic fallback text when AI Task is unavailable or returned empty data
     if not briefing_text:
         ev_part = f" Also today: {', '.join(kid_events[:2])}." if kid_events else ""
         wx_part = f"It's currently {cur_temp} degrees with a high of {high_f} and {cond}." if cur_temp is not None else ""
@@ -239,6 +274,7 @@ async def _run_morning_family_briefing(
         else:
             briefing_text = f"{greeting_target} Happy {now_local.strftime('%A')}. {wx_part} {outfit} The school bus comes at {bus_time}.{ev_part} Have a great day at school!".strip()
 
+    # Speak the briefing over TTS and record bounded history unless running in dry-run mode
     spoken = False
     if not dry_run:
         try:
@@ -259,6 +295,11 @@ async def _run_morning_family_briefing(
             try:
                 hist_path = hub_storage_path(hass, "morning_briefing_history.json")
                 def _append_briefing_hist() -> None:
+                    """Load, append, trim to 30 entries, and atomically save briefing history.
+
+                    Returns:
+                        None.
+                    """
                     loaded = load_storage_json_sync(hist_path, list)
                     hist: list[dict[str, Any]] = loaded if isinstance(loaded, list) else []
                     hist.append({
@@ -272,6 +313,7 @@ async def _run_morning_family_briefing(
                     save_storage_json_sync(hist_path, hist[-30:])
                 await hass.async_add_executor_job(_append_briefing_hist)
             except Exception:
+                # Non-fatal: playback already succeeded even if history persistence fails
                 pass
         except Exception as err:
             errors.append(f"tts_speak_error: {err}")
@@ -294,24 +336,57 @@ async def _run_morning_family_briefing(
 
 
 async def handle_house_map(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Handle action=house_map for 3D map person-room overrides and Leviton connectivity tests."""
+    """Handle ``action=house_map`` for 3D map person-room overrides and Leviton probes.
+
+    Supports ``cmd=status`` (default), ``set_person_room``, ``reset_all``, and
+    ``test_leviton``, plus optional ``ensure_dash=1`` to register the 3D Map
+    Lovelace dashboard on demand.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp GET request carrying query parameters.
+
+    Returns:
+        JSON ``web.Response`` with keys ``ok``, ``cmd``, ``house_map``,
+        ``map_dash_err``, and ``leviton_test``.
+
+    Side effects:
+        Reads and atomically writes ``.storage/house_3d_map.json`` when
+        overrides change, and invokes ``light.turn_on``/``turn_off`` on
+        ``test_leviton``.
+    """
     if request.query.get("ensure_dash") == "1":
         await _ensure_house_map_dashboard(hass)
     cmd = request.query.get("cmd", "status").strip()
     hm_file = hub_storage_path(hass, "house_3d_map.json")
 
     def _load_hm() -> dict[str, Any]:
+        """Load persisted 3D house map overrides and sensor mappings from storage.
+
+        Returns:
+            Normalized house map dictionary containing ``overrides``,
+            ``sensor_map``, and ``updated_at``.
+        """
         default_hm = {"overrides": {}, "sensor_map": {}, "updated_at": int(time.time())}
         d = load_storage_json_sync(hm_file, lambda: dict(default_hm))
         return d if isinstance(d, dict) else default_hm
 
     def _save_hm(d: dict[str, Any]) -> None:
+        """Atomically persist the 3D house map state dictionary to storage.
+
+        Args:
+            d: House map payload to serialize into ``house_3d_map.json``.
+
+        Returns:
+            None.
+        """
         save_storage_json_sync(hm_file, d)
 
     hm_data = await hass.async_add_executor_job(_load_hm)
     overrides = hm_data.setdefault("overrides", {})
     dirty = False
 
+    # Mutate manual person-to-room placement overrides when requested
     if cmd == "set_person_room":
         p_id = request.query.get("person", "").strip().lower()
         r_id = request.query.get("room", "").strip().lower()
@@ -327,6 +402,7 @@ async def handle_house_map(hass: HomeAssistant, request: web.Request) -> web.Res
         hm_data["updated_at"] = int(time.time())
         dirty = True
 
+    # Run a non-disruptive Leviton cloud connectivity probe by re-issuing the light's current state
     leviton_test: dict[str, Any] | None = None
     if cmd == "test_leviton":
         test_eid = request.query.get("entity_id", "light.laundry_room_light").strip()
@@ -340,6 +416,7 @@ async def handle_house_map(hass: HomeAssistant, request: web.Request) -> web.Res
         except Exception as l_err:
             leviton_test = {"ok": False, "entity_id": test_eid, "err": repr(l_err)}
 
+    # Persist changes only when an override mutation occurred
     if dirty:
         await hass.async_add_executor_job(_save_hm, hm_data)
 
@@ -358,12 +435,32 @@ async def handle_house_map(hass: HomeAssistant, request: web.Request) -> web.Res
 
 
 async def handle_calendar_sync(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Reload Google Calendar entries, optionally prune unavailable ones or enable/rename active calendars."""
+    """Reload Google Calendar entries and maintain calendar registry hygiene.
+
+    Optionally reloads Google Calendar config entries (``do_reload=1``),
+    prunes stale unavailable Google calendar entities (``prune=1``), and
+    bulk-enables/renames active calendars (``enable=1``).
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp request with ``do_reload``, ``enable``, and
+            ``prune`` query flags.
+
+    Returns:
+        JSON ``web.Response`` with keys ``ok``, ``reloaded``, ``enabled_now``,
+        ``pruned``, ``errors``, ``registry_calendars``, and
+        ``state_calendars``.
+
+    Side effects:
+        Reloads ``google`` config entries and mutates HA's entity registry and
+        state machine for pruned/enabled/renamed calendar entities.
+    """
     do_reload = request.query.get("do_reload", "1") == "1"
     do_enable = request.query.get("enable", "0") == "1"
     do_prune = request.query.get("prune", "1" if do_reload else "0") == "1"
     reloaded: list[str] = []
     errs: list[str] = []
+    # Phase 1: Reload all Google Calendar config entries and wait for states to settle
     if do_reload:
         for ce in hass.config_entries.async_entries("google"):
             try:
@@ -372,6 +469,7 @@ async def handle_calendar_sync(hass: HomeAssistant, request: web.Request) -> web
             except Exception as ge:
                 errs.append(f"{ce.entry_id}: {ge}")
         await asyncio.sleep(1.5)
+    # Phase 2: Audit calendar entities in the entity registry (prune stale, enable, and normalize names)
     from homeassistant.helpers import entity_registry as er
     ent_reg = er.async_get(hass)
     enabled_now: list[str] = []
@@ -379,6 +477,7 @@ async def handle_calendar_sync(hass: HomeAssistant, request: web.Request) -> web
     reg_cals: list[dict[str, Any]] = []
     for entry in list(ent_reg.entities.values()):
         if entry.domain == "calendar":
+            # Remove orphaned Google calendar entities that remain unavailable after reload
             if do_prune and entry.platform == "google" and entry.disabled_by is None:
                 cur_st = hass.states.get(entry.entity_id)
                 if cur_st is None or cur_st.state in ("unavailable", "unknown"):
@@ -396,6 +495,7 @@ async def handle_calendar_sync(hass: HomeAssistant, request: web.Request) -> web
                     enabled_now.append(entry.entity_id)
                 except Exception as ee:
                     errs.append(f"enable {entry.entity_id}: {ee}")
+            # Apply friendly display names for the household primary and US holiday calendars
             from . import profile_config as _pc
 
             _hh = _pc.get_household_profile()
@@ -427,6 +527,7 @@ async def handle_calendar_sync(hass: HomeAssistant, request: web.Request) -> web
             except Exception:
                 pass
         await asyncio.sleep(1.5)
+    # Phase 3: Collect live calendar states for verification
     cal_states: list[dict[str, Any]] = []
     for st in hass.states.async_all("calendar"):
         cal_states.append({
@@ -448,7 +549,27 @@ async def handle_calendar_sync(hass: HomeAssistant, request: web.Request) -> web
 
 
 async def handle_sync_device_metadata(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Create standard HA device labels and backfill missing areas/labels without clobbering user labels."""
+    """Create standard HA device labels and backfill missing areas/labels.
+
+    Idempotently creates category labels in HA's label registry, applies
+    explicit device-ID area fixes or name-based area inference, merges
+    inferred labels with existing user/child-entity labels without wiping
+    custom tags, and fixes key entity-level labels (cameras and speaker
+    groups).
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp request (unused query parameters).
+
+    Returns:
+        JSON ``web.Response`` with keys ``ok``, ``created_labels``,
+        ``updated_devices_count``, ``updated_devices``, ``updated_entities``,
+        and ``errors``.
+
+    Side effects:
+        Creates labels in HA's label registry and updates entries in the
+        device and entity registries.
+    """
     from homeassistant.helpers import device_registry as dr_mod
     from homeassistant.helpers import entity_registry as er_mod
     from homeassistant.helpers import label_registry as lr_mod
@@ -490,6 +611,14 @@ async def handle_sync_device_metadata(hass: HomeAssistant, request: web.Request)
                 errs_dm.append(f"label_create_{lid}: {err}")
 
     def _lid(key: str) -> str:
+        """Resolve a logical label key to its registered HA label_id.
+
+        Args:
+            key: Logical label slug (for example ``"speaker_group"``).
+
+        Returns:
+            Matching HA ``label_id`` string, falling back to ``key`` itself.
+        """
         return lbl_id_map.get(key, key)
 
     # Map config entry id -> integration domain
@@ -506,7 +635,18 @@ async def handle_sync_device_metadata(hass: HomeAssistant, request: web.Request)
     }
 
     def _infer_area(d_name: str, dom: str) -> str | None:
+        """Infer an HA area_id from a device's display name and domain.
+
+        Args:
+            d_name: User-assigned or default device name.
+            dom: Primary integration domain for the device.
+
+        Returns:
+            Canonical HA ``area_id`` string, or ``None`` for multi-room
+            groups or unrecognized names.
+        """
         low = d_name.lower().strip()
+        # Whole-floor/house speaker groups intentionally remain unassigned to a single room
         if low in ("downstairs", "upstairs", "whole house"):
             return None
         if "guest bedroom" in low or "guest room" in low:
@@ -544,6 +684,16 @@ async def handle_sync_device_metadata(hass: HomeAssistant, request: web.Request)
         return None
 
     def _infer_labels(d_name: str, dom: str, child_ent_labels: set[str]) -> set[str]:
+        """Compute category labels for a device from its integration domain and name.
+
+        Args:
+            d_name: User-assigned or default device name.
+            dom: Primary integration domain for the device.
+            child_ent_labels: Labels already attached to active child entities.
+
+        Returns:
+            Set of HA ``label_id`` strings to merge onto the device.
+        """
         low = d_name.lower().strip()
         out: set[str] = set(child_ent_labels)
         if dom == "tplink":
@@ -593,12 +743,13 @@ async def handle_sync_device_metadata(hass: HomeAssistant, request: web.Request)
                 out.add(_lid("streaming"))
         return out
 
-    # Group child entity labels by device_id
+    # Group child entity labels by device_id so devices inherit tags from their active entities
     child_lbls_by_dev: dict[str, set[str]] = {}
     for e in ent_reg.entities.values():
         if e.device_id and not e.disabled_by and e.labels:
             child_lbls_by_dev.setdefault(e.device_id, set()).update(e.labels)
 
+    # Skip system/cloud/service domains that are not physical household devices
     skip_domains = {
         "asuswrt", "backup", "google_drive", "google_generative_ai_conversation",
         "google_translate", "hassio", "met", "nws", "sun", "other",
@@ -669,10 +820,32 @@ async def handle_sync_device_metadata(hass: HomeAssistant, request: web.Request)
 
 
 async def handle_morning_briefing(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Handle action=morning_briefing for custom TTS announcements, MP3 replays, or live/dry-run briefings."""
+    """Handle ``action=morning_briefing`` for announcements, replays, or briefings.
+
+    Supports three modes selected by query parameters:
+    - ``custom_text``: speaks an ad-hoc announcement over Google AI TTS.
+    - ``replay_file``: copies a cached MP3 from ``/config/tts`` into
+      ``/config/www`` and broadcasts it via ``media_player.play_media``.
+    - Default: runs ``_run_morning_family_briefing`` (``dry_run=1`` by default).
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp GET request carrying ``media_player``,
+            ``voice``, ``custom_text``, ``replay_file``, or ``dry_run``.
+
+    Returns:
+        JSON ``web.Response`` describing playback status, target player, and
+        briefing/replay metadata (or HTTP 404 if ``replay_file`` is missing).
+
+    Side effects:
+        Invokes ``tts.speak`` or ``media_player.play_media``, copies replay
+        MP3s to ``/config/www/morning_briefing_replay.mp3``, or updates
+        briefing history on live runs.
+    """
     mp = request.query.get("media_player", "media_player.downstairs").strip()
     vc = request.query.get("voice", "sulafat").strip()
     custom_text = request.query.get("custom_text", "").strip()
+    # Mode 1: Direct custom text-to-speech announcement
     if custom_text:
         target_mp = mp
         st_mp = hass.states.get(target_mp)
@@ -700,6 +873,7 @@ async def handle_morning_briefing(hass: HomeAssistant, request: web.Request) -> 
             "media_player": target_mp,
             "message": custom_text,
         })
+    # Mode 2: Replay a previously cached TTS MP3 (strip directory components to prevent path traversal)
     replay_file = os.path.basename(request.query.get("replay_file", "").strip())
     if replay_file:
         import shutil
@@ -742,6 +916,7 @@ async def handle_morning_briefing(hass: HomeAssistant, request: web.Request) -> 
             "media_url": media_url,
             "mp_states": mp_states,
         })
+    # Mode 3: Run full AI morning briefing (defaults to dry_run=True unless dry_run=0 is passed)
     dry = request.query.get("dry_run", "1").strip() != "0"
     res = await _run_morning_family_briefing(hass, media_player_entity_id=mp, voice=vc, dry_run=dry)
     return web.json_response(res)
@@ -753,15 +928,30 @@ async def handle_morning_briefing(hass: HomeAssistant, request: web.Request) -> 
 
 
 async def handle_reload_automations(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Reload HA automations & scripts live and normalize fan automation categories."""
+    """Reload HA automations and scripts live and normalize fan categories.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp request.
+
+    Returns:
+        JSON ``web.Response`` with keys ``ok``, ``error``, ``automations``,
+        ``calendar_household``, ``whole_house_state``, and ``tts_state``.
+
+    Side effects:
+        Calls ``automation.reload`` and ``script.reload``, creates the
+        ``Climate & Fans`` automation category if absent, and updates
+        category/label assignments on fan automations.
+    """
     err_msg = None
+    # Reload YAML automations and scripts in place without restarting Home Assistant
     try:
         await hass.services.async_call("automation", "reload", {}, blocking=True)
         await hass.services.async_call("script", "reload", {}, blocking=True)
         await asyncio.sleep(0.5)
     except Exception as err:
         err_msg = str(err)
-    # Ensure Ceiling Fans automations have native Category (`Climate & Fans`) & `ceiling_fans` label
+    # Ensure Ceiling Fans automations have native Category (`Climate & Fans`) & clear legacy fan labels
     try:
         from homeassistant.helpers import category_registry as cr, entity_registry as er
         cat_reg = cr.async_get(hass)
@@ -784,7 +974,9 @@ async def handle_reload_automations(hass: HomeAssistant, request: web.Request) -
                     new_lbls.discard("shower_fans")
                     ent_reg.async_update_entity(st.entity_id, categories=new_cats, labels=new_lbls)
     except Exception:
+        # Category normalization is best-effort and must not fail the reload response
         pass
+    # Collect live automation metadata and key broadcast/calendar health states
     autos = [
         {
             "entity_id": st.entity_id,
@@ -815,12 +1007,30 @@ async def handle_reload_automations(hass: HomeAssistant, request: web.Request) -
 
 
 async def handle_setup_light_groups(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Idempotently create UI-editable HA Light Group config entries and assign areas/labels."""
+    """Idempotently create UI-editable HA Light Group helpers with areas/labels.
+
+    Drives HA's native ``group`` config flow for any missing household light
+    group so helpers appear in the Settings UI without requiring YAML edits or
+    restarts, then assigns each group's target area and ``lights`` label.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp request.
+
+    Returns:
+        JSON ``web.Response`` with keys ``ok``, ``errors``, and ``groups``
+        (per-group creation status, ``entry_id``, ``entity_id``, ``area_id``,
+        ``labels``, ``state``, and ``members``).
+
+    Side effects:
+        Creates ``group`` config entries and updates the HA entity registry.
+    """
     from homeassistant.helpers import entity_registry as er_mod
     from homeassistant.helpers import area_registry as ar_mod
 
     ent_reg = er_mod.async_get(hass)
     area_reg = ar_mod.async_get(hass)
+    # Index existing group config entries by lowercase title for idempotency
     existing_by_title = {
         (ce.title or "").strip().lower(): ce
         for ce in hass.config_entries.async_entries("group")
@@ -897,6 +1107,7 @@ async def handle_setup_light_groups(hass: HomeAssistant, request: web.Request) -
                     entry = flow_res.get("result")
                     status_note = "created"
                 else:
+                    # Abort incomplete flows so dangling flow entries do not linger in HA
                     errors.append(
                         f"{g_name}: unexpected flow result type={flow_res.get('type')} errors={flow_res.get('errors')}"
                     )
@@ -915,6 +1126,7 @@ async def handle_setup_light_groups(hass: HomeAssistant, request: web.Request) -
                         pass
                 status_note = "error"
 
+        # Brief settle so newly created group entities appear in the entity registry
         await asyncio.sleep(0.35)
         created_entity_id = None
         area_applied = None
@@ -963,7 +1175,17 @@ async def handle_setup_light_groups(hass: HomeAssistant, request: web.Request) -
 
 
 async def handle_check_nest_motion(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Inspect Nest SDM Pub/Sub diagnostics, HA event entities, and driveway/sun states."""
+    """Inspect Nest SDM Pub/Sub diagnostics, event entities, and outdoor context.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp request.
+
+    Returns:
+        JSON ``web.Response`` with keys ``ok``, ``event_entities``,
+        ``nest_entries``, ``driveway_light``, and ``sun``.
+    """
+    # Collect all HA event entities (including Nest camera motion/person events)
     ev_states = []
     for st in hass.states.async_all("event"):
         ev_states.append({
@@ -973,6 +1195,7 @@ async def handle_check_nest_motion(hass: HomeAssistant, request: web.Request) ->
             "event_types": st.attributes.get("event_types"),
             "last_changed": str(st.last_changed),
         })
+    # Inspect Nest config entries, live Pub/Sub subscriber object, and SDM diagnostics
     nest_entries = []
     for ce in hass.config_entries.async_entries("nest"):
         rd = getattr(ce, "runtime_data", None)
@@ -998,6 +1221,7 @@ async def handle_check_nest_motion(hass: HomeAssistant, request: web.Request) ->
             "runtime_data": sub_info,
             "sdm_diagnostics": diag_data,
         })
+    # Include driveway light and sun elevation state for motion-lighting debugging
     driveway_st = hass.states.get("light.driveway_light")
     sun_st = hass.states.get("sun.sun")
     return web.json_response({
@@ -1013,13 +1237,27 @@ async def handle_check_nest_motion(hass: HomeAssistant, request: web.Request) ->
 
 
 async def handle_categorize_automations(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Ensure core automation categories exist and assign each known automation to its category."""
+    """Ensure core automation categories exist and assign known automations.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp request.
+
+    Returns:
+        JSON ``web.Response`` with keys ``ok``, ``categories``,
+        ``updated_count``, ``updated``, and ``missing``.
+
+    Side effects:
+        Creates or updates automation-scoped categories in HA's category
+        registry and updates category links in the entity registry.
+    """
     from homeassistant.helpers import category_registry as cr_mod
     from homeassistant.helpers import entity_registry as er_mod
 
     cat_reg = cr_mod.async_get(hass)
     ent_reg = er_mod.async_get(hass)
 
+    # Create or reconcile icon metadata for the four standard automation categories
     cat_specs = [
         ("Announcements", "mdi:bullhorn"),
         ("Climate & Fans", "mdi:ceiling-fan"),
@@ -1059,6 +1297,7 @@ async def handle_categorize_automations(hass: HomeAssistant, request: web.Reques
         "automation.vehicles_6_am_low_tesla_tire_pressure_alert": "Vehicles",
         "automation.vehicles_9_30_pm_unplugged_tesla_alert_65": "Vehicles",
     }
+    # Apply category assignments and report any missing entity IDs
     updated: list[dict[str, Any]] = []
     missing: list[str] = []
     for eid, cname in assignments.items():
@@ -1082,7 +1321,26 @@ async def handle_categorize_automations(hass: HomeAssistant, request: web.Reques
 
 
 async def handle_polish_ha_registries(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Enrich HA floor/area icons and voice aliases, standardize script/helper categories, and optionally prune devices."""
+    """Enrich HA registries with icons, voice aliases, categories, and optional pruning.
+
+    Runs six idempotent cleanup passes across HA's floor, area, label,
+    category, device, and entity registries, plus an optional
+    ``remove_devices=<id1>,<id2>`` teardown that deletes targeted devices,
+    their child entities, and any matching cached Resideo coordinator entries.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp request with optional ``remove_devices``
+            comma-separated device ID query parameter.
+
+    Returns:
+        JSON ``web.Response`` with keys ``ok``, ``counts``, and ``changes``.
+
+    Side effects:
+        Updates HA floor/area/label/category/device/entity registries and, when
+        ``remove_devices`` is supplied, removes devices/entities and mutates
+        in-memory Resideo coordinator data.
+    """
     from homeassistant.helpers import floor_registry as fr_mod
     from homeassistant.helpers import area_registry as ar_mod
     from homeassistant.helpers import label_registry as lr_mod
@@ -1174,7 +1432,7 @@ async def handle_polish_ha_registries(hass: HomeAssistant, request: web.Request)
             new_lbl_ids[lid] = cr.label_id
             changes["labels"].append(f"created {cr.label_id} ({lname})")
 
-    # Apply Calendars label to all 5 active Google Calendar entities
+    # Apply Calendars label to all active Google Calendar entities
     cal_lid = new_lbl_ids["calendars"]
     for ent in list(en_reg.entities.values()):
         if ent.entity_id.startswith("calendar.") and not ent.disabled_by:
@@ -1183,7 +1441,7 @@ async def handle_polish_ha_registries(hass: HomeAssistant, request: web.Request)
                 en_reg.async_update_entity(ent.entity_id, labels=merged_cl)
                 changes["calendars"].append(ent.entity_id)
 
-    # Apply Music Assistant label to the 8 unlabeled music_assistant TV/Dashboard mirror devices
+    # Apply Music Assistant label to unlabeled music_assistant mirror devices and set Aqara Hub area
     ma_lid = new_lbl_ids["music_assistant"]
     ce_dom_map = {ce.entry_id: ce.domain for ce in hass.config_entries.async_entries()}
     for dev in list(dv_reg.devices.values()):
@@ -1198,8 +1456,18 @@ async def handle_polish_ha_registries(hass: HomeAssistant, request: web.Request)
                 dv_reg.async_update_device(dev.id, area_id="dining_room")
                 changes["devices"].append(f"{dev.name_by_user or dev.name} -> area=dining_room")
 
-    # 4. Script Categories (scope="script") — organize all 30 scripts into 4 clean groups
+    # 4. Script Categories (scope="script") — organize scripts into 4 clean groups
     def _ensure_cat(scope: str, name: str, icon: str) -> str:
+        """Create or reconcile a scoped HA category and return its category_id.
+
+        Args:
+            scope: Category scope (e.g. ``"script"`` or ``"helpers"``).
+            name: Human-readable category display name.
+            icon: MDI icon string to assign to the category.
+
+        Returns:
+            Registered ``category_id`` string.
+        """
         ex = {c.name.lower(): c for c in ct_reg.async_list_categories(scope=scope)}
         cur = ex.get(name.lower())
         if cur is None:
@@ -1319,7 +1587,31 @@ async def handle_polish_ha_registries(hass: HomeAssistant, request: web.Request)
 
 
 async def handle_gemini_setup(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Configure or inspect Gemini Assist entity exposure, system prompt, and preferred voice pipeline."""
+    """Configure or audit Gemini Assist exposure, system prompt, and voice pipeline.
+
+    Supports ``cmd=status`` (read-only audit), ``cmd=configure`` (applies
+    security exposure exclusions, enriches floor/area/entity metadata, syncs
+    the Gemini system prompt, and sets ``Google Gemini`` as the preferred
+    Assist pipeline), and ``cmd=remove_ipp`` (removes redundant IPP entries).
+    Passing ``test=1`` runs a live ``conversation.process`` smoke test.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp request carrying ``cmd``, ``test``, and ``q``.
+
+    Returns:
+        JSON ``web.Response`` with keys ``ok``, ``cmd``, ``actions_taken``,
+        ``errors``, ``gemini_entries``, ``gemini_states``,
+        ``preferred_pipeline_id``, ``pipelines``, ``lock_and_camera_exposed``,
+        ``security_covers_exposed``, ``lock_only_scripts_exposed``,
+        ``printer_exposed``, ``exposed_groups_summary``, ``printer_entities``,
+        and ``test_reply``.
+
+    Side effects:
+        When ``cmd=configure``, mutates Assist entity exposure settings, HA
+        registries, Gemini conversation config subentries, and the Assist
+        pipeline store.
+    """
     cmd = request.query.get("cmd", "status").strip().lower()
     errs: list[str] = []
     actions_taken: list[str] = []
@@ -1351,6 +1643,7 @@ async def handle_gemini_setup(hass: HomeAssistant, request: web.Request) -> web.
         if st.entity_id.startswith(("lock.", "camera.")):
             lock_and_cam_ids.add(st.entity_id)
 
+    # Resolve pure exposure allow/deny lists via home_helpers
     policy = resolve_assist_exposure_targets(
         available_entity_ids=available_entity_ids,
         active_brother_ids=active_brother_ids,
@@ -1485,6 +1778,7 @@ async def handle_gemini_setup(hass: HomeAssistant, request: web.Request) -> web.
                             reloaded_gem = True
                             actions_taken.append(f"Updated Gemini conversation subentry ({sub.title})")
             if reloaded_gem:
+                # Allow HA time to reload the conversation subentry before probing pipelines
                 await asyncio.sleep(2.0)
         except Exception as err:
             errs.append(f"prompt_error: {err}")
@@ -1576,6 +1870,7 @@ async def handle_gemini_setup(hass: HomeAssistant, request: web.Request) -> web.
                 actions_taken.append(
                     f"Resolved STT lang={chosen_stt_lang} (from {len(stt_langs)}), TTS lang={chosen_tts_lang} (from {len(tts_langs)}), voice={chosen_tts_voice} (from {len(tts_voices_out)})"
                 )
+                # Upsert the 'Google Gemini' Assist pipeline and mark it preferred
                 existing_gem = None
                 for item in store.async_items():
                     it_name = item.get("name") if isinstance(item, dict) else getattr(item, "name", None)
@@ -1599,6 +1894,7 @@ async def handle_gemini_setup(hass: HomeAssistant, request: web.Request) -> web.
         except Exception as err:
             errs.append(f"pipeline_error: {err}")
 
+    # Optional cleanup: remove duplicate IPP printer config entries when Brother SNMP is preferred
     if cmd == "remove_ipp":
         try:
             ipp_entries = list(hass.config_entries.async_entries("ipp"))
@@ -1649,6 +1945,7 @@ async def handle_gemini_setup(hass: HomeAssistant, request: web.Request) -> web.
     except Exception as err:
         errs.append(f"exposure_read_error: {err}")
 
+    # Serialize registered Assist pipelines and identify the currently preferred pipeline ID
     pipelines_out: list[dict[str, Any]] = []
     preferred_id = None
     try:
@@ -1718,7 +2015,28 @@ async def handle_gemini_setup(hass: HomeAssistant, request: web.Request) -> web.
 
 
 async def handle_theme_hub(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Read or update per-user seasonal theme settings, applying birthday auto-triggers on reads."""
+    """Read or update per-user seasonal theme settings and birthday triggers.
+
+    Resolves the caller's HA user ID (authenticated user takes precedence over
+    ``user_id`` query param), handles ``cmd=set`` updates (theme, garland,
+    particles), evaluates automatic household birthday overrides on reads, and
+    returns the active Lovelace resource map alongside global extra-module
+    registration status.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp GET request carrying ``cmd``, ``user_id``,
+            ``user_name``, ``theme``, ``garland``, and ``particles``.
+
+    Returns:
+        JSON ``web.Response`` with keys ``ok``, ``scope``, ``user_id``,
+        ``theme_config``, ``resources``, and ``global_extra_module``.
+
+    Side effects:
+        Reads and atomically writes ``.storage/seasonal_theme.json`` when
+        updated or when birthday rules trigger, and ensures the global theme
+        ``extra_modules`` registration.
+    """
     cmd = request.query.get("cmd", "status").strip().lower()
     theme_path = hub_storage_path(hass, "seasonal_theme.json")
 
@@ -1736,16 +2054,30 @@ async def handle_theme_hub(hass: HomeAssistant, request: web.Request) -> web.Res
     now_ts = int(time.time())
 
     def _load_theme_store() -> dict[str, Any]:
+        """Load and normalize the seasonal theme store from ``.storage``.
+
+        Returns:
+            Normalized theme store dict with ``default`` and ``users`` maps.
+        """
         d = load_storage_json_sync(theme_path, dict)
         return normalize_theme_store(d if isinstance(d, dict) else {}, now_ts=now_ts)
 
     def _save_theme_store(data: dict[str, Any]) -> None:
+        """Atomically persist the seasonal theme store dictionary to disk.
+
+        Args:
+            data: Normalized theme store dictionary to write.
+
+        Returns:
+            None.
+        """
         save_storage_json_sync(theme_path, data)
 
     store = await hass.async_add_executor_job(_load_theme_store)
     ny_bday = now_ny()
     today_iso = ny_bday.strftime("%Y-%m-%d")
 
+    # Select either the resolved per-user entry or the household default entry
     if user_id:
         users_map = store.setdefault("users", {})
         is_new_user = user_id not in users_map
@@ -1756,8 +2088,15 @@ async def handle_theme_hub(hass: HomeAssistant, request: web.Request) -> web.Res
         is_new_user = False
         t_data = normalize_theme_entry(store.get("default"), now_ts=now_ts)
 
+    # Combine optional per-user birthdays from Admin Hub with any household profile birthdays
+    admin_birthdays = await admin.async_get_configured_birthdays(hass)
+    prof_raw = profile_config.get_household_profile().get("birthdays") or []
+    prof_birthdays = [f"{m:02d}-{d:02d}" for m, d in parse_birthday_mmdd_list(prof_raw)]
+    all_birthdays = sorted({*admin_birthdays, *prof_birthdays})
+
     dirty = False
     if cmd == "set":
+        # Sanitize and apply manual theme/decoration selections
         if "theme" in request.query:
             raw_theme = request.query.get("theme", "auto").strip()
             t_data["theme"] = re.sub(r"[^a-z0-9_-]", "", raw_theme.lower())[:40] or "auto"
@@ -1772,11 +2111,11 @@ async def handle_theme_hub(hass: HomeAssistant, request: web.Request) -> web.Res
         t_data["updated_at"] = now_ts
         dirty = True
     else:
-        # Automatic Birthday Theme Trigger on household-configured birthdays (evaluated per user)
-        hh_birthdays = profile_config.get_household_profile().get("birthdays") or []
-        if apply_birthday_theme_rule(t_data, now_dt=ny_bday, now_ts=now_ts, birthdays=hh_birthdays):
+        # Automatic Birthday Theme Trigger on Admin-configured or household birthdays (evaluated per user)
+        if apply_birthday_theme_rule(t_data, now_dt=ny_bday, now_ts=now_ts, birthdays=all_birthdays):
             dirty = True
 
+    # Write back only when manual settings changed or a birthday auto-transition fired
     if dirty:
         if user_id:
             store.setdefault("users", {})[user_id] = t_data
@@ -1784,13 +2123,13 @@ async def handle_theme_hub(hass: HomeAssistant, request: web.Request) -> web.Res
             store["default"] = t_data
         await hass.async_add_executor_job(_save_theme_store, store)
 
-    hh_bday_list = [str(b) for b in (profile_config.get_household_profile().get("birthdays") or []) if str(b).strip()]
-    t_out = {**t_data, "birthdays": hh_bday_list}
+    t_out = {**t_data, "birthdays": all_birthdays}
     if user_id:
         t_out["user_id"] = user_id
         if is_new_user and not dirty:
             t_out["is_default"] = True
 
+    # Collect current Lovelace /local/ resource URLs so the frontend can inspect cache-busted versions
     res_map: dict[str, str] = {}
     try:
         ll = hass.data.get("lovelace")
@@ -1820,9 +2159,21 @@ async def handle_theme_hub(hass: HomeAssistant, request: web.Request) -> web.Res
 
 
 async def handle_tts_audio(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Proxy short (<=200 char) Google Translate TTS MP3 audio with 1-hour HTTP caching."""
+    """Proxy short (<=200 char) Google Translate TTS MP3 audio with 1-hour caching.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp GET request carrying optional ``text`` query
+            parameter.
+
+    Returns:
+        ``web.Response`` containing ``audio/mpeg`` bytes with
+        ``Cache-Control: public, max-age=3600``, or an HTTP 502 error text
+        response if the upstream TTS fetch fails.
+    """
     from urllib.parse import quote as _url_quote
 
+    # Cap query text to Google Translate TTS's 200-character limit
     txt = request.query.get("text", "The bus is close, go outside.").strip()[:200]
     g_url = f"https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=en&q={_url_quote(txt, safe='')}"
     try:
@@ -1841,5 +2192,6 @@ async def handle_tts_audio(hass: HomeAssistant, request: web.Request) -> web.Res
                     )
     except Exception as terr:
         return web.Response(status=502, text=str(terr))
+    # Return 502 Bad Gateway when upstream returns a non-200 status
     return web.Response(status=502, text="TTS fetch failed")
 

@@ -110,12 +110,28 @@ __all__ = [
 
 
 def get_last_mealie_info() -> dict[str, Any]:
-    """Return the last known Mealie configuration summary ({configured, host})."""
+    """Return a shallow copy of the last discovered Mealie configuration summary.
+
+    Returns:
+        Dictionary with keys ``configured`` (bool) and ``host`` (str). Never
+        includes the Mealie API token.
+    """
     return dict(_LAST_MEALIE_INFO)
 
 
 def get_mealie_config_fast(hass: HomeAssistant) -> dict[str, str] | None:
-    """Synchronous in-memory lookup of HA's configured Mealie integration entry."""
+    """Perform a synchronous in-memory lookup of Home Assistant's ``mealie`` config entry.
+
+    Updates the module-level ``_LAST_MEALIE_INFO`` non-secret status cache when
+    a valid host and token are found.
+
+    Args:
+        hass: Active Home Assistant instance whose loaded config entries are inspected.
+
+    Returns:
+        Dictionary ``{"host": <normalized_base_url>, "api_token": <bearer_token>}``
+        if a configured Mealie integration entry is loaded, or ``None`` otherwise.
+    """
     global _LAST_MEALIE_INFO
     try:
         for entry in hass.config_entries.async_entries("mealie"):
@@ -133,18 +149,39 @@ def get_mealie_config_fast(hass: HomeAssistant) -> dict[str, str] | None:
 
 
 async def get_mealie_config(hass: HomeAssistant) -> dict[str, str] | None:
-    """Discover Mealie host & API token from HA config entries (with .storage fallback)."""
+    """Discover Mealie host and API token from HA config entries with a ``.storage`` fallback.
+
+    Checks ``get_mealie_config_fast`` first; if HA has not yet loaded the
+    ``mealie`` integration entry in memory, reads ``.storage/core.config_entries``
+    on an executor thread and refreshes ``_LAST_MEALIE_INFO``.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        Dictionary ``{"host": <normalized_base_url>, "api_token": <bearer_token>}``,
+        or ``None`` if Mealie is not configured.
+    """
     global _LAST_MEALIE_INFO
     fast = get_mealie_config_fast(hass)
     if fast is not None:
         return fast
 
     def _read_from_storage() -> dict[str, str] | None:
-        """Read the Mealie config entry directly from .storage when not yet loaded in hass."""
+        """Read the Mealie config entry directly from ``.storage/core.config_entries``.
+
+        Returns:
+            Dictionary ``{"host": str, "api_token": str}`` for the first valid
+            ``mealie`` domain entry found on disk, or ``None`` if missing or unreadable.
+
+        Note:
+            Blocking file read executed inside ``hass.async_add_executor_job``.
+        """
         fp = hass.config.path(".storage", "core.config_entries")
         if not os.path.isfile(fp):
             return None
         try:
+            # Open with utf-8-sig to safely handle files written with or without a UTF-8 BOM.
             with open(fp, "r", encoding="utf-8-sig") as f:
                 raw = json.load(f)
             for entry in raw.get("data", {}).get("entries", []):
@@ -160,6 +197,7 @@ async def get_mealie_config(hass: HomeAssistant) -> dict[str, str] | None:
         return None
 
     cfg = await hass.async_add_executor_job(_read_from_storage)
+    # Keep _LAST_MEALIE_INFO synchronized with the on-disk lookup result.
     if cfg is not None:
         _LAST_MEALIE_INFO = {"configured": True, "host": cfg["host"]}
     else:
@@ -175,10 +213,27 @@ async def async_mealie_request(
     json_body: Any = None,
     timeout: float = 15.0,
 ) -> tuple[bool, int, Any]:
-    """Perform an authenticated HTTP request against the configured Mealie v3 API.
+    """Perform an authenticated HTTP request against the configured Mealie v3 REST API.
 
-    Returns ``(ok, http_status, parsed_json_or_error)`` where ``http_status == 0``
-    indicates a missing configuration, timeout, or connection error.
+    Strips ``None`` and empty-string query parameters, attaches Bearer
+    authentication, and parses JSON responses while preserving plain-text
+    fallback bodies on 2xx replies.
+
+    Args:
+        hass: Active Home Assistant instance.
+        method: HTTP verb (e.g. ``"GET"``, ``"POST"``, ``"PATCH"``, ``"PUT"``, ``"DELETE"``).
+        path: API endpoint path (leading ``/`` is added automatically if omitted).
+        params: Optional query parameter mapping; empty/``None`` values are filtered out.
+        json_body: Optional JSON-serializable request payload.
+        timeout: Total request timeout in seconds.
+
+    Returns:
+        Three-tuple ``(ok, http_status, parsed_json_or_error)`` where:
+        - ``ok`` is ``True`` for HTTP 2xx responses and ``False`` otherwise.
+        - ``http_status`` is the HTTP status code, or ``0`` when unconfigured,
+          timed out, or failed at the transport layer.
+        - The third element is parsed JSON (or ``None`` / raw text on empty/non-JSON
+          2xx bodies), or a human-readable error string when ``ok`` is ``False``.
     """
     cfg = await get_mealie_config(hass)
     if not cfg:
@@ -190,6 +245,7 @@ async def async_mealie_request(
         "Authorization": f"Bearer {cfg['api_token']}",
         "Accept": "application/json",
     }
+    # Omit empty query params so Mealie doesn't interpret blank filters literally.
     clean_params: dict[str, Any] | None = None
     if isinstance(params, dict):
         clean_params = {k: v for k, v in params.items() if v is not None and v != ""}
@@ -212,6 +268,7 @@ async def async_mealie_request(
                     try:
                         return True, status, json.loads(body_text)
                     except Exception:
+                        # Some Mealie endpoints (e.g. create/url) may return plain text.
                         return True, status, body_text
                 return False, status, extract_mealie_error(status, body_text)
     except asyncio.TimeoutError:
@@ -227,7 +284,22 @@ async def async_mealie_fetch_image(
     *,
     timeout: float = 10.0,
 ) -> tuple[bytes | None, str, str]:
-    """Fetch a Mealie recipe image with Bearer auth. Returns (bytes_or_none, content_type, error)."""
+    """Fetch a Mealie recipe image with Bearer authentication.
+
+    Validates ``recipe_id`` against a strict slug/UUID regex to prevent path
+    traversal, then tries Mealie's optimized ``min-original.webp`` before
+    falling back to ``original.webp``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        recipe_id: Mealie recipe UUID or slug identifier.
+        timeout: Per-candidate HTTP GET timeout in seconds.
+
+    Returns:
+        Three-tuple ``(image_bytes_or_none, content_type, error_message)``.
+        On success, ``error_message`` is ``""`` and ``content_type`` defaults to
+        ``"image/webp"`` when omitted by the server.
+    """
     rid = str(recipe_id or "").strip()
     # Restrict recipe_id to safe slug/UUID characters to block path traversal in media URLs.
     if not rid or not re.match(r"^[a-zA-Z0-9_-]{1,80}$", rid):
@@ -255,6 +327,7 @@ async def async_mealie_fetch_image(
                         if resp.status == 200:
                             img_bytes = await resp.read()
                             if img_bytes:
+                                # Strip optional Content-Type parameters (e.g. "; charset=...") before returning.
                                 ct = (
                                     (resp.headers.get("Content-Type") or "image/webp")
                                     .split(";")[0]
@@ -270,7 +343,19 @@ async def async_mealie_fetch_image(
 
 
 async def async_get_status(hass: HomeAssistant) -> dict[str, Any]:
-    """Fetch Mealie about/status info plus recipe and mealplan totals."""
+    """Fetch Mealie server version, connectivity status, and recipe/mealplan counts.
+
+    Probes ``/api/app/about``, ``/api/recipes?perPage=1``, and
+    ``/api/households/mealplans?perPage=1`` concurrently via ``asyncio.gather``.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        Dictionary ``{"ok": True, "mealie": {...}}`` where ``mealie`` contains
+        ``configured`` (bool), ``connected`` (bool), ``host`` (str),
+        ``version`` (str), ``recipes_total`` (int), and ``plans_total`` (int).
+    """
     cfg = await get_mealie_config(hass)
     if not cfg:
         return {
@@ -323,7 +408,19 @@ async def async_list_recipes(
     page: int = 1,
     per_page: int = 30,
 ) -> dict[str, Any]:
-    """Search and paginate Mealie v3 recipes."""
+    """Search and paginate Mealie v3 recipes sorted alphabetically by name.
+
+    Args:
+        hass: Active Home Assistant instance.
+        query: Optional search query string passed as Mealie's ``search`` parameter.
+        page: 1-based page number (clamped to ``>= 1``).
+        per_page: Number of recipes per page (clamped to ``1..100``).
+
+    Returns:
+        Dictionary with keys ``ok`` (bool), ``total`` (int), ``page`` (int),
+        ``recipes`` (list of normalized recipe summary dicts), plus ``host`` on
+        success or ``error`` on failure.
+    """
     eff_page = max(1, int(page or 1))
     eff_per_page = min(100, max(1, int(per_page or 30)))
     req_params: dict[str, Any] = {
@@ -358,7 +455,17 @@ async def async_get_recipe(
     *,
     timeout: float = 15.0,
 ) -> tuple[bool, Any]:
-    """Fetch a full Mealie v3 recipe record by slug or UUID."""
+    """Fetch a single full Mealie v3 recipe record by slug or UUID.
+
+    Args:
+        hass: Active Home Assistant instance.
+        slug_or_id: URL slug or UUID of the target recipe.
+        timeout: HTTP request timeout in seconds.
+
+    Returns:
+        Two-tuple ``(True, recipe_dict)`` on success, or ``(False, error_str)``
+        when ``slug_or_id`` is empty, the request fails, or the payload is not a dict.
+    """
     clean_slug = str(slug_or_id or "").strip()
     if not clean_slug:
         return False, "slug is required"
@@ -380,10 +487,29 @@ async def async_fetch_recipes_batch(
     concurrency: int = 6,
     timeout: float = 15.0,
 ) -> list[dict[str, Any] | None]:
-    """Concurrently fetch multiple full Mealie recipes with bounded concurrency."""
+    """Concurrently fetch multiple full Mealie recipe records with bounded concurrency.
+
+    Args:
+        hass: Active Home Assistant instance.
+        slugs_or_ids: Ordered list of recipe slugs or UUIDs to fetch.
+        concurrency: Maximum number of in-flight Mealie GET requests (clamped to ``>= 1``).
+        timeout: Per-recipe HTTP request timeout in seconds.
+
+    Returns:
+        List aligned 1:1 with ``slugs_or_ids`` where each element is either the
+        fetched recipe dict or ``None`` if that recipe could not be retrieved.
+    """
     sem = asyncio.Semaphore(max(1, concurrency))
 
     async def _fetch_one(target_slug: str) -> dict[str, Any] | None:
+        """Fetch a single recipe while honoring the shared batch semaphore.
+
+        Args:
+            target_slug: Recipe slug or UUID to request from Mealie.
+
+        Returns:
+            Full recipe dictionary on success, or ``None`` on error.
+        """
         async with sem:
             rok, rdata = await async_get_recipe(hass, target_slug, timeout=timeout)
             return rdata if (rok and isinstance(rdata, dict)) else None
@@ -397,7 +523,20 @@ async def async_fetch_page_html(
     *,
     timeout: float = 15.0,
 ) -> tuple[bool, str]:
-    """Fetch raw HTML of a recipe webpage for pre-import inspection (capped at 2 MB)."""
+    """Fetch raw HTML of an external recipe webpage for pre-import inspection.
+
+    Reads at most 2 MiB of response body to keep memory bounded on heavy pages
+    and decodes as UTF-8 with replacement characters.
+
+    Args:
+        hass: Active Home Assistant instance.
+        url: External ``http://`` or ``https://`` webpage URL.
+        timeout: HTTP request timeout in seconds.
+
+    Returns:
+        Two-tuple ``(True, html_text)`` on HTTP 200, or ``(False, "")`` on
+        invalid URL, non-200 status, or transport error.
+    """
     clean_url = str(url or "").strip()
     if not clean_url or not clean_url.startswith(("http://", "https://")):
         return False, ""
@@ -415,6 +554,7 @@ async def async_fetch_page_html(
         ) as resp:
             if resp.status != 200:
                 return False, ""
+            # Cap reads at 2 MB to avoid excessive memory usage on oversized recipe blogs.
             raw = await resp.content.read(2 * 1024 * 1024)
             return True, raw.decode("utf-8", errors="replace")
     except Exception:
@@ -428,7 +568,19 @@ async def async_import_recipe_url(
     include_tags: bool = False,
     timeout: float = 30.0,
 ) -> tuple[bool, str, str]:
-    """Import a recipe from an external http(s) URL into Mealie. Returns (ok, slug, error)."""
+    """Ask Mealie v3 to scrape and import a recipe from an external ``http(s)`` URL.
+
+    Args:
+        hass: Active Home Assistant instance.
+        url: External recipe page URL (must begin with ``http://`` or ``https://``).
+        include_tags: Forwarded to Mealie as ``includeTags``; defaults to ``False``
+            so uncurated external site tags are not auto-imported.
+        timeout: HTTP request timeout in seconds.
+
+    Returns:
+        Three-tuple ``(ok, slug, error)`` where ``slug`` is the created recipe's
+        Mealie slug on success and ``error`` is ``""`` (or an error description on failure).
+    """
     clean_url = str(url or "").strip()
     if not clean_url or not clean_url.startswith(("http://", "https://")):
         return False, "", "Valid http(s) recipe URL is required"
@@ -463,7 +615,30 @@ async def async_save_recipe(
     org_url: str = "",
     image_url: str = "",
 ) -> dict[str, Any]:
-    """Create a recipe in Mealie v3 and populate its ingredients, servings, instructions, and optional image."""
+    """Create a recipe in Mealie v3 and populate its fields and optional cover image.
+
+    Follows Mealie's two-step create workflow:
+    1. ``POST /api/recipes`` to create the stub record and receive its slug.
+    2. Serialized ``PATCH /api/recipes/<slug>`` (under ``_get_mealie_write_lock``)
+       with ``PUT`` fallback on HTTP 405/422 and linear backoff on 0/5xx errors.
+    3. Best-effort ``POST /api/recipes/<slug>/image`` when ``image_url`` is provided.
+
+    Args:
+        hass: Active Home Assistant instance.
+        name: Required recipe title.
+        description: Optional recipe summary/description.
+        servings: Optional serving count (parsed as a positive float).
+        ingredients: Optional ingredient list or text; formatted and split for
+            consolidated salt-and-pepper lines before saving.
+        instructions: Optional instruction list or text; normalized for Mealie.
+        org_url: Optional source recipe URL stored as ``orgURL``.
+        image_url: Optional external ``http(s)`` image URL ingested best-effort.
+
+    Returns:
+        Dictionary ``{"ok": True, "slug": str, "name": str, "host_url": str}``
+        on success, or ``{"ok": False, "error": str, ...}`` (including ``slug``
+        if stub creation succeeded but the subsequent PATCH/PUT failed).
+    """
     clean_name = str(name or "").strip()
     if not clean_name:
         return {"ok": False, "error": "Recipe name is required"}
@@ -494,6 +669,7 @@ async def async_save_recipe(
     if not slug:
         return {"ok": False, "error": "Mealie did not return a slug for created recipe"}
 
+    # Fetch the freshly created stub so a full-object PUT fallback can preserve server-generated fields.
     ok_get, _, current_rec = await async_mealie_request(
         hass,
         "GET",
@@ -527,6 +703,7 @@ async def async_save_recipe(
             )
             if ok_patch:
                 break
+            # Fall back to full-record PUT when Mealie rejects partial PATCH with 405/422.
             if patch_status in (405, 422) and ok_get and isinstance(current_rec, dict):
                 full_body = dict(current_rec)
                 full_body.update(patch_body)
@@ -538,6 +715,7 @@ async def async_save_recipe(
                     timeout=15.0,
                 )
                 break
+            # Back off linearly on transient transport (0) or SQLite/server 5xx errors.
             if attempt < 2 and patch_status in (0, 500, 502, 503):
                 await asyncio.sleep(0.35 * (attempt + 1))
                 continue
@@ -569,7 +747,17 @@ async def async_save_recipe(
 
 
 def _get_mealie_write_lock(hass: HomeAssistant) -> asyncio.Lock:
-    """Serialize Mealie v3 recipe PATCH/PUT writes so SQLite ORM never duplicates child rows under contention."""
+    """Return the shared per-``hass`` ``asyncio.Lock`` serializing Mealie recipe writes.
+
+    Prevents concurrent ``PATCH``/``PUT`` calls from colliding in Mealie's
+    SQLite ORM and duplicating child ingredient rows.
+
+    Args:
+        hass: Active Home Assistant instance storing the lock in ``hass.data["home_hub"]``.
+
+    Returns:
+        The shared ``asyncio.Lock`` instance (lazily created on first call).
+    """
     domain_data = hass.data.setdefault("home_hub", {})
     lock = domain_data.get("mealie_write_lock")
     if lock is None:
@@ -586,7 +774,22 @@ async def async_patch_recipe_ingredients(
     current_recipe: dict[str, Any] | None = None,
     timeout: float = 15.0,
 ) -> tuple[bool, str]:
-    """Update a Mealie v3 recipe's ``recipeIngredient`` list via serialized PATCH."""
+    """Update a Mealie v3 recipe's ``recipeIngredient`` list via a serialized PATCH.
+
+    Acquires ``_get_mealie_write_lock(hass)``, retries up to 3 times on
+    transient transport/5xx errors with linear backoff (0.35s, 0.70s), and falls
+    back to a full-object ``PUT`` on HTTP 405/422 when ``current_recipe`` is provided.
+
+    Args:
+        hass: Active Home Assistant instance.
+        slug: Recipe slug or UUID to update.
+        recipe_ingredients: Replacement list of Mealie ingredient dicts.
+        current_recipe: Optional full recipe dict enabling ``PUT`` fallback on 405/422.
+        timeout: Per-request HTTP timeout in seconds.
+
+    Returns:
+        Two-tuple ``(True, "")`` on success, or ``(False, error_str)`` on failure.
+    """
     clean_slug = str(slug or "").strip()
     if not clean_slug:
         return False, "slug is required"
@@ -603,6 +806,7 @@ async def async_patch_recipe_ingredients(
             )
             if ok_patch:
                 return True, ""
+            # Fall back to full-object PUT if this Mealie build rejects partial PATCH with 405/422.
             if status in (405, 422) and isinstance(current_recipe, dict):
                 full_body = dict(current_recipe)
                 full_body["recipeIngredient"] = recipe_ingredients
@@ -614,6 +818,7 @@ async def async_patch_recipe_ingredients(
                     timeout=timeout,
                 )
                 return (True, "") if ok_put else (False, str(put_res))
+            # Retry transient connection failures (0) and 5xx responses with linear backoff.
             if attempt < 2 and status in (0, 500, 502, 503):
                 await asyncio.sleep(0.35 * (attempt + 1))
                 continue
@@ -628,12 +833,23 @@ async def async_normalize_recipe_ingredients(
     recipe_data: dict[str, Any] | None = None,
     timeout: float = 15.0,
 ) -> tuple[bool, int, dict[str, Any] | None, str]:
-    """Split consolidated salt-and-pepper ingredient lines in a Mealie recipe if present.
+    """Deduplicate paired lines and split consolidated salt-and-pepper ingredients in Mealie.
 
-    Returns ``(ok, split_count, updated_recipe_dict, error)``. Makes no write call when
-    the recipe has zero consolidated salt-and-pepper lines.
+    Performs no HTTP write when the recipe already has zero duplicate or
+    consolidated salt-and-pepper ingredient lines.
+
+    Args:
+        hass: Active Home Assistant instance.
+        slug: Recipe slug or UUID to normalize.
+        recipe_data: Optional already-fetched recipe dict to avoid an extra GET.
+        timeout: HTTP timeout in seconds for GET and PATCH calls.
+
+    Returns:
+        Four-tuple ``(ok, change_count, updated_recipe_or_none, error)`` where
+        ``change_count`` is the sum of deduplicated and split ingredient lines.
     """
     rec = recipe_data
+    # Fetch the recipe from Mealie when the caller did not supply an in-memory copy.
     if not isinstance(rec, dict):
         ok_get, fetched = await async_get_recipe(hass, slug, timeout=timeout)
         if not ok_get or not isinstance(fetched, dict):
@@ -645,6 +861,7 @@ async def async_normalize_recipe_ingredients(
     deduped_ings, dup_cnt = dedupe_paired_mealie_ingredients(raw_ings)
     updated_ings, split_cnt = split_mealie_recipe_ingredients(deduped_ings)
     total_changes = dup_cnt + split_cnt
+    # Skip the write round-trip when the ingredient list is already clean.
     if total_changes <= 0:
         return True, 0, rec, ""
 
@@ -673,12 +890,27 @@ async def async_list_organizers(
     per_page: int = 500,
     timeout: float = 15.0,
 ) -> tuple[bool, list[dict[str, Any]], str]:
-    """List all Mealie v3 organizers for ``kind`` ('categories' | 'tags' | 'tools')."""
+    """List all Mealie v3 organizers for a given kind across up to 14 pages.
+
+    Deduplicates returned items by ``id``/``slug`` across pages and preserves any
+    already-fetched pages if a later page request fails.
+
+    Args:
+        hass: Active Home Assistant instance.
+        kind: Organizer collection name: ``"categories"``, ``"tags"``, or ``"tools"``.
+        per_page: Maximum organizer items requested per page.
+        timeout: Per-page HTTP request timeout in seconds.
+
+    Returns:
+        Three-tuple ``(ok, items, error)`` where ``items`` is the deduplicated
+        list of raw Mealie organizer dicts and ``error`` is ``""`` on success.
+    """
     clean_kind = str(kind or "").strip().lower()
     if clean_kind not in ("categories", "tags", "tools"):
         return False, [], f"Invalid organizer kind: {kind}"
     all_items: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+    # Cap pagination at 14 pages (up to 7,000 organizers at default per_page) to guard against infinite loops.
     for page in range(1, 15):
         ok, _, res = await async_mealie_request(
             hass,
@@ -688,6 +920,7 @@ async def async_list_organizers(
             timeout=timeout,
         )
         if not ok:
+            # Return partial results already collected rather than failing the whole sweep.
             if all_items:
                 return True, all_items, ""
             return False, [], str(res)
@@ -709,7 +942,18 @@ async def async_get_household_self(
     force: bool = False,
     timeout: float = 10.0,
 ) -> dict[str, Any]:
-    """Fetch and cache the active Mealie household metadata (id, slug, name)."""
+    """Fetch and cache the active Mealie household metadata in ``hass.data``.
+
+    Args:
+        hass: Active Home Assistant instance storing the cached dict under
+            ``hass.data["home_hub"]["mealie_household_self"]``.
+        force: When ``True``, bypass the cached entry and re-query ``/api/households/self``.
+        timeout: HTTP request timeout in seconds.
+
+    Returns:
+        Dictionary with keys ``id``, ``slug``, and ``name`` (strings). Falls
+        back to the previously cached dict (or ``{}``) if the refresh fails.
+    """
     domain_data = hass.data.setdefault("home_hub", {})
     cached = domain_data.get("mealie_household_self")
     if not force and isinstance(cached, dict) and (cached.get("slug") or cached.get("id")):
@@ -733,7 +977,24 @@ async def async_get_tools_inventory(
     ttl_sec: float = 45.0,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
-    """Fetch Mealie's /api/organizers/tools list (including householdsWithTool / onHand) with short TTL cache."""
+    """Fetch Mealie's kitchen tools inventory and household identifiers with a short TTL cache.
+
+    Stores the result in ``hass.data["home_hub"]["mealie_tools_inventory"]``
+    keyed by a monotonic timestamp, and serves stale cached data on transient
+    Mealie failures so UI filters stay operational.
+
+    Args:
+        hass: Active Home Assistant instance.
+        force: When ``True``, bypass the TTL cache and re-fetch both tools and household info.
+        ttl_sec: Cache time-to-live in seconds (measured via ``time.monotonic``).
+        timeout: HTTP request timeout in seconds for the tools list query.
+
+    Returns:
+        Dictionary with keys ``ok`` (bool), ``tools`` (list of raw Mealie tool
+        dicts including ``householdsWithTool`` / ``onHand``), ``household_keys``
+        (list of non-empty household ``slug``/``id``/``name`` strings), ``error``
+        (str), and ``fetched_mono`` (float monotonic timestamp).
+    """
     domain_data = hass.data.setdefault("home_hub", {})
     cached = domain_data.get("mealie_tools_inventory")
     # Use monotonic clock for TTL checks so NTP/DST clock jumps never invalidate or freeze the cache.
@@ -752,6 +1013,7 @@ async def async_get_tools_inventory(
             return cached
         return {"ok": False, "tools": [], "household_keys": [], "error": err, "fetched_mono": 0.0}
 
+    # Resolve all household identifiers (slug, id, name) so callers can match householdsWithTool entries.
     hh = await async_get_household_self(hass, force=force, timeout=min(10.0, timeout))
     hh_keys = [v for v in (hh.get("slug"), hh.get("id"), hh.get("name")) if v]
     inv = {
@@ -772,11 +1034,28 @@ async def async_ensure_organizers(
     *,
     timeout: float = 15.0,
 ) -> list[dict[str, Any]]:
-    """Ensure every organizer name exists in Mealie for ``kind`` and return their {id, name, slug} dicts."""
+    """Ensure every requested organizer name exists in Mealie and return its descriptor dicts.
+
+    Maintains a per-kind lookup cache in ``hass.data["home_hub"]["mealie_org_cache"]``
+    indexed by lowercased name and slug. Missing organizers are created via
+    ``POST /api/organizers/<kind>``; if creation fails (e.g. concurrent slug
+    collision), refreshes the full organizer list once to resolve the existing record.
+
+    Args:
+        hass: Active Home Assistant instance.
+        kind: Organizer collection name: ``"categories"``, ``"tags"``, or ``"tools"``.
+        names: Desired organizer display names (whitespace is collapsed before lookup).
+        timeout: HTTP timeout in seconds for list/create requests.
+
+    Returns:
+        Deduplicated list of ``{"id": ..., "name": str, "slug": str}`` dicts
+        for every organizer resolved or created in Mealie.
+    """
     clean_kind = str(kind or "").strip().lower()
     if clean_kind not in ("categories", "tags", "tools") or not names:
         return []
 
+    # Warm the per-kind in-memory lookup table on first use (indexed by both lowercased name and slug).
     org_cache = hass.data.setdefault("home_hub", {}).setdefault("mealie_org_cache", {})
     by_key: dict[str, dict[str, Any]] | None = org_cache.get(clean_kind)
     if by_key is None:
@@ -802,6 +1081,7 @@ async def async_ensure_organizers(
         slug_k = re.sub(r"[^a-z0-9]+", "-", k).strip("-")
         obj = by_key.get(k) or by_key.get(slug_k)
         if obj is None:
+            # Create missing organizer in Mealie so the returned ID can be linked onto a recipe.
             ok_c, _, created = await async_mealie_request(
                 hass,
                 "POST",
@@ -854,10 +1134,30 @@ async def async_sync_recipe_metadata_to_mealie(
     replace_tools: bool = False,
     timeout: float = 15.0,
 ) -> tuple[bool, bool, dict[str, Any] | None, str]:
-    """Push canonical categories, tags, tools, and optional ingredients back to Mealie via PATCH.
+    """Push canonical categories, tags, tools, ingredients, and instructions back to Mealie.
 
-    Preserves existing recipe tags while adding canonical tags. Skips the HTTP write when
-    nothing changed. Returns ``(ok, changed, updated_recipe, error)``.
+    Ensures all referenced organizers exist in Mealie first, compares resulting
+    ID sets against the current recipe so unchanged fields are omitted, and
+    skips the HTTP write completely when ``patch_body`` is empty. Writes run
+    under ``_get_mealie_write_lock(hass)`` with ``PUT`` fallback on HTTP 405/422
+    and linear backoff on 0/5xx errors.
+
+    Args:
+        hass: Active Home Assistant instance.
+        slug: Recipe slug or UUID to update.
+        recipe_data: Optional pre-fetched full recipe dict to avoid an extra GET.
+        categories: Optional list of category names (replaces or merges per ``replace_categories``).
+        tags: Optional list of tag names (always additive; existing recipe tags are preserved).
+        tools: Optional list of kitchen tool names (replaces or merges per ``replace_tools``).
+        recipe_ingredients: Optional replacement ``recipeIngredient`` list.
+        recipe_instructions: Optional replacement ``recipeInstructions`` list.
+        replace_categories: When ``True`` (default), replace existing categories; otherwise append missing ones.
+        replace_tools: When ``True``, replace existing tools; otherwise append missing ones (default).
+        timeout: Per-request HTTP timeout in seconds.
+
+    Returns:
+        Four-tuple ``(ok, changed, updated_recipe_or_none, error)`` where
+        ``changed`` is ``True`` only when a write actually executed and succeeded.
     """
     rec = recipe_data
     if not isinstance(rec, dict):
@@ -872,6 +1172,7 @@ async def async_sync_recipe_metadata_to_mealie(
 
     patch_body: dict[str, Any] = {}
 
+    # Resolve category IDs and include recipeCategory in the PATCH only if the ID set changed.
     if categories is not None:
         cat_objs = await async_ensure_organizers(hass, "categories", categories, timeout=timeout)
         cur_cats = rec.get("recipeCategory") if isinstance(rec.get("recipeCategory"), list) else []
@@ -885,6 +1186,7 @@ async def async_sync_recipe_metadata_to_mealie(
         if new_c_ids != cur_c_ids:
             patch_body["recipeCategory"] = final_cats
 
+    # Tags are strictly additive so user-curated tags in Mealie are never stripped.
     if tags is not None:
         tag_objs = await async_ensure_organizers(hass, "tags", tags, timeout=timeout)
         cur_tags = rec.get("tags") if isinstance(rec.get("tags"), list) else []
@@ -893,6 +1195,7 @@ async def async_sync_recipe_metadata_to_mealie(
         if add_tags:
             patch_body["tags"] = list(cur_tags) + add_tags
 
+    # Resolve kitchen tool IDs and include tools in the PATCH only if the ID set changed.
     if tools is not None:
         tool_objs = await async_ensure_organizers(hass, "tools", tools, timeout=timeout)
         cur_tools = rec.get("tools") if isinstance(rec.get("tools"), list) else []
@@ -912,6 +1215,7 @@ async def async_sync_recipe_metadata_to_mealie(
     if recipe_instructions is not None:
         patch_body["recipeInstructions"] = recipe_instructions
 
+    # Short-circuit with no write when all requested metadata already matches Mealie.
     if not patch_body:
         return True, False, rec, ""
 
@@ -940,6 +1244,7 @@ async def async_sync_recipe_metadata_to_mealie(
                     timeout=timeout,
                 )
                 break
+            # Back off linearly on transient transport (0) or SQLite/server 5xx errors.
             if attempt < 2 and status_p in (0, 500, 502, 503):
                 await asyncio.sleep(0.35 * (attempt + 1))
                 continue
@@ -947,6 +1252,7 @@ async def async_sync_recipe_metadata_to_mealie(
     if not ok_p:
         return False, False, rec, str(res_p)
 
+    # Merge patched fields and any updated server timestamps into the returned recipe snapshot.
     updated = dict(rec)
     updated.update(patch_body)
     if isinstance(res_p, dict):
@@ -967,7 +1273,18 @@ async def async_get_mealplans_raw(
     per_page: int = 100,
     timeout: float = 15.0,
 ) -> tuple[bool, Any]:
-    """Fetch raw Mealie household mealplan entries for a date window."""
+    """Fetch raw Mealie household mealplan entries for an ISO date window.
+
+    Args:
+        hass: Active Home Assistant instance.
+        start_date: Inclusive start date in ``YYYY-MM-DD`` format.
+        end_date: Inclusive end date in ``YYYY-MM-DD`` format.
+        per_page: Maximum entries requested per page.
+        timeout: HTTP request timeout in seconds.
+
+    Returns:
+        Two-tuple ``(ok, parsed_json_or_error)`` straight from ``async_mealie_request``.
+    """
     ok, _, res = await async_mealie_request(
         hass,
         "GET",
@@ -988,10 +1305,25 @@ async def async_list_mealplan(
     start_date: Any = None,
     end_date: Any = None,
 ) -> dict[str, Any]:
-    """List and group Mealie household mealplan entries by calendar day."""
+    """Fetch and group Mealie household mealplan entries by calendar day.
+
+    Defaults to a 14-day window starting today in local time, clamps
+    ``end_date < start_date`` to ``start_date``, and caps the span at 60 days.
+
+    Args:
+        hass: Active Home Assistant instance.
+        start_date: Optional start date string (``YYYY-MM-DD``); defaults to today.
+        end_date: Optional end date string (``YYYY-MM-DD``); defaults to ``start_date + 13 days``.
+
+    Returns:
+        Dictionary with keys ``ok`` (bool), ``start_date`` (ISO str), ``end_date``
+        (ISO str), ``days`` (list of day-grouped mealplan dicts), ``total_entries``
+        (int), plus ``host`` on success or ``error`` on failure.
+    """
     today = now_ny().date()
     start_d = parse_iso_date_str(start_date) or today
     end_d = parse_iso_date_str(end_date) or (start_d + timedelta(days=13))
+    # Guard against inverted or excessively wide date spans.
     if end_d < start_d:
         end_d = start_d
     if (end_d - start_d).days > 60:
@@ -1036,7 +1368,21 @@ async def async_add_mealplan(
     title: Any = "",
     text: Any = "",
 ) -> dict[str, Any]:
-    """Create a Mealie household mealplan entry."""
+    """Create a new Mealie household mealplan entry for a date and meal slot.
+
+    Args:
+        hass: Active Home Assistant instance.
+        entry_date: Optional ``YYYY-MM-DD`` date; defaults to today in local time.
+        entry_type: Meal slot (e.g. ``"breakfast"``, ``"lunch"``, ``"dinner"``,
+            ``"side"``); unrecognized values fall back to ``"dinner"``.
+        recipe_id: Optional Mealie recipe UUID to link to the plan entry.
+        title: Optional free-text title (required if ``recipe_id`` is empty).
+        text: Optional note body stored on the mealplan entry.
+
+    Returns:
+        Dictionary ``{"ok": True, "entry": <mealie_entry_json>}`` on success, or
+        ``{"ok": False, "error": str}`` on validation or HTTP failure.
+    """
     d_obj = parse_iso_date_str(entry_date) or now_ny().date()
     slot = str(entry_type or "dinner").strip().lower()
     if slot not in VALID_MEALIE_SLOTS:
@@ -1045,6 +1391,7 @@ async def async_add_mealplan(
     clean_title = str(title or "").strip()
     clean_text = str(text or "").strip()
 
+    # Mealie requires either a linked recipeId or a free-text title on every plan entry.
     if not rid and not clean_title:
         return {"ok": False, "error": "Either recipe_id or title is required"}
 
@@ -1071,7 +1418,16 @@ async def async_add_mealplan(
 
 
 async def async_delete_mealplan(hass: HomeAssistant, plan_id: Any) -> dict[str, Any]:
-    """Delete a Mealie household mealplan entry by ID."""
+    """Delete a Mealie household mealplan entry by its ID.
+
+    Args:
+        hass: Active Home Assistant instance.
+        plan_id: Mealie mealplan entry ID (numeric or string).
+
+    Returns:
+        Dictionary ``{"ok": True, "deleted_id": str}`` on success, or
+        ``{"ok": False, "error": str}`` when ``plan_id`` is empty or DELETE fails.
+    """
     pid = str(plan_id or "").strip()
     if not pid:
         return {"ok": False, "error": "id is required"}
@@ -1098,7 +1454,21 @@ async def async_list_all_recipes_raw(
     max_pages: int = 30,
     timeout: float = 20.0,
 ) -> tuple[bool, list[dict[str, Any]], int, str]:
-    """Paginate through ALL recipes in Mealie v3 and return (ok, raw_items, total, error)."""
+    """Paginate through all recipes in Mealie v3 and return raw recipe summary dicts.
+
+    Deduplicates items across pages by ``id``/``slug`` and returns partial
+    results already fetched if a subsequent page request fails.
+
+    Args:
+        hass: Active Home Assistant instance.
+        per_page: Number of recipes requested per page (clamped to ``10..100``).
+        max_pages: Upper bound on pages fetched (clamped to ``>= 1``).
+        timeout: Per-page HTTP request timeout in seconds.
+
+    Returns:
+        Four-tuple ``(ok, raw_items, total, error)`` where ``total`` is at least
+        ``len(raw_items)`` and ``error`` is ``""`` on success.
+    """
     eff_per = min(100, max(10, int(per_page or 100)))
     all_items: list[dict[str, Any]] = []
     # Deduplicate by id/slug across pages in case recipes are inserted/renamed mid-sweep.
@@ -1136,6 +1506,7 @@ async def async_list_all_recipes_raw(
                 seen_ids.add(key)
             all_items.append(item)
 
+        # Stop once Mealie returns a short page or we have collected the reported total.
         if len(page_items) < eff_per or (total > 0 and len(all_items) >= total):
             break
 
@@ -1143,7 +1514,16 @@ async def async_list_all_recipes_raw(
 
 
 async def async_delete_recipe(hass: HomeAssistant, slug_or_id: str) -> tuple[bool, str]:
-    """Delete a recipe from Mealie v3 by slug or ID."""
+    """Delete a recipe from Mealie v3 by slug or UUID.
+
+    Args:
+        hass: Active Home Assistant instance.
+        slug_or_id: Recipe slug or UUID to delete.
+
+    Returns:
+        Two-tuple ``(True, "")`` on success, or ``(False, error_str)`` when
+        ``slug_or_id`` is empty or the DELETE request fails.
+    """
     clean = str(slug_or_id or "").strip()
     if not clean:
         return False, "slug is required"
@@ -1164,7 +1544,17 @@ async def _async_fetch_text_url(
     *,
     timeout: float = 20.0,
 ) -> tuple[bool, str, str]:
-    """Fetch raw XML/HTML text from an external recipe site for sitemap discovery."""
+    """Fetch raw XML or HTML text from an external website for sitemap discovery.
+
+    Args:
+        hass: Active Home Assistant instance.
+        url: External ``http(s)`` sitemap or webpage URL.
+        timeout: HTTP GET timeout in seconds.
+
+    Returns:
+        Three-tuple ``(ok, body_text, error)`` where ``body_text`` is empty on
+        non-2xx HTTP status, timeout, or connection error.
+    """
     headers = {
         "User-Agent": "Mozilla/5.0 (compatible; HomeHubRecipeImporter/1.0)",
         "Accept": "application/xml, text/xml, text/html, */*;q=0.8",
@@ -1192,11 +1582,22 @@ async def async_fetch_sitemap_recipe_urls(
     *,
     timeout: float = 20.0,
 ) -> tuple[bool, list[str], str, str]:
-    """Discover all recipe URLs from a site or XML sitemap URL.
+    """Discover recipe page URLs from a website root or XML sitemap/sitemap index.
 
-    Accepts either a direct recipe sitemap URL (e.g. ``https://downshiftology.com/recipes-sitemap.xml``),
-    a ``sitemap_index.xml``, or a root website URL (``https://downshiftology.com/``).
-    Returns ``(ok, recipe_urls, resolved_sitemap_url, error)``.
+    Accepts a direct ``.xml`` recipe sitemap URL, a ``sitemap_index.xml``, or a
+    root site URL (probing ``/recipes-sitemap.xml``, ``/sitemap_index.xml``, and
+    ``/sitemap.xml`` in order). When an index is encountered, fetches up to 6
+    recipe-matching child sitemaps and deduplicates URLs via ``normalize_source_url``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        site_or_sitemap_url: Root domain/URL or direct XML sitemap URL (``https://``
+            is prepended automatically if no scheme is given).
+        timeout: Per-request HTTP timeout in seconds.
+
+    Returns:
+        Four-tuple ``(ok, recipe_urls, resolved_sitemap_url, error)`` where
+        ``error`` is ``""`` on success.
     """
     raw = str(site_or_sitemap_url or "").strip()
     if not raw:
@@ -1204,6 +1605,7 @@ async def async_fetch_sitemap_recipe_urls(
     if not raw.startswith(("http://", "https://")):
         raw = f"https://{raw}"
 
+    # Use the explicit XML URL when given; otherwise probe common WordPress/generic sitemap paths.
     candidates: list[str] = []
     if raw.lower().endswith(".xml"):
         candidates.append(raw)
@@ -1223,8 +1625,10 @@ async def async_fetch_sitemap_recipe_urls(
             last_err = err or last_err
             continue
         kind, urls = parse_sitemap_xml(xml_text)
+        # Direct urlset sitemap: return discovered recipe URLs immediately.
         if kind == "urlset" and urls:
             return True, urls, cand, ""
+        # Sitemap index: pick recipe-focused child sitemaps and merge deduplicated URLs.
         if kind == "index" and urls:
             # Cap child sitemap fetches to 6 to keep bulk discovery latency bounded on large blogs.
             child_maps = choose_recipe_child_sitemaps(urls)[:6]

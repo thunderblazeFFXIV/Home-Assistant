@@ -10,7 +10,7 @@
  */
 (() => {
   // === Constants & Scanner / Severity Metadata ===
-  const SECURITY_HUB_VER = 21;
+  const SECURITY_HUB_VER = 23;
   const TOOL_META = {
     gitleaks: { label: 'Gitleaks', icon: '🔑', desc: 'Secrets & credentials' },
     semgrep: { label: 'Semgrep', icon: '🔎', desc: 'Static code security (SAST)' },
@@ -312,7 +312,7 @@
       return ['queued', 'running', 'pending', 'in_progress'].includes(String(st || '').toLowerCase());
     }
 
-    // Lazily initializes and returns the per-target enabled scanner Set (Vacuum for OpenAPI, Gitleaks+Semgrep for code).
+    // Lazily initializes and returns the per-target enabled scanner Set (Gitleaks and Semgrep for code, Vacuum for OpenAPI specs).
     _getToolsForTarget(target) {
       if (!target || !target.id) return new Set(['gitleaks', 'semgrep']);
       if (!this._targetTools[target.id]) {
@@ -1535,6 +1535,9 @@
       if (!window.HubModal) return;
       const scanner = (this._data && this._data.scanner) || {};
       const sonar = (this._sonarData && this._sonarData.server) || (this._data && this._data.sonarqube) || {};
+      const sonarRunner = (this._data && this._data.sonarqube && this._data.sonarqube.runner)
+        || (this._sonarData && this._sonarData.runner)
+        || {};
       const portal = window.HubModal.getPortal('sec-config', {
         title: '⚙️ Security & SonarQube Config',
         subtitle: 'Proxmox LXC 105 & SonarQube Community Build',
@@ -1579,7 +1582,7 @@
           </div>
           <div class="sc-field">
             <label class="sc-label">SonarQube Scanner Runner URL (<code>SONARQUBE_RUNNER_URL</code>)</label>
-            <input class="sc-input" id="sc-sq-runner-in" type="url" value="${this._esc((sonar.runner && sonar.runner.url) || '')}" placeholder="Configured in /config/.env (SONARQUBE_RUNNER_URL)" />
+            <input class="sc-input" id="sc-sq-runner-in" type="url" value="${this._esc(sonarRunner.url || '')}" placeholder="Configured in /config/.env (SONARQUBE_RUNNER_URL)" />
           </div>
           <div class="sc-field">
             <label class="sc-label">SonarQube Token (<code>sonarqube_api_key</code>) — ${sonar.api_key_configured ? '✅ Configured' : '⚠️ Not Set'}</label>
@@ -1618,9 +1621,11 @@
           }
           const sc = res.scanner || {};
           const sq = res.sonarqube || {};
+          const sqr = sq.runner || {};
           const scMsg = sc.online ? `Sec-Scanner: ✅ Online` : `Sec-Scanner: ❌ Offline`;
           const sqMsg = sq.online ? `SonarQube: ✅ UP${sq.version ? ' v' + sq.version : ''}` : `SonarQube: ❌ Offline`;
-          statusEl.textContent = `${scMsg} · ${sqMsg}`;
+          const srMsg = sqr.online ? `Runner: ✅ Ready` : `Runner: ❌ Offline`;
+          statusEl.textContent = `${scMsg} · ${sqMsg} · ${srMsg}`;
           statusEl.className = (sc.online || sq.online) ? 'sc-status show ok' : 'sc-status show err';
           this._toast('✅ Security configuration saved', 'success');
           await Promise.all([this._fetchStatus(false), this._fetchSonarStatus(false)]);
@@ -2632,6 +2637,14 @@
             border-radius: 8px;
             padding: 5px 9px;
           }
+          .runner-warn-hint {
+            font-size: 11.5px;
+            color: #fde68a;
+            background: rgba(245, 158, 11, 0.12);
+            border: 1px solid rgba(251, 191, 36, 0.34);
+            border-radius: 8px;
+            padding: 5px 9px;
+          }
 
           /* Responsive Mobile (<= 680px) */
           @media (max-width: 1080px) {
@@ -2686,14 +2699,17 @@
       const selected = this._getToolsForTarget(target);
       const isBusy = this._busyTargetId === target.id;
       const scannerReady = Boolean(this._data && this._data.scanner && this._data.scanner.online && this._data.scanner.api_key_configured);
-      const sonarRunnerReady = Boolean(
-        (this._data && this._data.sonarqube && this._data.sonarqube.runner && this._data.sonarqube.runner.online)
-        || (this._sonarData && this._sonarData.runner && this._sonarData.runner.online)
-      );
+      const sonarRunner = (this._data && this._data.sonarqube && this._data.sonarqube.runner)
+        || (this._sonarData && this._sonarData.runner)
+        || {};
+      const sonarRunnerReady = Boolean(sonarRunner.online);
       const isCodeTarget = target.kind !== 'openapi_url';
       const hasSecSelected = Array.from(selected).some((t) => t !== 'sonarqube');
       const hasSonarSelected = selected.has('sonarqube');
       const canRun = (hasSecSelected && scannerReady) || (hasSonarSelected && sonarRunnerReady);
+      const runnerOfflineNote = hasSonarSelected && !sonarRunnerReady
+        ? (sonarRunner.error || 'SonarQube runner offline — check SONARQUBE_RUNNER_URL in ⚙️ Config')
+        : '';
       const last = target.last_scan;
 
       const toolKeys = isCodeTarget ? Object.keys(ALL_TOOL_META) : Object.keys(TOOL_META);
@@ -2733,11 +2749,12 @@
             ${!target.builtin ? `<button type="button" class="btn sm danger" data-del-target="${this._esc(target.id)}" data-del-name="${this._esc(target.name)}" title="Remove custom target">✕</button>` : ''}
           </div>
           <div class="tool-row">${toolsHtml}</div>
+          ${runnerOfflineNote ? `<div class="runner-warn-hint">⚠️ SonarQube runner offline: ${this._esc(runnerOfflineNote)}</div>` : ''}
           ${preSonarTests ? `<div class="test-pre-hint">🧪 Auto-runs unit tests & attaches <code>coverage.xml</code> prior to SonarQube</div>` : ''}
           <div>${lastHtml}</div>
           <div class="card-foot">
             ${last && last.job_id ? `<button type="button" class="btn sm" data-open-report="${this._esc(last.job_id)}">📊 Report</button>` : `<span></span>`}
-            <button type="button" class="btn sm primary" data-run-target="${this._esc(target.id)}" ${(!canRun || Boolean(this._busyTargetId)) ? 'disabled' : ''}>
+            <button type="button" class="btn sm primary" data-run-target="${this._esc(target.id)}" ${(!canRun || Boolean(this._busyTargetId)) ? 'disabled' : ''} title="${this._esc(!canRun && runnerOfflineNote ? runnerOfflineNote : '')}">
               ${isBusy ? (preSonarTests ? '⏳ Running tests…' : '⏳ Packaging…') : '▶ Scan Now'}
             </button>
           </div>
@@ -2750,13 +2767,16 @@
       const haTargets = targets.filter((t) => t.kind !== 'openapi_url');
       const otherTargets = targets.filter((t) => t.kind === 'openapi_url');
       const scannerReady = Boolean(this._data && this._data.scanner && this._data.scanner.online && this._data.scanner.api_key_configured);
-      const sonarRunnerReady = Boolean(
-        (this._data && this._data.sonarqube && this._data.sonarqube.runner && this._data.sonarqube.runner.online)
-        || (this._sonarData && this._sonarData.runner && this._sonarData.runner.online)
-      );
+      const sonarRunner = (this._data && this._data.sonarqube && this._data.sonarqube.runner)
+        || (this._sonarData && this._sonarData.runner)
+        || {};
+      const sonarRunnerReady = Boolean(sonarRunner.online);
       const uploadHasSec = Array.from(this._uploadTools).some((t) => t !== 'sonarqube');
       const uploadHasSonar = this._uploadTools.has('sonarqube');
       const canUploadScan = (uploadHasSec && scannerReady) || (uploadHasSonar && sonarRunnerReady);
+      const uploadRunnerNote = uploadHasSonar && !sonarRunnerReady
+        ? (sonarRunner.error || 'SonarQube runner offline — check SONARQUBE_RUNNER_URL in ⚙️ Config')
+        : '';
 
       const uploadToolsHtml = Object.keys(ALL_TOOL_META).map((tKey) => {
         const tm = ALL_TOOL_META[tKey];
@@ -2800,6 +2820,7 @@
             <div class="upload-controls">
               <input type="text" class="text-in" id="sec-upload-name" value="${this._esc(this._uploadTargetName)}" placeholder="Target name (e.g., my-app-api)" />
               <div class="tool-row">${uploadToolsHtml}</div>
+              ${uploadRunnerNote ? `<div class="runner-warn-hint">⚠️ SonarQube runner offline: ${this._esc(uploadRunnerNote)}</div>` : ''}
               <div style="display:flex;justify-content:flex-end;gap:8px;">
                 ${this._uploadFile ? `<button type="button" class="btn sm" data-action="clear-upload">Clear</button>` : ''}
                 <button type="button" class="btn primary" data-action="submit-upload" ${(!canUploadScan || !this._uploadFile || this._uploadBusy) ? 'disabled' : ''}>

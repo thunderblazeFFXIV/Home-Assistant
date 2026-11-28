@@ -74,7 +74,26 @@ async def async_get_school_day_status(
     ny_now: datetime.datetime | None = None,
     force_refresh: bool = False,
 ) -> dict[str, Any]:
-    """Check HA School calendar (plus Family calendar snow-day/closure overrides) to detect no-school days & compute the next school day."""
+    """Determine whether today is an active school day and compute the next school day.
+
+    Queries the configured HA school calendar and primary household calendar
+    over a 14-day lookahead window via ``calendar.get_events``, supplements with
+    any active live calendar entity state, delegates classification to
+    ``classify_school_calendar_window``, and caches the result for 5 minutes per
+    calendar date under ``hass.data[DOMAIN]["school_calendar_cache"]``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        ny_now: Optional timezone-aware ``datetime`` override for evaluation.
+        force_refresh: When ``True``, bypass the 5-minute per-day cache.
+
+    Returns:
+        Copy of the classified school-day dictionary containing keys such as
+        ``is_school_day``, ``is_weekend``, ``is_calendar_no_school``,
+        ``no_school_reason``, ``no_school_source``, ``special_schedule``,
+        ``next_school_date_iso``, ``next_school_day_short``,
+        ``next_school_day_label``, and ``next_school_day_full``.
+    """
     ny_tz = get_local_tz(hass)
     now_dt = ny_now if ny_now is not None else datetime.datetime.now(ny_tz)
     today_date = now_dt.date()
@@ -92,6 +111,7 @@ async def async_get_school_day_status(
     ):
         return dict(cache["result"])
 
+    # Resolve configured school and primary calendars from the household profile
     cal_events_by_id: dict[str, list[dict[str, Any]]] = {}
     hh_prof = profile_config.get_household_profile()
     school_cal = hh_prof.get("school_calendar_entity") or "calendar.school"
@@ -104,6 +124,7 @@ async def async_get_school_day_status(
     ]
 
     if check_cal_ids:
+        # Query a 14-day window to cover multi-day breaks and find the next active school day
         win_start = now_dt.replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
         win_end = (
             (now_dt + datetime.timedelta(days=14))
@@ -169,13 +190,35 @@ async def async_get_school_day_status(
 
 
 def _read_myride_store_auth(store_path: str) -> dict[str, Any]:
-    """Synchronously load the school_bus_hub.json store containing My Ride auth tokens and runs."""
+    """Synchronously load the ``school_bus_hub.json`` runtime store from disk.
+
+    Intended to be invoked via ``hass.async_add_executor_job`` from async loops.
+
+    Args:
+        store_path: Absolute path to ``.storage/home_hub.school_bus_hub.json``.
+
+    Returns:
+        Parsed store dictionary, or an empty ``dict`` if missing or invalid.
+    """
     d = load_storage_json_sync(store_path, dict)
     return d if isinstance(d, dict) else {}
 
 
 def _save_myride_store_tokens(store_path: str, access_tok: str, id_tok: str, exp_ts: int) -> None:
-    """Persist refreshed Cognito access/ID tokens and expiry timestamp to school_bus_hub.json."""
+    """Persist refreshed Cognito tokens and expiry timestamp atomically to ``school_bus_hub.json``.
+
+    Updates ``myride.access_token``, optional ``myride.id_token``,
+    ``myride.token_expires_at``, and sets ``myride.cloud_authenticated = True``.
+
+    Args:
+        store_path: Absolute path to ``.storage/home_hub.school_bus_hub.json``.
+        access_tok: Fresh Cognito JWT access token.
+        id_tok: Fresh Cognito JWT ID token (ignored when empty).
+        exp_ts: Unix epoch timestamp when ``access_tok`` expires.
+
+    Returns:
+        None.
+    """
     try:
         d = _read_myride_store_auth(store_path)
         if not isinstance(d, dict):
@@ -193,7 +236,17 @@ def _save_myride_store_tokens(store_path: str, access_tok: str, id_tok: str, exp
 
 
 def _read_last_broadcast_date(store_path: str) -> str:
-    """Read the ISO date of the most recent morning bus TTS broadcast to avoid repeat firing across reloads."""
+    """Read the ISO date of the most recent morning bus TTS announcement from disk.
+
+    Used by the morning bus announcer to prevent duplicate announcements across
+    hot-reloads or HA restarts on the same day.
+
+    Args:
+        store_path: Absolute path to ``.storage/home_hub.school_bus_hub.json``.
+
+    Returns:
+        ``YYYY-MM-DD`` date string, or ``""`` if never recorded.
+    """
     d = load_storage_json_sync(store_path, dict)
     if isinstance(d, dict):
         return str((d.get("bus_state") or {}).get("last_am_3min_broadcast_date") or "")
@@ -201,7 +254,15 @@ def _read_last_broadcast_date(store_path: str) -> str:
 
 
 def _write_last_broadcast_date(store_path: str, iso_date: str) -> None:
-    """Persist today's ISO date when the morning bus departure announcement is sent."""
+    """Atomically record today's ISO date and timestamp when the morning bus announcement fires.
+
+    Args:
+        store_path: Absolute path to ``.storage/home_hub.school_bus_hub.json``.
+        iso_date: Current local calendar date in ``YYYY-MM-DD`` format.
+
+    Returns:
+        None.
+    """
     try:
         data = load_storage_json_sync(store_path, dict)
         if not isinstance(data, dict):
@@ -219,7 +280,19 @@ def _write_last_broadcast_date(store_path: str, iso_date: str) -> None:
 
 
 def _ensure_myride_signalr(hass: HomeAssistant) -> None:
-    """Persistent SignalR WebSocket engine for Tyler My Ride K-12 livevehiclehub (NewLocation & NewETA)."""
+    """Ensure the persistent My Ride K-12 SignalR ``livevehiclehub`` background task is running.
+
+    Version-gated by ``SIGNALR_VER`` so hot-reloads replace older loop tasks
+    and clear stale ETA entries. Populates shared domain state dictionaries
+    (``myride_live_buses``, ``myride_live_etas``, ``myride_completed_stops``,
+    ``myride_signalr_state``) used by ``handle_school_hub``.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
     SIGNALR_VER = 3
     old_task = domain_data.get("myride_signalr_task")
@@ -242,6 +315,15 @@ def _ensure_myride_signalr(hass: HomeAssistant) -> None:
     sr_state.setdefault("last_error", "")
 
     async def _signalr_loop() -> None:
+        """Manage the SignalR lifecycle across daily resets, off-hours sleep, auth refresh, and reconnect backoff.
+
+        Stays dormant outside Mon–Fri bus operating hours (6:55 AM–4:35 PM) and
+        on calendar no-school days unless explicitly woken via
+        ``myride_signalr_force_until``.
+
+        Returns:
+            None (runs indefinitely until cancelled).
+        """
         import datetime
         from urllib.parse import quote
         from zoneinfo import ZoneInfo
@@ -254,6 +336,7 @@ def _ensure_myride_signalr(hass: HomeAssistant) -> None:
             try:
                 ny_now = datetime.datetime.now(ny_tz)
                 today_iso = ny_now.strftime("%Y-%m-%d")
+                # Clear prior day's cached telemetry on midnight rollover
                 if last_date_iso and last_date_iso != today_iso:
                     live_buses.clear()
                     live_etas.clear()
@@ -278,6 +361,7 @@ def _ensure_myride_signalr(hass: HomeAssistant) -> None:
                     await asyncio.sleep(60.0)
                     continue
 
+                # Load latest tenant ID, Cognito tokens, and scheduled runs snapshot from storage
                 store_d = await hass.async_add_executor_job(_read_myride_store_auth, store_path)
                 mr = store_d.get("myride") if isinstance(store_d, dict) else {}
                 if not isinstance(mr, dict):
@@ -297,6 +381,16 @@ def _ensure_myride_signalr(hass: HomeAssistant) -> None:
 
                 async with _pooled_session(hass) as session:
                     async def _persist_refreshed(new_at: str, new_id: str, new_exp: int) -> None:
+                        """Persist freshly minted Cognito tokens to disk via the HA executor.
+
+                        Args:
+                            new_at: Refreshed Cognito access token.
+                            new_id: Refreshed Cognito ID token.
+                            new_exp: Token expiration Unix timestamp.
+
+                        Returns:
+                            None.
+                        """
                         await hass.async_add_executor_job(_save_myride_store_tokens, store_path, new_at, new_id, new_exp)
 
                     # Refresh Cognito access token before expiry
@@ -326,6 +420,15 @@ def _ensure_myride_signalr(hass: HomeAssistant) -> None:
                     sr_state["mode"] = "connecting"
 
                     def _should_disconnect() -> bool:
+                        """Evaluate whether the active SignalR WebSocket should close cleanly.
+
+                        Triggers disconnect when exiting school/bus hours (if
+                        not forced open) or within 3 minutes of Cognito token
+                        expiration so the outer loop negotiates fresh auth.
+
+                        Returns:
+                            ``True`` to close the stream; ``False`` to keep streaming.
+                        """
                         now_ny_chk = datetime.datetime.now(ny_tz)
                         m_chk = now_ny_chk.hour * 60 + now_ny_chk.minute
                         cal_cache = domain_data.get("school_calendar_cache")
@@ -343,6 +446,11 @@ def _ensure_myride_signalr(hass: HomeAssistant) -> None:
                         return time.time() > exp_ts - 180
 
                     def _on_connected() -> None:
+                        """Mark SignalR state as streaming and reset reconnect backoff on handshake success.
+
+                        Returns:
+                            None.
+                        """
                         nonlocal backoff
                         sr_state["connected"] = True
                         sr_state["mode"] = "streaming"
@@ -352,9 +460,26 @@ def _ensure_myride_signalr(hass: HomeAssistant) -> None:
                         _LOGGER.info("Connected to My Ride K-12 SignalR livevehiclehub")
 
                     def _on_msg_ts(ts_val: int) -> None:
+                        """Record the Unix timestamp of the most recent inbound SignalR frame.
+
+                        Args:
+                            ts_val: Epoch timestamp in seconds.
+
+                        Returns:
+                            None.
+                        """
                         sr_state["last_msg_at"] = ts_val
 
                     def _on_location(rec: dict[str, Any]) -> None:
+                        """Ingest a ``NewLocation`` GPS frame and mark any matched bus stop visited within 150 m.
+
+                        Args:
+                            rec: Normalized vehicle telemetry record containing
+                                ``vehicle_id``, ``latitude``, ``longitude``, and ``date_iso``.
+
+                        Returns:
+                            None.
+                        """
                         veh_id = str(rec["vehicle_id"])
                         lat_f = float(rec["latitude"])
                         lon_f = float(rec["longitude"])
@@ -382,6 +507,14 @@ def _ensure_myride_signalr(hass: HomeAssistant) -> None:
                                     completed_stops.setdefault(c_key, set()).add(st_id_v)
 
                     def _on_eta(eta_rec: dict[str, Any]) -> None:
+                        """Ingest a ``NewETA`` frame keyed by ``<run_id>_<stop_id>``.
+
+                        Args:
+                            eta_rec: Normalized ETA payload containing ``run_id`` and ``stop_id``.
+
+                        Returns:
+                            None.
+                        """
                         live_etas[f"{eta_rec['run_id']}_{eta_rec['stop_id']}"] = eta_rec
                         sr_state["eta_count"] = int(sr_state.get("eta_count", 0)) + 1
                         sr_state["last_eta_sample"] = eta_rec
@@ -409,6 +542,7 @@ def _ensure_myride_signalr(hass: HomeAssistant) -> None:
                 sr_state["last_error"] = str(sr_err)
                 _LOGGER.debug("My Ride K-12 SignalR reconnect after error: %s", sr_err)
 
+            # Exponential reconnect delay capped at 60s
             try:
                 await asyncio.sleep(backoff)
             except asyncio.CancelledError:
@@ -422,7 +556,19 @@ def _ensure_myride_signalr(hass: HomeAssistant) -> None:
 
 
 def _ensure_school_bus_announcer(hass: HomeAssistant) -> None:
-    """Background Mon-Fri morning watcher that broadcasts on media_player.downstairs when bus is <= 2 min away."""
+    """Ensure the weekday morning school bus TTS announcer background task is running.
+
+    Version-gated by ``ANNOUNCER_VER`` so hot-reloads replace any prior task.
+    Polls live bus status between 7:30 AM and 8:15 AM on active school days and
+    broadcasts a one-time departure reminder on ``media_player.downstairs`` when
+    the AM pickup bus is within 2 minutes of the stop.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
     ANNOUNCER_VER = 5
     old_task = domain_data.get("school_bus_announcer_task")
@@ -434,6 +580,16 @@ def _ensure_school_bus_announcer(hass: HomeAssistant) -> None:
     store_path = hub_storage_path(hass, "school_bus_hub.json")
 
     async def _announcer_loop() -> None:
+        """Continuously watch morning bus proximity and trigger a once-per-day TTS departure broadcast.
+
+        Uses adaptive sleep intervals (60s off-window, 120s on no-school days,
+        20s during the 7:30–8:15 AM window, and 10s when <=5 minutes away) and
+        persists the broadcast date before calling TTS so reloads cannot
+        double-fire the announcement.
+
+        Returns:
+            None (runs indefinitely until cancelled).
+        """
         import datetime
         from zoneinfo import ZoneInfo
 
@@ -452,6 +608,7 @@ def _ensure_school_bus_announcer(hass: HomeAssistant) -> None:
                         sleep_sec = 120.0
                     else:
                         sleep_sec = 20.0
+                        # Cross-check disk state so an HA restart/reload today will not repeat the TTS
                         last_sent = str(domain_data.get("school_bus_broadcast_date") or "")
                         if last_sent != today_iso:
                             persisted = await hass.async_add_executor_job(_read_last_broadcast_date, store_path)
@@ -459,6 +616,7 @@ def _ensure_school_bus_announcer(hass: HomeAssistant) -> None:
                                 domain_data["school_bus_broadcast_date"] = today_iso
                                 last_sent = today_iso
                         if last_sent != today_iso:
+                            # Reuse the canonical school_hub status pipeline via local loopback
                             async with _pooled_session(hass) as session:
                                 async with session.get(
                                     "http://127.0.0.1:8123/api/home_hub/status?action=school_hub&cmd=status&live=1",
@@ -514,10 +672,30 @@ def _ensure_school_bus_announcer(hass: HomeAssistant) -> None:
 
 
 async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Handle action=school_hub commands (status, signalr_status, broadcast, myride_sync, run selection, config, webhook)."""
+    """Handle ``action=school_hub`` HTTP commands for bus tracking, My Ride sync, and weather.
+
+    Ensures the School Hub dashboard and SignalR background engine are active,
+    dispatches lightweight diagnostic commands (``signalr_status``,
+    ``broadcast_status``, ``test_broadcast``) or mutating commands
+    (``select_run``, ``set_progress``, ``webhook_eta``, ``save_config``,
+    ``myride_sync``), and computes the full live bus tracker payload (calendar
+    no-school status, SignalR GPS/ETA fusion, route polyline projection, OSRM
+    fallback routing, checkpoints, unified weather, and adaptive refresh rate).
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp request with query parameter ``cmd`` (default
+            ``"status"``) and command-specific parameters.
+
+    Returns:
+        JSON ``web.Response`` containing ``ok``, ``action_result``,
+        ``server_time``, ``schools_catalog``, ``config``, ``myride``,
+        ``bus_tracker``, and ``weather`` (or command-specific diagnostic payload).
+    """
     await _ensure_school_dashboard(hass)
     _ensure_myride_signalr(hass)
     cmd = request.query.get("cmd", "status").strip().lower()
+    # Lightweight diagnostic and test endpoints that bypass full bus-tracker computation
     if cmd == "signalr_status":
         d_data = hass.data.get(DOMAIN, {})
         if request.query.get("wake") == "1":
@@ -565,6 +743,12 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
     sch_prof = profile_config.get_school_profile()
 
     def _default_school_store() -> dict[str, Any]:
+        """Construct the initial ``school_bus_hub.json`` schema seeded from profile and env defaults.
+
+        Returns:
+            Dictionary with ``config``, ``myride``, ``bus_state``,
+            ``route_cache``, and ``weather_cache`` sections.
+        """
         sch_id = sch_prof.get("school_id") or "local_school"
         sch_name = sch_prof.get("school_name") or "Local School"
         sch_dist = sch_prof.get("district") or ""
@@ -616,6 +800,11 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
         }
 
     def _load_school_store() -> dict[str, Any]:
+        """Synchronously load ``school_bus_hub.json`` or initialize and persist defaults if absent.
+
+        Returns:
+            Loaded or newly initialized school hub store dictionary.
+        """
         loaded = load_storage_json_sync(school_store_path, lambda: None)
         if isinstance(loaded, dict) and "config" in loaded:
             return loaded
@@ -624,6 +813,14 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
         return d
 
     def _save_school_store(data: dict[str, Any]) -> None:
+        """Synchronously persist the mutated school hub store via atomic replacement.
+
+        Args:
+            data: Full ``school_bus_hub.json`` dictionary to write.
+
+        Returns:
+            None.
+        """
         save_storage_json_sync(school_store_path, data)
 
     s_store = await hass.async_add_executor_job(_load_school_store)
@@ -646,7 +843,20 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
         store_dirty = True
 
     async def _poll_myride_cloud_api() -> dict[str, Any]:
-        """Directly poll Tyler Technologies My Ride K-12 Cloud API from the Home Assistant server (no iPhone needed)."""
+        """Poll Tyler My Ride K-12 Cloud REST API directly from Home Assistant to sync schedules and runs.
+
+        Bootstraps credentials from ``/config/secrets.yaml`` if no tokens are
+        cached yet, refreshes expiring Cognito tokens, discovers the district
+        tenant GUID via ``/api/user``, refreshes student/run schedules via
+        ``/api/student``, and queries ``/api/bus`` as a silent telemetry
+        fallback only when SignalR is disconnected. Mutates the outer ``myride``
+        dict and flags ``store_dirty`` on changes.
+
+        Returns:
+            Summary dictionary with ``ok``, ``students_count``, ``runs_count``,
+            ``live_bus``, ``signalr_connected``, and ``tenant_id`` (or
+            ``{"ok": False, "reason": "no_token"}`` if unauthenticated).
+        """
         nonlocal store_dirty
         access_tok = str(myride.get("access_token") or "")
         id_tok = str(myride.get("id_token") or "")
@@ -759,6 +969,7 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
                 "tenant_id": tenant_id,
             }
 
+    # Mutating School Hub commands: manual run preview, simulation progress, webhook ETA, config, Cognito sync
     if cmd == "select_run":
         sel_id = request.query.get("run_id", "auto").strip()
         b_state["selected_run_id"] = sel_id
@@ -881,6 +1092,7 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
         auth_ok = True
         cloud_poll_info: dict[str, Any] = {}
 
+        # Complete pending 2FA/SMS challenge when mfa_code is submitted
         if mfa_arg and myride.get("mfa_session"):
             try:
                 async with _pooled_session(hass) as session:
@@ -944,6 +1156,7 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
                 auth_ok = False
                 auth_note = f"Cognito connection error: {cog_err}"
 
+        # Immediately sync tenant, students, and bus routes whenever valid auth tokens exist
         if myride.get("access_token") or myride.get("refresh_token"):
             cloud_poll_info = await _poll_myride_cloud_api()
             myride["last_cloud_poll_at"] = int(time.time())
@@ -1033,13 +1246,27 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
     pm_runs = [r for r in all_runs if isinstance(r, dict) and r.get("direction") == "pm"]
 
     def _match_run_for_day(runs_pool: list[dict[str, Any]], iso_d: str, w_abbr: str) -> dict[str, Any] | None:
+        """Select the best-matching AM or PM bus run for a target calendar date and weekday.
+
+        Matches in priority order: (1) both weekday token and ``running_days``
+        ISO date, (2) weekday token alone (for split-week bus assignments),
+        (3) ``running_days`` ISO date alone, or (4) first run in ``runs_pool``.
+
+        Args:
+            runs_pool: List of normalized AM or PM run dictionaries.
+            iso_d: Target date in ``YYYY-MM-DD`` format.
+            w_abbr: Three-letter weekday abbreviation (e.g. ``"Mon"``).
+
+        Returns:
+            Matching run dictionary, or ``None`` if ``runs_pool`` is empty.
+        """
         # 1. Exact match on both today's day of the week AND My Ride K-12 running_days ISO date
         for r in runs_pool:
             d_tokens = [x.strip() for x in str(r.get("days") or "").split(",") if x.strip()]
             r_days_iso = r.get("running_days") or []
             if w_abbr in d_tokens and iso_d in r_days_iso:
                 return r
-        # 2. Exact match on today's day of the week (e.g. 'Thu' -> Mon,Tue,Thu,Fri Bus 288; 'Wed' -> Wed Bus 241)
+        # 2. Exact match on today's day of the week (e.g. 'Thu' vs 'Wed' split-week bus assignments)
         for r in runs_pool:
             d_tokens = [x.strip() for x in str(r.get("days") or "").split(",") if x.strip()]
             if w_abbr in d_tokens:
@@ -1169,6 +1396,14 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
 
     # Helper: format minutes-of-day (e.g. 481) into '8:01 AM'
     def _mins_to_clock(total_m: int) -> str:
+        """Format minutes since midnight into a 12-hour clock label (e.g. ``"8:01 AM"``).
+
+        Args:
+            total_m: Total minutes from midnight (wraps modulo 24 hours).
+
+        Returns:
+            Formatted 12-hour time string with ``AM`` or ``PM`` suffix.
+        """
         hh_r = (int(total_m) // 60) % 24
         mm_r = int(total_m) % 60
         ampm = "PM" if hh_r >= 12 else "AM"
@@ -1194,6 +1429,16 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
     d_stop_id_act = int(active_run.get("dropoff_stop_id") or (active_run.get("school_stop_id") if active_dir == "am" else active_run.get("stop_id") or 0) or 0)
 
     def _get_fresh_eta(run_id_v: int, stop_id_v: int) -> dict[str, Any] | None:
+        """Return a today-dated SignalR ``NewETA`` record if received within the last 30 minutes.
+
+        Args:
+            run_id_v: Numeric My Ride run ID.
+            stop_id_v: Numeric My Ride stop ID.
+
+        Returns:
+            Matching ETA dictionary from ``sr_live_etas``, or ``None`` if
+            missing, stale (>1800s), from a different day, or inactive run.
+        """
         if not run_id_v or not stop_id_v or not is_active_today_run:
             return None
         rec = sr_live_etas.get(f"{run_id_v}_{stop_id_v}")
@@ -1527,6 +1772,7 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
         if off_route_mi <= 0.35:
             route_rem_mi = round(dist_remain + off_route_mi, 2)
         elif gps_dist_mi is not None:
+            # Inflate straight-line haversine by 1.25x road factor when bus detours far off the polyline
             route_rem_mi = round(gps_dist_mi * 1.25, 2)
         # Lookup exact street name at best_i from street_spans
         if street_spans:
@@ -1538,6 +1784,7 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
             if projected_street and off_route_mi > 0.25:
                 projected_street = f"Near {projected_street}"
     else:
+        # Without live GPS, interpolate bus coordinates linearly along the active route polyline
         pt_idx = min(total_pts - 1, max(0, int(round((prog_pct / 100.0) * max(1, total_pts - 1)))))
         route_nearest_idx = pt_idx
         bus_lat, bus_lon = geom_pts[pt_idx][0], geom_pts[pt_idx][1]
@@ -1547,7 +1794,7 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
     b_state["status_code"] = status_code
     b_state["speed_mph"] = speed_mph
 
-    # Build dynamic route checkpoints along the active My Ride K-12 route
+    # Build dynamic route checkpoints along the active My Ride K-12 route (0%, 25%, 50%, 75%, 100%)
     if use_approach_leg:
         origin_label = bus_lot_lbl
         origin_short = "Bus Lot"
@@ -1564,6 +1811,7 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
         destination_label = f"{active_stop_short} ({active_run.get('dropoff_time')} Drop-Off)"
         destination_short = active_stop_short
 
+    # Sample three representative intermediate street names for the 25%, 50%, and 75% progress markers
     mid_streets = [s for s in streets_list if s.lower() not in (f"{school_short.lower()} bus loop", "bus lot", "bus garage driveway", active_stop_short.lower())]
     if len(mid_streets) >= 3:
         m1 = mid_streets[max(0, int(len(mid_streets) * 0.2))]
@@ -1711,6 +1959,7 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
             else f"{active_stop_short} ({sched_dropoff_time} Drop-Off)"
         )
 
+    # Resolve display street name (priority: SignalR address -> projected street span -> status fallback)
     st_idx = min(len(streets_list) - 1, max(0, int(round((prog_pct / 100.0) * (len(streets_list) - 1)))))
     if has_live_gps and live_bus_addr:
         current_street = live_bus_addr
@@ -1742,6 +1991,7 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
     pm_pick_lbl = today_pm_run.get("pickup_time", "2:50 PM")
     pm_drop_lbl = est_dropoff_time if (active_dir == "pm" and dropoff_differs) else today_pm_run.get("dropoff_time", "3:15 PM")
 
+    # Compose user-facing hero badge, status line, and ETA display copy per status_code
     src_prefix = "🟢 LIVE GPS" if has_live_gps else ("📡 LIVE ETA" if tracking_source == "live_eta" else "⏱️ SCHEDULE EST.")
     delay_tag = (
         f" · DELAYED +{primary_delay_min}M" if primary_delay_min >= 1
@@ -1859,7 +2109,7 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
         sched_act = sched_pickup_time if use_approach_leg else sched_dropoff_time
         hero_eta_sub = f"Est. {eta_clock} (was {sched_act})" if diff_act else f"Est. {active_stop_short} {eta_clock}"
 
-    # Fetch Today's Unified Weather Forecast (NWS + Open-Meteo + HA fallback)
+    # Fetch Today's Unified Weather Forecast (NWS + Open-Meteo + HA fallback) and refresh 10-min disk cache
     weather_payload = await async_get_unified_weather(hass, cfg)
     now_ts = time.time()
     if isinstance(weather_payload, dict) and (now_ts - float(w_cache.get("ts", 0)) > 600):
@@ -1870,6 +2120,7 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
     if store_dirty:
         await hass.async_add_executor_job(_save_school_store, s_store)
 
+    # Build display header label for enrolled student(s) and grade
     st_list = myride.get("students") if isinstance(myride.get("students"), list) else []
     if st_list:
         names_str = " & ".join(str(x.get("first_name") or "").strip() for x in st_list if isinstance(x, dict) and x.get("first_name"))
@@ -1878,6 +2129,7 @@ async def handle_school_hub(hass: HomeAssistant, request: web.Request) -> web.Re
     else:
         students_label = sch_prof.get("students_label") or "Students"
 
+    # Project full runs list into compact chip metadata for the dashboard run selector
     runs_ui_list: list[dict[str, Any]] = []
     for r in all_runs:
         if not isinstance(r, dict):

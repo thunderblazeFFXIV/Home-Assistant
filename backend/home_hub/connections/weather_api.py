@@ -35,7 +35,15 @@ OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 
 
 def _nws_obs_url() -> str:
-    """Build the latest-observation URL dynamically so hot-reloaded station config takes effect."""
+    """Build the NWS latest-observation GeoJSON URL from ``env_config.WEATHER_STATION``.
+
+    Evaluated dynamically on each call so hot-reloaded ``/config/.env`` station
+    changes take effect immediately without restarting Home Assistant.
+
+    Returns:
+        Full ``https://api.weather.gov/stations/{STATION}/observations/latest``
+        URL string, or ``""`` when no station code is configured.
+    """
     station = str(env_config.WEATHER_STATION or "").strip().upper()
     if not station:
         return ""
@@ -43,7 +51,20 @@ def _nws_obs_url() -> str:
 
 
 async def fetch_nws_station_current(hass: HomeAssistant, *, timeout: float = 3.0) -> dict[str, Any] | None:
-    """Fetch latest live NWS airport observation for configured station if reachable (fast 3s timeout)."""
+    """Fetch and parse the latest live NWS airport METAR observation for the configured station.
+
+    Uses a fast 3-second default timeout and swallows transport/HTTP errors by
+    returning ``None`` so callers seamlessly fall back to Open-Meteo current
+    conditions without delaying dashboard loads.
+
+    Args:
+        hass: Active Home Assistant instance used for the pooled HTTP session.
+        timeout: Request timeout in seconds.
+
+    Returns:
+        Normalized observation dict from ``parse_nws_observation``, or ``None``
+        when no station is configured, HTTP status is non-200, or the request fails.
+    """
     obs_url = _nws_obs_url()
     if not obs_url:
         return None
@@ -58,6 +79,7 @@ async def fetch_nws_station_current(hass: HomeAssistant, *, timeout: float = 3.0
                 if resp.status != 200:
                     return None
                 raw = await resp.json()
+        # Delegate GeoJSON property extraction and unit conversions to the pure helper.
         return parse_nws_observation(raw)
     except Exception:
         # Silently fall back to Open-Meteo current conditions if NWS times out or errors.
@@ -72,7 +94,24 @@ async def fetch_open_meteo_forecast(
     forecast_days: int = 7,
     timeout: float = 6.0,
 ) -> dict[str, Any]:
-    """Fetch current, hourly, and 7-day daily forecast JSON from Open-Meteo."""
+    """Fetch current, hourly, and multi-day forecast JSON from the Open-Meteo API.
+
+    Resolves the query timezone in priority order (``env_config.TIMEZONE`` when
+    non-UTC -> ``hass.config.time_zone`` -> ``"auto"``) so hourly and
+    sunrise/sunset timestamps match local wall-clock time.
+
+    Args:
+        hass: Active Home Assistant instance used for the pooled session and
+            timezone fallback.
+        lat: Target latitude in decimal degrees (rounded to 4 decimals).
+        lon: Target longitude in decimal degrees (rounded to 4 decimals).
+        forecast_days: Number of daily forecast entries to request (default ``7``).
+        timeout: Request timeout in seconds.
+
+    Returns:
+        Raw decoded JSON dict from ``https://api.open-meteo.com/v1/forecast``
+        with temperatures in Fahrenheit, wind speeds in mph, and precipitation in inches.
+    """
     # Prefer configured local timezone -> HA timezone -> "auto" so hourly/sunrise timestamps match wall-clock time.
     tz_name = str(env_config.TIMEZONE or "").strip()
     if not tz_name or tz_name.upper() == "UTC":
@@ -80,6 +119,7 @@ async def fetch_open_meteo_forecast(
             tz_name = str(getattr(hass.config, "time_zone", "") or "").strip() or "auto"
         except Exception:
             tz_name = "auto"
+    # Request current, hourly, and daily series in US customary units in a single keyless call.
     om_params = {
         "latitude": f"{lat:.4f}",
         "longitude": f"{lon:.4f}",

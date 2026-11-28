@@ -44,7 +44,19 @@ DEFAULT_PIHOLE_SECONDARY_URL = env_config.PIHOLE_SECONDARY_URL
 
 
 async def probe_host(host: str, ports: list[int], timeout: float = 1.6) -> dict[str, Any]:
-    """TCP reachability and RTT probe across candidate ports."""
+    """Perform a TCP reachability and round-trip latency probe across candidate ports.
+
+    Args:
+        host: Hostname or IP address to probe.
+        ports: Ordered list of TCP ports to attempt until one connects.
+        timeout: Per-port connection timeout in seconds.
+
+    Returns:
+        Dict with keys ``online`` (bool), ``latency_ms`` (float | None), and ``port`` (int | None).
+
+    Notes:
+        Short-circuits on the first responsive port and closes the socket cleanly.
+    """
     for port in ports:
         t0 = time.monotonic()
         try:
@@ -67,7 +79,25 @@ async def pihole_auth(
     sessions_cache: dict[str, dict[str, Any]],
     force: bool = False,
 ) -> tuple[dict[str, str], str | None]:
-    """Authenticate against Pi-hole v6 `/api/auth` and cache SID/CSRF headers."""
+    """Authenticate against Pi-hole v6 `/api/auth` and cache SID/CSRF headers.
+
+    Args:
+        session: Shared ``aiohttp.ClientSession`` for HTTP/HTTPS calls.
+        ph: Pi-hole node config dict with ``id``, ``url``, and optional ``password``.
+        sessions_cache: Mutable per-node cache mapping node IDs to ``url``, ``sid``, ``csrf``,
+            and ``expires`` epoch timestamps.
+        force: When True, bypasses the cached session and requests a fresh FTL token.
+
+    Returns:
+        Tuple ``(headers, error)`` where ``headers`` maps ``X-FTL-SID`` and/or ``X-FTL-CSRF``
+        on success (empty dict for passwordless nodes or failures) and ``error`` is ``None``
+        or an error message string.
+
+    Notes:
+        Reuses cached sessions while at least 30s remain before expiry and trims 45s off the
+        server-reported validity window to renew proactively. Disables TLS verification
+        (``ssl=False``) for self-signed LAN certificates.
+    """
     ph_id = str(ph.get("id") or "pihole")
     base_url = str(ph.get("url") or "").rstrip("/")
     pw = str(ph.get("password") or "")
@@ -124,7 +154,22 @@ async def pihole_get_json(
     path: str,
     hdrs: dict[str, str],
 ) -> tuple[int, Any]:
-    """Perform a GET JSON request against a Pi-hole v6 instance."""
+    """Perform a GET JSON request against a Pi-hole v6 instance.
+
+    Args:
+        session: Shared ``aiohttp.ClientSession`` for HTTP/HTTPS calls.
+        ph: Pi-hole node config dict containing ``url``.
+        path: API path (including leading slash and optional query string).
+        hdrs: Request headers (typically ``X-FTL-SID`` / ``X-FTL-CSRF``).
+
+    Returns:
+        Tuple ``(status_code, body)`` where ``body`` is the decoded JSON payload (or ``None``
+        if decoding fails). Returns ``(0, {"error": <msg>})`` on transport exceptions.
+
+    Notes:
+        Uses ``ssl=False`` for self-signed LAN TLS and ``content_type=None`` to tolerate
+        non-standard JSON MIME types.
+    """
     base_url = str(ph.get("url") or "").rstrip("/")
     try:
         async with session.get(
@@ -136,6 +181,7 @@ async def pihole_get_json(
             try:
                 body = await resp.json(content_type=None)
             except Exception:
+                # Non-JSON error bodies still return their HTTP status for caller handling.
                 body = None
             return resp.status, body
     except Exception as err:
@@ -150,7 +196,24 @@ async def poll_pihole(
     ph: dict[str, Any],
     sessions_cache: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Poll a Pi-hole v6 node for summary, blocking status, top blocked/clients, versions, system, history, and live feed."""
+    """Poll a Pi-hole v6 node for summary, blocking status, top lists, versions, system, history, and live feed.
+
+    Args:
+        session: Shared ``aiohttp.ClientSession`` for HTTP/HTTPS calls.
+        ph: Pi-hole node config dict with ``id``, ``name``, ``url``, and optional ``password``.
+        sessions_cache: Mutable session cache passed through to ``pihole_auth``.
+
+    Returns:
+        Dict with keys ``id``, ``name``, ``url``, ``host``, ``has_password``, ``online``,
+        ``latency_ms``, ``authenticated``, ``auth_required``, ``error``, ``blocking``,
+        ``timer``, ``summary``, ``top_blocked``, ``top_clients``, ``versions``, ``system``,
+        plus ``history`` and ``recent_blocked`` once authenticated.
+
+    Notes:
+        Performs a fast TCP reachability probe before HTTP calls, retries once with a forced
+        auth refresh on HTTP 401 (e.g., after an FTL restart), and fans out the remaining 7
+        telemetry endpoints concurrently via ``asyncio.gather(..., return_exceptions=True)``.
+    """
     ph_id = str(ph.get("id") or "pihole")
     base_url = str(ph.get("url") or "").rstrip("/")
     has_pw = bool(str(ph.get("password") or "").strip())
@@ -209,6 +272,7 @@ async def poll_pihole(
     out["authenticated"] = True
     out["summary"] = summary
 
+    # Fan out remaining telemetry calls in parallel so one slow endpoint does not stall the rest.
     blk_res, top_d_res, top_c_res, ver_res, sys_res, hist_res, qry_res = await asyncio.gather(
         pihole_get_json(session, ph, "/api/dns/blocking", hdrs),
         pihole_get_json(session, ph, "/api/stats/top_domains?blocked=true&count=8", hdrs),
@@ -220,6 +284,7 @@ async def poll_pihole(
         return_exceptions=True,
     )
 
+    # Normalize each endpoint defensively so partial failures leave other metrics intact.
     if isinstance(blk_res, tuple) and blk_res[0] == 200 and isinstance(blk_res[1], dict):
         out["blocking"] = blk_res[1].get("blocking")
         out["timer"] = blk_res[1].get("timer")
@@ -251,7 +316,22 @@ async def fetch_pihole_network_devices(
     domain_data: dict[str, Any],
     cache_ttl: float = 180.0,
 ) -> list[dict[str, Any]]:
-    """Fetch Pi-hole v6 `/api/network/devices` across instances (cached for `cache_ttl` seconds)."""
+    """Fetch Pi-hole v6 `/api/network/devices` across instances with TTL caching.
+
+    Args:
+        session: Shared ``aiohttp.ClientSession`` for HTTP/HTTPS calls.
+        piholes: List of Pi-hole node configuration dicts to query.
+        sessions_cache: Mutable session cache passed to ``pihole_auth``.
+        domain_data: Mutable HA domain state dict storing ``pihole_netdevs_cache``.
+        cache_ttl: Cache lifetime in seconds before refreshing from Pi-hole FTL.
+
+    Returns:
+        Shallow copy of the aggregated list of raw Pi-hole network device dicts.
+
+    Notes:
+        Updates ``domain_data["pihole_netdevs_cache"]`` in place when stale and silently
+        skips nodes that fail authentication or return non-200 responses.
+    """
     # Cache ARP/client table across polls to minimize FTL SQLite reads.
     nd_cache = domain_data.get("pihole_netdevs_cache") or {}
     if time.time() - float(nd_cache.get("ts") or 0) > cache_ttl:
@@ -278,12 +358,28 @@ async def set_pihole_blocking(
     enable_blk: bool,
     timer_val: int | None = None,
 ) -> dict[str, Any]:
-    """Enable or pause DNS blocking on a single Pi-hole v6 instance."""
+    """Enable or pause DNS blocking on a single Pi-hole v6 instance.
+
+    Args:
+        session: Shared ``aiohttp.ClientSession`` for HTTP/HTTPS calls.
+        ph: Pi-hole node config dict with ``id``, ``url``, and optional ``password``.
+        sessions_cache: Mutable session cache passed to ``pihole_auth``.
+        enable_blk: True to enable blocking; False to disable/pause blocking.
+        timer_val: Optional pause duration in seconds (ignored when ``enable_blk`` is True).
+
+    Returns:
+        Dict containing ``id`` and ``ok`` (bool), plus ``status`` and ``data`` on HTTP
+        completion or ``error`` on authentication/transport failure.
+
+    Notes:
+        Retries once with a forced session refresh if Pi-hole returns HTTP 401.
+    """
     ph_id = str(ph.get("id") or "pihole")
     base_url = str(ph.get("url") or "").rstrip("/")
     hdrs, auth_err = await pihole_auth(session, ph, sessions_cache, force=False)
     if auth_err:
         return {"id": ph_id, "ok": False, "error": auth_err}
+    # Always clear timer when re-enabling blocking so FTL does not preserve a pause countdown.
     body = {"blocking": enable_blk, "timer": None if enable_blk else timer_val}
     try:
         async with session.post(
@@ -320,7 +416,21 @@ async def delete_pihole_allow_domain(
     sessions_cache: dict[str, dict[str, Any]],
     target_dom: str,
 ) -> dict[str, Any]:
-    """Remove an exact allow-list domain rule from a single Pi-hole v6 instance."""
+    """Remove an exact allow-list domain rule from a single Pi-hole v6 instance.
+
+    Args:
+        session: Shared ``aiohttp.ClientSession`` for HTTP/HTTPS calls.
+        ph: Pi-hole node config dict with ``id``, ``url``, and optional ``password``.
+        sessions_cache: Mutable session cache passed to ``pihole_auth``.
+        target_dom: Exact domain name to delete from the allow list.
+
+    Returns:
+        Dict containing ``id``, ``ok`` (bool), and either ``status`` (int) or ``error`` (str).
+
+    Notes:
+        URL-encodes ``target_dom``, retries once on HTTP 401, and treats HTTP 404 as success
+        so multi-node revocations remain idempotent.
+    """
     ph_id = str(ph.get("id") or "pihole")
     base_url = str(ph.get("url") or "").rstrip("/")
     hdrs, auth_err = await pihole_auth(session, ph, sessions_cache, force=False)
@@ -334,6 +444,7 @@ async def delete_pihole_allow_domain(
             timeout=aiohttp.ClientTimeout(total=4.0),
             ssl=False,
         ) as resp:
+            # Refresh SID/CSRF once if FTL invalidated the cached session.
             if resp.status == 401 and ph.get("password"):
                 sessions_cache.pop(ph_id, None)
                 hdrs, auth_err = await pihole_auth(session, ph, sessions_cache, force=True)
@@ -360,7 +471,23 @@ async def add_pihole_domain(
     dom: str,
     comment_txt: str,
 ) -> dict[str, Any]:
-    """Add an exact allow or deny domain rule to a single Pi-hole v6 instance."""
+    """Add an exact allow or deny domain rule to a single Pi-hole v6 instance.
+
+    Args:
+        session: Shared ``aiohttp.ClientSession`` for HTTP/HTTPS calls.
+        ph: Pi-hole node config dict with ``id``, ``url``, and optional ``password``.
+        sessions_cache: Mutable session cache passed to ``pihole_auth``.
+        list_type: Pi-hole domain list type (``"allow"`` or ``"deny"``).
+        dom: Exact domain name to add.
+        comment_txt: Human-readable rule comment stored in Pi-hole gravity/domain DB.
+
+    Returns:
+        Dict containing ``id`` and ``ok`` (bool), plus ``status`` and ``data`` on HTTP
+        completion or ``error`` on authentication/transport failure.
+
+    Notes:
+        Retries once with a forced auth refresh on HTTP 401 and treats HTTP 200/201 as success.
+    """
     ph_id = str(ph.get("id") or "pihole")
     base_url = str(ph.get("url") or "").rstrip("/")
     hdrs, auth_err = await pihole_auth(session, ph, sessions_cache, force=False)
@@ -376,6 +503,7 @@ async def add_pihole_domain(
             timeout=aiohttp.ClientTimeout(total=4.0),
             ssl=False,
         ) as resp:
+            # Refresh SID/CSRF once if FTL invalidated the cached session.
             if resp.status == 401 and ph.get("password"):
                 sessions_cache.pop(ph_id, None)
                 hdrs, auth_err = await pihole_auth(session, ph, sessions_cache, force=True)
@@ -405,10 +533,30 @@ async def apply_pihole_domain_rule(
     dom: str,
     ttl_sec: int = 0,
 ) -> dict[str, Any]:
-    """Apply allow, temp-allow (with auto-revoke timer), remove_allow, or deny across all Pi-hole nodes."""
+    """Apply allow, temp-allow (with auto-revoke timer), remove_allow, or deny across all Pi-hole nodes.
+
+    Args:
+        hass: Active Home Assistant instance for pooled HTTP sessions and background tasks.
+        piholes: List of configured Pi-hole node dicts to update in parallel.
+        sessions_cache: Mutable per-node auth session cache.
+        domain_data: Mutable HA domain state dict tracking active ``temp_allows`` timers.
+        op: Operation name (``"remove_allow"``, ``"deny"``/``"block"``/``"blacklist"``, or allow).
+        dom: Exact domain name to add or remove.
+        ttl_sec: Optional temporary-allow lifetime in seconds; ``0`` makes an allow permanent.
+
+    Returns:
+        Dict with keys ``ok`` (bool, True only if every node succeeded), ``op`` (normalized
+        operation/list type), ``domain`` (str), ``results`` (per-node result list), and
+        ``ttl`` (int, present for allow/deny operations).
+
+    Notes:
+        Side effects: updates ``domain_data["temp_allows"]`` and schedules or cancels
+        Home Assistant background tasks to auto-revoke temporary allow rules when ``ttl_sec > 0``.
+    """
     temp_allows: dict[str, dict[str, Any]] = domain_data.setdefault("temp_allows", {})
 
     if op == "remove_allow":
+        # Cancel any pending auto-revoke timer before deleting the rule across all nodes.
         prev_entry = temp_allows.pop(dom, None)
         if prev_entry and prev_entry.get("task") and not prev_entry["task"].done():
             prev_entry["task"].cancel()
@@ -423,6 +571,7 @@ async def apply_pihole_domain_rule(
             "results": list(results),
         }
 
+    # Normalize caller aliases to Pi-hole v6's "allow" / "deny" endpoint path segments.
     list_type = "deny" if op in ("deny", "block", "blacklist") else "allow"
     comment_txt = (
         f"Temp allow ({ttl_sec}s) via HA Network Hub"
@@ -430,6 +579,7 @@ async def apply_pihole_domain_rule(
         else "Added from HA Network Hub"
     )
 
+    # Fan out rule creation across all configured Pi-hole instances concurrently.
     async with _pooled_session(hass) as session:
         results = await asyncio.gather(
             *[add_pihole_domain(session, ph, sessions_cache, list_type, dom, comment_txt) for ph in piholes]
@@ -447,7 +597,19 @@ async def apply_pihole_domain_rule(
         expires_at = time.time() + ttl_sec
 
         async def _auto_revoke_temp_allow(target_dom: str, wait_s: int) -> None:
-            """Sleep until temp-allow TTL elapses, then delete the allow rule from all nodes."""
+            """Sleep until a temp-allow TTL elapses, then delete the allow rule from all nodes.
+
+            Args:
+                target_dom: Exact domain name to revoke after the wait window.
+                wait_s: Duration in seconds to sleep before revoking.
+
+            Returns:
+                None.
+
+            Notes:
+                Re-raises ``asyncio.CancelledError`` on cancellation and guards cleanup with
+                ``expires_at`` so a superseded timer never evicts a newer entry.
+            """
             try:
                 await asyncio.sleep(wait_s)
                 async with _pooled_session(hass) as rev_sess:

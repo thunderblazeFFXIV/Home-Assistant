@@ -68,7 +68,7 @@ _DEFAULT_VERSIONS: dict[str, Any] = {
             "id": "66f5e4d3c2b14a0987654321fedcba98",
             "file": "core/ha-seasonal-themes.js",
             "url": "/local/hub/core/ha-seasonal-themes.js",
-            "v": 140,
+            "v": 144,
         },
         {
             "id": "66f5e4d3c2b14a0987654321fedcba99",
@@ -190,7 +190,7 @@ _DEFAULT_VERSIONS: dict[str, Any] = {
             "id": "bb88cc77dd66ee55ff44001122334455",
             "file": "dashboards/unified-admin-hub.js",
             "url": "/local/hub/dashboards/unified-admin-hub.js",
-            "v": 6,
+            "v": 7,
         },
     ],
     "assets": [
@@ -202,7 +202,13 @@ _DEFAULT_VERSIONS: dict[str, Any] = {
 
 
 def load_versions() -> dict[str, Any]:
-    """Read versions.json dynamically next to this module, falling back to safe defaults."""
+    """Read `versions.json` next to this module, falling back to built-in defaults.
+
+    Returns:
+        Dictionary with keys `extra_modules`, `dashboards`, and `assets`
+        populated from `versions.json` when readable, or `_DEFAULT_VERSIONS`
+        on missing/malformed files.
+    """
     v_path = os.path.join(os.path.dirname(__file__), "versions.json")
     if os.path.isfile(v_path):
         try:
@@ -220,7 +226,15 @@ def load_versions() -> dict[str, Any]:
 
 
 def _format_versioned_url(entry: dict[str, Any]) -> str:
-    """Append `?v=<ver>` cache-buster to a manifest entry's URL when not already present."""
+    """Append a `?v=<ver>` cache-buster to a manifest entry's URL when absent.
+
+    Args:
+        entry: Single resource dict from `versions.json` containing `url` and
+            optional `v` version token.
+
+    Returns:
+        Versioned URL string, or empty string if `url` is blank.
+    """
     base_url = str(entry.get("url") or "").strip()
     ver = entry.get("v")
     if not base_url:
@@ -231,20 +245,43 @@ def _format_versioned_url(entry: dict[str, Any]) -> str:
 
 
 def _url_filename(url: Any) -> str:
-    """Extract the bare basename from a resource URL, stripping any query string."""
+    """Extract the bare basename from a resource URL, stripping any query string.
+
+    Args:
+        url: Resource URL or path (may contain `?v=...` query parameters).
+
+    Returns:
+        Final path segment (filename) without query string.
+    """
     return str(url or "").split("?", 1)[0].rsplit("/", 1)[-1]
 
 
 def _entry_filename(entry: dict[str, Any]) -> str:
-    """Return the canonical JS filename for a `versions.json` entry."""
+    """Return the canonical JS filename for a `versions.json` entry.
+
+    Args:
+        entry: Manifest entry dict with `url` and/or `file` keys.
+
+    Returns:
+        Bare filename derived from `url` (preferred) or `file`.
+    """
     return _url_filename(entry.get("url") or entry.get("file") or "")
 
 
 def get_all_resource_entries() -> list[dict[str, str]]:
-    """Return flattened [{id, filename, url}] for all extra_modules + dashboards from versions.json."""
+    """Build a deduplicated list of all frontend module and dashboard resources.
+
+    Flattens `extra_modules` followed by `dashboards` from `versions.json`,
+    deduplicating by canonical filename so each bundle has one authoritative
+    versioned URL.
+
+    Returns:
+        List of dicts each containing `id`, `filename`, and versioned `url`.
+    """
     versions = load_versions()
     entries: list[dict[str, str]] = []
     seen: set[str] = set()
+    # Preserve manifest ordering: global core modules first, then Lovelace dashboards
     for bucket in ("extra_modules", "dashboards"):
         for raw in versions.get(bucket) or []:
             if not isinstance(raw, dict):
@@ -267,7 +304,21 @@ def _ensure_global_theme_extra_module(
     theme_url: str | None = None,
     modal_url: str | None = None,
 ) -> dict[str, Any]:
-    """Register ALL extra_modules from versions.json via HA frontend.add_extra_js_url, pruning stale query versions."""
+    """Register all global `extra_modules` from `versions.json` with HA frontend.
+
+    Prunes any stale `?v=` query versions for the same filename from
+    `DATA_EXTRA_MODULE_URL` before calling `frontend.add_extra_js_url` so
+    clients never load duplicate versions of a core module simultaneously.
+
+    Args:
+        hass: Active Home Assistant instance.
+        theme_url: Optional override URL for `ha-seasonal-themes.js`.
+        modal_url: Optional override URL for `ha-modal-core.js`.
+
+    Returns:
+        Diagnostic dict with keys `modules`, `url`, `modal_url`, `registered`,
+        `removed`, plus optional `extra_module_urls` or `error`.
+    """
     versions = load_versions()
     extra_entries = [e for e in (versions.get("extra_modules") or []) if isinstance(e, dict)]
 
@@ -311,6 +362,7 @@ def _ensure_global_theme_extra_module(
                     except Exception:
                         pass
 
+        # Register every target URL in manifest load order
         for _fname, target_url in targets:
             add_extra_js_url(hass, target_url)
 
@@ -323,11 +375,28 @@ def _ensure_global_theme_extra_module(
 
 
 async def _sync_all_lovelace_resources(hass: HomeAssistant) -> None:
-    """Sync ALL extra_modules + dashboards entries in .storage/lovelace_resources and live res_col in one loop."""
+    """Sync all `versions.json` bundles into `.storage/lovelace_resources` and live HA memory.
+
+    Deduplicates entries sharing the same JS filename on disk, ensures every
+    entry has `type="module"` and the latest `?v=` query parameter, and updates
+    HA's live `lovelace.resources` collection so `?reload=1` takes effect
+    without restarting Home Assistant.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+    """
     entries = get_all_resource_entries()
     storage_dir = hass.config.path(".storage")
 
     def _sync_storage_file() -> None:
+        """Atomically update and deduplicate `.storage/lovelace_resources` in an executor.
+
+        Returns:
+            None. Writes the storage file only when at least one entry changed.
+        """
         lr_file = os.path.join(storage_dir, "lovelace_resources")
         if not os.path.isfile(lr_file):
             return
@@ -340,6 +409,7 @@ async def _sync_all_lovelace_resources(hass: HomeAssistant) -> None:
             target_url = entry["url"]
             matched = False
             next_items: list[dict[str, Any]] = []
+            # Keep the first matching resource item, update its URL/type, and drop duplicates
             for it in r_items:
                 u_str = str(it.get("url", ""))
                 if _url_filename(u_str) == fname:
@@ -368,12 +438,13 @@ async def _sync_all_lovelace_resources(hass: HomeAssistant) -> None:
             lr_data.setdefault("data", {})["items"] = r_items
             save_storage_json_sync(lr_file, lr_data)
 
+    # Step 1: persist updated resource URLs to disk storage
     try:
         await hass.async_add_executor_job(_sync_storage_file)
     except Exception as err:
         _LOGGER.debug("Sync lovelace_resources storage error: %s", err)
 
-    # Update live in-memory Lovelace resources so ?reload=1 takes effect without restarting HA
+    # Step 2: update live in-memory Lovelace resources so ?reload=1 takes effect without restarting HA
     ll = hass.data.get("lovelace")
     res_col = getattr(ll, "resources", None) if ll else None
     if res_col is None:
@@ -411,7 +482,16 @@ async def _sync_all_lovelace_resources(hass: HomeAssistant) -> None:
 
 
 def _make_panel_config(title: str, card_type: str) -> dict[str, Any]:
-    """Build a single-view panel Lovelace config hosting one custom card."""
+    """Build a single-view panel Lovelace config hosting one custom card.
+
+    Args:
+        title: View and dashboard display title.
+        card_type: Lovelace card type string (e.g., `"custom:unified-cameras-hub"`).
+
+    Returns:
+        Lovelace configuration dict containing a single `panel` view with the
+        requested card.
+    """
     return {
         "title": title,
         "views": [
@@ -444,7 +524,34 @@ async def _ensure_standard_panel_dashboard(
     only_register_panel_if_missing: bool = False,
     require_admin: bool = False,
 ) -> None:
-    """Ensure a storage-mode Lovelace panel dashboard is registered in storage, lovelace, and frontend."""
+    """Provision a storage-mode Lovelace panel dashboard in storage, memory, and sidebar.
+
+    Upserts the dashboard entry in `.storage/lovelace_dashboards`, writes
+    `.storage/lovelace.<dash_id>`, attaches/saves a live `LovelaceStorage`
+    instance in `hass.data["lovelace"].dashboards`, and registers the built-in
+    sidebar panel. Any exception is captured in `hass.data[DOMAIN][err_key]`.
+
+    Args:
+        hass: Active Home Assistant instance.
+        dash_id: Storage identifier used in `lovelace.<dash_id>`.
+        url_path: Frontend URL path (e.g., `"dashboard-cameras"`).
+        title: Sidebar display title.
+        panel_title: View title embedded inside the Lovelace panel config.
+        icon: MDI icon identifier for the sidebar entry.
+        card_type: Custom Lovelace card type string.
+        err_key: Diagnostic key under `hass.data[DOMAIN]` for storing errors.
+        overwrite_storage_file: When True, overwrite `.storage/lovelace.<dash_id>`
+            even if it already exists on disk.
+        always_save_panel: When True, unconditionally save the canonical panel
+            config into live `LovelaceStorage`; when False, only save if the
+            target card is missing.
+        only_register_panel_if_missing: When True, skip frontend panel
+            registration if `url_path` is already present in `frontend_panels`.
+        require_admin: When True, restrict the sidebar panel to HA admins.
+
+    Returns:
+        None.
+    """
     hass.data.setdefault(DOMAIN, {}).pop(err_key, None)
     try:
         from homeassistant.components import frontend
@@ -463,6 +570,12 @@ async def _ensure_standard_panel_dashboard(
         panel_config = _make_panel_config(panel_title, card_type)
 
         def _write_storage() -> None:
+            """Atomically upsert dashboard registry and view config JSON files on disk.
+
+            Returns:
+                None.
+            """
+            # Upsert dashboard metadata in .storage/lovelace_dashboards
             ld_file = os.path.join(storage_dir, "lovelace_dashboards")
             if os.path.isfile(ld_file):
                 with open(ld_file, "r", encoding="utf-8-sig") as f:
@@ -480,6 +593,7 @@ async def _ensure_standard_panel_dashboard(
                     items.append(dash_item)
                 save_storage_json_sync(ld_file, ld_data)
 
+            # Write per-dashboard Lovelace view config file when missing or overwrite is requested
             ds_file = os.path.join(storage_dir, f"lovelace.{dash_id}")
             if overwrite_storage_file or not os.path.isfile(ds_file):
                 ds_payload = {
@@ -490,8 +604,10 @@ async def _ensure_standard_panel_dashboard(
                 }
                 save_storage_json_sync(ds_file, ds_payload)
 
+        # Step 1: persist dashboard metadata and view config to .storage
         await hass.async_add_executor_job(_write_storage)
 
+        # Step 2: bind live LovelaceStorage object in hass.data["lovelace"].dashboards
         ll = hass.data.get("lovelace")
         dash_dict = getattr(ll, "dashboards", None) if ll else None
         if isinstance(dash_dict, dict):
@@ -514,6 +630,7 @@ async def _ensure_standard_panel_dashboard(
                 except BaseException as se:
                     _LOGGER.debug("Save %s panel config error: %s", dash_id, se)
 
+        # Step 3: register (or update) the frontend sidebar panel
         panels = hass.data.get("frontend_panels", {})
         if not only_register_panel_if_missing or not isinstance(panels, dict) or url_path not in panels:
             frontend.async_register_built_in_panel(
@@ -532,6 +649,16 @@ async def _ensure_standard_panel_dashboard(
 
 
 async def _ensure_vehicle_dashboard(hass: HomeAssistant) -> None:
+    """Provision the Vehicles dashboard (`/dashboard-vehicles`) hosting `unified-vehicle-hub`.
+
+    Preserves existing storage customizations when the vehicle card is already present.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+    """
     await _ensure_standard_panel_dashboard(
         hass,
         dash_id="dashboard_vehicles",
@@ -547,6 +674,16 @@ async def _ensure_vehicle_dashboard(hass: HomeAssistant) -> None:
 
 
 async def _ensure_school_dashboard(hass: HomeAssistant) -> None:
+    """Provision the School dashboard (`/dashboard-school`) hosting `unified-school-hub`.
+
+    Preserves existing storage customizations when the school card is already present.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+    """
     await _ensure_standard_panel_dashboard(
         hass,
         dash_id="dashboard_school",
@@ -562,6 +699,17 @@ async def _ensure_school_dashboard(hass: HomeAssistant) -> None:
 
 
 async def _ensure_house_map_dashboard(hass: HomeAssistant) -> None:
+    """Provision the 3D House Map dashboard (`/map`) hosting `unified-house-3d-map`.
+
+    Only registers the frontend panel if `/map` is not already registered, so
+    HA's built-in panel table is not disturbed unnecessarily.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+    """
     await _ensure_standard_panel_dashboard(
         hass,
         dash_id="map",
@@ -578,6 +726,14 @@ async def _ensure_house_map_dashboard(hass: HomeAssistant) -> None:
 
 
 async def _ensure_cameras_dashboard(hass: HomeAssistant) -> None:
+    """Provision the Cameras dashboard (`/dashboard-cameras`) hosting `unified-cameras-hub`.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+    """
     await _ensure_standard_panel_dashboard(
         hass,
         dash_id="dashboard_cameras",
@@ -593,6 +749,14 @@ async def _ensure_cameras_dashboard(hass: HomeAssistant) -> None:
 
 
 async def _ensure_network_dashboard(hass: HomeAssistant) -> None:
+    """Provision the Network dashboard (`/dashboard-network`) hosting `unified-network-hub`.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+    """
     await _ensure_standard_panel_dashboard(
         hass,
         dash_id="dashboard_network",
@@ -608,6 +772,14 @@ async def _ensure_network_dashboard(hass: HomeAssistant) -> None:
 
 
 async def _ensure_shopping_dashboard(hass: HomeAssistant) -> None:
+    """Provision the Shopping dashboard (`/dashboard-shopping`) hosting `unified-shopping-hub`.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+    """
     await _ensure_standard_panel_dashboard(
         hass,
         dash_id="dashboard_shopping",
@@ -623,6 +795,14 @@ async def _ensure_shopping_dashboard(hass: HomeAssistant) -> None:
 
 
 async def _ensure_meals_dashboard(hass: HomeAssistant) -> None:
+    """Provision the Meals dashboard (`/dashboard-meals`) hosting `unified-meals-hub`.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+    """
     await _ensure_standard_panel_dashboard(
         hass,
         dash_id="dashboard_meals",
@@ -638,6 +818,14 @@ async def _ensure_meals_dashboard(hass: HomeAssistant) -> None:
 
 
 async def _ensure_security_dashboard(hass: HomeAssistant) -> None:
+    """Provision the Security dashboard (`/dashboard-security`) hosting `unified-security-hub`.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+    """
     await _ensure_standard_panel_dashboard(
         hass,
         dash_id="dashboard_security",
@@ -653,6 +841,14 @@ async def _ensure_security_dashboard(hass: HomeAssistant) -> None:
 
 
 async def _ensure_games_dashboard(hass: HomeAssistant) -> None:
+    """Provision the Game Servers dashboard (`/dashboard-games`) hosting `unified-games-hub`.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+    """
     await _ensure_standard_panel_dashboard(
         hass,
         dash_id="dashboard_games",
@@ -668,6 +864,14 @@ async def _ensure_games_dashboard(hass: HomeAssistant) -> None:
 
 
 async def _ensure_admin_dashboard(hass: HomeAssistant) -> None:
+    """Provision the admin-only User & Access Admin dashboard (`/dashboard-admin`).
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+    """
     await _ensure_standard_panel_dashboard(
         hass,
         dash_id="dashboard_admin",
@@ -687,7 +891,20 @@ async def _ensure_admin_dashboard(hass: HomeAssistant) -> None:
 
 
 async def _ensure_overview_dashboard(hass: HomeAssistant) -> None:
-    """Bind the Overview dashboard (/lovelace and /home) to custom:unified-home-overview."""
+    """Bind the Overview dashboard (`/lovelace` and `/home`) to `unified-home-overview`.
+
+    Removes any stray duplicate `"lovelace"` entry from `lovelace_dashboards`,
+    writes both `.storage/lovelace` and `.storage/lovelace.home`, updates live
+    `LovelaceStorage` objects for keys `None` and `"home"`, and registers the
+    sidebar (`lovelace`) and hidden alias (`home`) panels. Errors are recorded
+    under `hass.data[DOMAIN]["overview_dash_err"]`.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+    """
     hass.data.setdefault(DOMAIN, {}).pop("overview_dash_err", None)
     try:
         from homeassistant.components import frontend
@@ -706,6 +923,11 @@ async def _ensure_overview_dashboard(hass: HomeAssistant) -> None:
         overview_panel_config = _make_panel_config("Overview", "custom:unified-home-overview")
 
         def _write_overview_storage() -> None:
+            """Clean duplicate `lovelace` entries and write Overview storage files on disk.
+
+            Returns:
+                None.
+            """
             # HA manages the default Overview under key None; strip any duplicate "lovelace" dashboard entry
             ld_file = os.path.join(storage_dir, "lovelace_dashboards")
             if os.path.isfile(ld_file):
@@ -729,6 +951,7 @@ async def _ensure_overview_dashboard(hass: HomeAssistant) -> None:
                 except Exception:
                     pass
 
+            # Keep both default Overview (.storage/lovelace) and /home alias in sync
             for key_name in ("lovelace", "lovelace.home"):
                 ds_file = os.path.join(storage_dir, key_name)
                 ds_payload = {
@@ -739,8 +962,10 @@ async def _ensure_overview_dashboard(hass: HomeAssistant) -> None:
                 }
                 save_storage_json_sync(ds_file, ds_payload)
 
+        # Step 1: persist cleaned dashboard registry and Overview storage files
         await hass.async_add_executor_job(_write_overview_storage)
 
+        # Step 2: push Overview config into live LovelaceStorage objects (None and "home")
         ll = hass.data.get("lovelace")
         dash_dict = getattr(ll, "dashboards", None) if ll else None
         if isinstance(dash_dict, dict):
@@ -758,6 +983,7 @@ async def _ensure_overview_dashboard(hass: HomeAssistant) -> None:
             except BaseException as se:
                 _LOGGER.debug("Save overview (home) panel config error: %s", se)
 
+        # Step 3: register visible /lovelace panel and hidden /home alias
         frontend.async_register_built_in_panel(
             hass,
             "lovelace",
@@ -784,7 +1010,20 @@ async def _ensure_overview_dashboard(hass: HomeAssistant) -> None:
 
 
 async def _ensure_calendar_dashboard(hass: HomeAssistant) -> None:
-    """Bind the Calendar sidebar dashboard (/dashboard-calendar) without colliding with built-in calendar."""
+    """Bind the Calendar sidebar dashboard (`/dashboard-calendar`) safely.
+
+    Strips any conflicting legacy entry that collides with HA's built-in
+    calendar route, writes `.storage/lovelace.dashboard_calendar`, removes any
+    duplicate built-in calendar sidebar panel, saves the live Lovelace config,
+    and registers `/dashboard-calendar`. Errors are stored under
+    `hass.data[DOMAIN]["cal_dash_err"]`.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+    """
     hass.data.setdefault(DOMAIN, {}).pop("cal_dash_err", None)
     try:
         from homeassistant.components import frontend
@@ -805,6 +1044,15 @@ async def _ensure_calendar_dashboard(hass: HomeAssistant) -> None:
         cal_panel_config = _make_panel_config("Calendar", "custom:unified-calendar-hub")
 
         def _write_cal_storage() -> None:
+            """Update `lovelace_dashboards` and write `.storage/lovelace.dashboard_calendar`.
+
+            Also deletes any obsolete `.storage/lovelace.calendar` file to
+            prevent route conflicts on HA startup.
+
+            Returns:
+                None.
+            """
+            # Purge any conflicting legacy entry and upsert the safe dashboard-calendar route
             ld_file = os.path.join(storage_dir, "lovelace_dashboards")
             if os.path.isfile(ld_file):
                 with open(ld_file, "r", encoding="utf-8-sig") as f:
@@ -829,6 +1077,7 @@ async def _ensure_calendar_dashboard(hass: HomeAssistant) -> None:
                 ld_data["data"]["items"] = items
                 save_storage_json_sync(ld_file, ld_data)
 
+            # Remove obsolete legacy storage file if present
             old_cal_file = os.path.join(storage_dir, "lovelace.calendar")
             if os.path.isfile(old_cal_file):
                 try:
@@ -845,9 +1094,10 @@ async def _ensure_calendar_dashboard(hass: HomeAssistant) -> None:
             }
             save_storage_json_sync(ds_file, ds_payload)
 
+        # Step 1: update disk storage cleanly
         await hass.async_add_executor_job(_write_cal_storage)
 
-        # Remove any conflicting panel at the built-in calendar route so /dashboard-calendar is the sole sidebar entry
+        # Step 2: remove any conflicting panel at the built-in calendar route so /dashboard-calendar is the sole sidebar entry
         panels = hass.data.get("frontend_panels", {})
         if isinstance(panels, dict) and "calendar" in panels:
             old_p = panels.get("calendar")
@@ -858,6 +1108,7 @@ async def _ensure_calendar_dashboard(hass: HomeAssistant) -> None:
                 except Exception:
                     pass
 
+        # Step 3: update live Lovelace dashboard registry and register the frontend sidebar panel
         ll = hass.data.get("lovelace")
         dash_dict = getattr(ll, "dashboards", None) if ll else None
         if isinstance(dash_dict, dict):
@@ -929,10 +1180,17 @@ HIDDEN_PANELS_FOR_RESTRICTED: list[str] = [
 
 
 async def _enforce_restricted_user_access(hass: HomeAssistant) -> dict[str, Any]:
-    """Enforce per-user dashboard visibility & frontend defaults from `.storage/user_access_hub.json`.
+    """Enforce per-user dashboard visibility and frontend defaults from storage.
 
     Delegates to `home_hub.admin.async_enforce_user_access` so boot, `?reload=1`,
-    `action=apply_user_access`, and the Admin Hub UI all share a single source of truth.
+    `action=apply_user_access`, and the Admin Hub UI all share a single source
+    of truth.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        Enforcement summary dictionary returned by `admin.async_enforce_user_access`.
     """
     from . import admin
 
@@ -940,7 +1198,15 @@ async def _enforce_restricted_user_access(hass: HomeAssistant) -> dict[str, Any]
 
 
 async def handle_apply_user_access(hass: HomeAssistant, request: Any) -> Any:
-    """HTTP action=apply_user_access — enforce per-user dashboard visibility and return summary."""
+    """HTTP `action=apply_user_access` handler to re-apply per-user visibility rules.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp HTTP request (unused; kept for dispatcher signature).
+
+    Returns:
+        aiohttp JSON response containing the enforcement summary dictionary.
+    """
     from aiohttp import web
 
     summary = await _enforce_restricted_user_access(hass)
@@ -948,13 +1214,27 @@ async def handle_apply_user_access(hass: HomeAssistant, request: Any) -> Any:
 
 
 async def _ensure_all_dashboards(hass: HomeAssistant) -> None:
-    """Sync all Lovelace resource URLs from versions.json and ensure enabled custom dashboards."""
+    """Sync all Lovelace resource URLs and provision every profile-enabled dashboard.
+
+    Consults `profile_config.get_enabled_dashboard_ids` to honor per-household
+    enabled dashboards, syncs `versions.json` into `.storage/lovelace_resources`,
+    provisions each enabled dashboard, and enforces per-user view allowlists last
+    so all view configs exist beforehand.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+    """
     from . import profile_config
     from .helpers.admin_helpers import DASHBOARD_CATALOG
 
+    # Resolve profile-enabled dashboard IDs before provisioning panels
     all_ids = [d["id"] for d in DASHBOARD_CATALOG]
     enabled = set(profile_config.get_enabled_dashboard_ids(all_ids))
 
+    # Sync frontend module/dashboard bundle URLs first so newly registered views resolve immediately
     await _sync_all_lovelace_resources(hass)
     ensure_map = (
         ("dashboard-vehicles", _ensure_vehicle_dashboard),
@@ -985,7 +1265,20 @@ def _purge_removed_dashboard_files_sync(
     target_ids: tuple[str, ...],
     target_urls: tuple[str, ...],
 ) -> None:
-    """Remove legacy dashboard entries and storage files synchronously in an executor."""
+    """Remove obsolete dashboard entries and storage files synchronously on disk.
+
+    Filters matching entries out of `.storage/lovelace_dashboards` atomically
+    and deletes superseded `.storage/lovelace.<legacy>` files if present.
+
+    Args:
+        storage_dir: Absolute path to Home Assistant's `.storage` directory.
+        target_ids: Legacy dashboard IDs to prune from `lovelace_dashboards`.
+        target_urls: Legacy dashboard URL paths to prune from `lovelace_dashboards`.
+
+    Returns:
+        None.
+    """
+    # Strip obsolete entries from the storage dashboard registry
     ld_file = os.path.join(storage_dir, "lovelace_dashboards")
     if os.path.isfile(ld_file):
         with open(ld_file, "r", encoding="utf-8-sig") as f:
@@ -998,6 +1291,7 @@ def _purge_removed_dashboard_files_sync(
         if len(new_items) != len(items):
             ld_data["data"]["items"] = new_items
             save_storage_json_sync(ld_file, ld_data)
+    # Delete orphaned per-dashboard view JSON files left behind by retired dashboards
     for fn in (
         "lovelace.dashboard_1",
         "lovelace.dashboard_dashboard",
@@ -1013,12 +1307,24 @@ def _purge_removed_dashboard_files_sync(
 
 
 async def _purge_removed_dashboards(hass: HomeAssistant) -> None:
-    """Remove obsolete dashboards, then ensure all active dashboards and Lovelace resources."""
+    """Remove obsolete dashboards from memory/disk, then sync all active dashboards.
+
+    Deletes legacy `LovelaceStorage` objects, unregisters their sidebar panels,
+    cleans their `.storage` files via `_purge_removed_dashboard_files_sync`,
+    and delegates to `_ensure_all_dashboards`.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None.
+    """
     try:
         from homeassistant.components import frontend
 
         target_ids = ("dashboard_1", "dashboard_dashboard", "dashboard_testing", "master_bedroom")
         target_urls = ("dashboard-1", "dashboard-dashboard", "dashboard-testing", "master-bedroom")
+        # Step 1: delete live Lovelace dashboard instances from hass.data["lovelace"]
         ll = hass.data.get("lovelace")
         dash_dict = getattr(ll, "dashboards", None) if ll else None
         if isinstance(dash_dict, dict):
@@ -1031,15 +1337,18 @@ async def _purge_removed_dashboards(hass: HomeAssistant) -> None:
                         pass
                 if u in dash_dict:
                     dash_dict.pop(u, None)
+        # Step 2: remove stale sidebar panels from frontend
         for u in target_urls:
             try:
                 frontend.async_remove_panel(hass, u, warn_if_unknown=False)
             except Exception:
                 pass
+        # Step 3: prune registry entries and files in .storage
         storage_dir = hass.config.path(".storage")
         await hass.async_add_executor_job(
             _purge_removed_dashboard_files_sync, storage_dir, target_ids, target_urls
         )
     except Exception:
         pass
+    # Step 4: synchronize current Lovelace resources, enabled panels, and user access policies
     await _ensure_all_dashboards(hass)

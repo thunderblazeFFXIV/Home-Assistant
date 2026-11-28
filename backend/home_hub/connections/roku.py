@@ -67,7 +67,22 @@ RTCP_CVER_PACKET = b"\x80\xcc\x00\x03\x00\x00\x00\x00CVER" + struct.pack(">I", 2
 
 
 async def _ecp2_one_shot(roku_ip: str, req_payload: dict[str, Any], timeout: float = 5.0) -> dict[str, Any]:
-    """Perform a single authenticated ECP-2 request over WebSocket and return the response dict."""
+    """Perform a single authenticated ECP-2 request over WebSocket and return the response dict.
+
+    Args:
+        roku_ip: Target Roku host or IP address.
+        req_payload: ECP-2 request dictionary (e.g., ``{"request": "query-apps"}``).
+        timeout: Per-step WebSocket connect/receive timeout in seconds.
+
+    Returns:
+        Decoded JSON response dict whose ``response-id`` matches the dispatched request.
+
+    Notes:
+        Opens a dedicated WebSocket to ``ws://<roku_ip>:8060/ecp-session`` with subprotocol
+        ``ecp-2`` and ``Origin: iOS``, completes Roku's SHA-1 challenge-response handshake,
+        and skips any unsolicited notification frames until ``response-id == "2"`` arrives.
+        Raises ``RuntimeError`` if the challenge is missing or authentication fails.
+    """
     async with aiohttp.ClientSession() as session:
         ecp_url = f"ws://{roku_ip}:8060/ecp-session"
         # Roku rejects ECP-2 WebSockets unless Origin matches an official mobile app value (e.g. "iOS").
@@ -77,6 +92,7 @@ async def _ecp2_one_shot(roku_ip: str, req_payload: dict[str, Any], timeout: flo
             headers={"Origin": "iOS"},
             timeout=timeout,
         ) as ws:
+            # Step 1: Read the server nonce challenge and answer with the salted auth digest.
             msg1 = await asyncio.wait_for(ws.receive_json(), timeout=timeout)
             challenge = msg1.get("param-challenge", "")
             if not challenge:
@@ -95,6 +111,7 @@ async def _ecp2_one_shot(roku_ip: str, req_payload: dict[str, Any], timeout: flo
             if str(msg2.get("status")) != "200":
                 raise RuntimeError(f"ECP-2 auth failed on {roku_ip}: {msg2}")
 
+            # Step 2: Dispatch caller's payload with request-id "2" and await matching reply.
             req = dict(req_payload)
             req["request-id"] = "2"
             await ws.send_str(json.dumps(req))
@@ -106,7 +123,21 @@ async def _ecp2_one_shot(roku_ip: str, req_payload: dict[str, Any], timeout: flo
 
 
 async def _ecp2_send_keys(roku_ip: str, keys: list[str], timeout: float = 5.0) -> int:
-    """Send a sequence of Roku keypresses over a single authenticated ECP-2 WebSocket session."""
+    """Send a sequence of Roku keypresses over a single authenticated ECP-2 WebSocket session.
+
+    Args:
+        roku_ip: Target Roku host or IP address.
+        keys: Ordered list of Roku ECP key tokens (e.g., ``["Lit_a", "Select"]``).
+        timeout: WebSocket connect and auth-handshake timeout in seconds.
+
+    Returns:
+        Number of keypress messages transmitted over the authenticated session.
+
+    Notes:
+        Reuses one authenticated ECP-2 connection for the entire key list, waits up to 1.5s
+        for each key's acknowledgment (continuing on per-key timeout), and paces multi-key
+        sequences by 30 ms so on-screen keyboards do not coalesce rapid characters.
+    """
     if not keys:
         return 0
     sent = 0
@@ -118,6 +149,7 @@ async def _ecp2_send_keys(roku_ip: str, keys: list[str], timeout: float = 5.0) -
             headers={"Origin": "iOS"},
             timeout=timeout,
         ) as ws:
+            # Complete ECP-2 challenge-response authentication once for the entire key batch.
             msg1 = await asyncio.wait_for(ws.receive_json(), timeout=timeout)
             challenge = msg1.get("param-challenge", "")
             if not challenge:
@@ -136,6 +168,7 @@ async def _ecp2_send_keys(roku_ip: str, keys: list[str], timeout: float = 5.0) -
             if str(msg2.get("status")) != "200":
                 raise RuntimeError(f"ECP-2 auth failed on {roku_ip}: {msg2}")
 
+            # Send each key sequentially with monotonically increasing request-ids starting at "2".
             for idx, k in enumerate(keys, start=2):
                 req_id = str(idx)
                 await ws.send_str(
@@ -167,7 +200,21 @@ async def roku_http_keypress(
     fallback_remote_entity: str = "",
     timeout: float = 2.5,
 ) -> None:
-    """Send a Roku ECP HTTP keypress with optional HA remote.send_command fallback."""
+    """Send a Roku ECP HTTP keypress with optional HA remote.send_command fallback.
+
+    Args:
+        hass: Active Home Assistant instance for the pooled HTTP session and fallback service.
+        roku_ip: Target Roku host or IP address (no-ops if empty).
+        key_name: Roku ECP key name (e.g., ``"Home"``, ``"Play"``).
+        fallback_remote_entity: Optional HA ``remote.*`` entity ID invoked if HTTP ECP fails.
+        timeout: HTTP POST timeout in seconds.
+
+    Returns:
+        None.
+
+    Notes:
+        Swallows both HTTP and fallback service exceptions so UI remote presses stay resilient.
+    """
     if not roku_ip:
         return
     try:
@@ -175,6 +222,7 @@ async def roku_http_keypress(
             async with session.post(f"http://{roku_ip}:8060/keypress/{key_name}", timeout=timeout) as _:
                 pass
     except Exception:
+        # Fall back to HA's native Roku remote entity if direct HTTP ECP is disabled or unreachable.
         if fallback_remote_entity:
             try:
                 await hass.services.async_call(
@@ -188,7 +236,15 @@ async def roku_http_keypress(
 
 
 async def roku_query_apps(roku_ip: str, *, timeout: float = 4.0) -> list[dict[str, str]]:
-    """Query installed Roku channels via ECP-2 query-apps."""
+    """Query installed Roku channels via ECP-2 query-apps.
+
+    Args:
+        roku_ip: Target Roku host or IP address.
+        timeout: ECP-2 request timeout in seconds.
+
+    Returns:
+        List of normalized channel dicts parsed from Roku's base64-encoded apps XML.
+    """
     resp = await _ecp2_one_shot(roku_ip, {"request": "query-apps"}, timeout=timeout)
     b64_data = resp.get("content-data", "")
     xml_text = base64.b64decode(b64_data).decode("utf-8", errors="replace")
@@ -196,7 +252,17 @@ async def roku_query_apps(roku_ip: str, *, timeout: float = 4.0) -> list[dict[st
 
 
 async def roku_query_icon(roku_ip: str, app_id: str, *, timeout: float = 5.0) -> tuple[bytes, str]:
-    """Fetch a Roku channel icon over ECP-2, returning (image_bytes, content_type)."""
+    """Fetch a Roku channel icon over ECP-2.
+
+    Args:
+        roku_ip: Target Roku host or IP address.
+        app_id: Numeric Roku channel ID string.
+        timeout: ECP-2 request timeout in seconds.
+
+    Returns:
+        Tuple ``(img_bytes, content_type)`` with raw decoded image bytes and MIME type
+        (defaulting to ``"image/png"``).
+    """
     resp = await _ecp2_one_shot(
         roku_ip,
         {"request": "query-icon", "param-channel-id": app_id},
@@ -218,11 +284,28 @@ async def roku_launch_app(
     allow_http_fallback: bool = False,
     timeout: float = 5.0,
 ) -> dict[str, Any]:
-    """Launch a Roku channel via ECP-2 (with optional HTTP ECP fallback)."""
+    """Launch a Roku channel via ECP-2 with optional deep-link params and HTTP ECP fallback.
+
+    Args:
+        hass: Active Home Assistant instance used if HTTP fallback is triggered.
+        roku_ip: Target Roku host or IP address.
+        app_id: Roku channel ID to launch.
+        content_id: Optional deep-link ``contentId`` passed in ``param-params``.
+        media_type: Optional deep-link ``mediaType`` (only sent when ``content_id`` is set).
+        allow_http_fallback: When True, falls back to ``POST /launch/<app_id>`` on ECP-2 error.
+        timeout: ECP-2 request timeout in seconds.
+
+    Returns:
+        ECP-2 response dict, or ``{"status": "200", "method": "http"}`` when HTTP fallback succeeds.
+
+    Notes:
+        Re-raises the ECP-2 exception when ``allow_http_fallback`` is False.
+    """
     payload: dict[str, Any] = {
         "request": "launch",
         "param-channel-id": str(app_id),
     }
+    # Attach JSON-encoded deep-link parameters when a specific title/content ID is requested.
     if content_id:
         params_obj: dict[str, str] = {"contentId": content_id}
         if media_type:
@@ -245,7 +328,22 @@ async def roku_send_type_keys(
     *,
     timeout: float = 5.0,
 ) -> tuple[str, int]:
-    """Send Roku keypress list via ECP-2 with HTTP ECP fallback. Returns (method, sent_count)."""
+    """Send a Roku keypress list via ECP-2 with legacy HTTP ECP fallback.
+
+    Args:
+        hass: Active Home Assistant instance for the pooled HTTP fallback session.
+        roku_ip: Target Roku host or IP address.
+        roku_keys: Ordered list of Roku ECP key tokens to transmit.
+        timeout: ECP-2 session timeout in seconds.
+
+    Returns:
+        Tuple ``(method, sent_count)`` where ``method`` is ``"ecp2"`` or ``"http"`` and
+        ``sent_count`` is the number of keys acknowledged/accepted.
+
+    Notes:
+        Prefers authenticated ECP-2 (required by modern Roku OS for text entry) and falls
+        back to paced HTTP ``/keypress/<k>`` POSTs if ECP-2 fails.
+    """
     try:
         sent_cnt = await _ecp2_send_keys(roku_ip, roku_keys, timeout=timeout)
         return "ecp2", sent_cnt
@@ -260,6 +358,7 @@ async def roku_send_type_keys(
                 ) as resp:
                     if resp.status < 400:
                         sent_cnt += 1
+                # Mirror ECP-2's 30ms inter-key pacing so Roku UI does not drop rapid letters.
                 if len(roku_keys) > 1:
                     await asyncio.sleep(0.03)
         return "http", sent_cnt
@@ -272,13 +371,38 @@ class _RtpProtocol(asyncio.DatagramProtocol):
     """UDP DatagramProtocol forwarding incoming Roku RTP packets to the session."""
 
     def __init__(self, session: RokuHeadphonesSession) -> None:
+        """Bind the protocol adapter to its owning ``RokuHeadphonesSession``.
+
+        Args:
+            session: Active Private Listening session that decodes incoming RTP packets.
+
+        Returns:
+            None.
+        """
         self.session = session
         self.transport: asyncio.DatagramTransport | None = None
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        """Store the bound UDP datagram transport once asyncio attaches the socket.
+
+        Args:
+            transport: Asyncio datagram transport created by ``create_datagram_endpoint``.
+
+        Returns:
+            None.
+        """
         self.transport = transport  # type: ignore[assignment]
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        """Forward each received UDP RTP datagram to the owning session.
+
+        Args:
+            data: Raw UDP packet bytes received on the local RTP port.
+            addr: Sender ``(ip, port)`` tuple.
+
+        Returns:
+            None.
+        """
         self.session.on_rtp_datagram(data, addr)
 
 
@@ -286,13 +410,38 @@ class _RtcpProtocol(asyncio.DatagramProtocol):
     """UDP DatagramProtocol forwarding incoming Roku RTCP control packets to the session."""
 
     def __init__(self, session: RokuHeadphonesSession) -> None:
+        """Bind the protocol adapter to its owning ``RokuHeadphonesSession``.
+
+        Args:
+            session: Active Private Listening session that handles RTCP APP acknowledgments.
+
+        Returns:
+            None.
+        """
         self.session = session
         self.transport: asyncio.DatagramTransport | None = None
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
+        """Store the bound UDP datagram transport once asyncio attaches the socket.
+
+        Args:
+            transport: Asyncio datagram transport created by ``create_datagram_endpoint``.
+
+        Returns:
+            None.
+        """
         self.transport = transport  # type: ignore[assignment]
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
+        """Forward each received UDP RTCP datagram to the owning session.
+
+        Args:
+            data: Raw UDP packet bytes received on the local RTCP port.
+            addr: Sender ``(ip, port)`` tuple.
+
+        Returns:
+            None.
+        """
         self.session.on_rtcp_datagram(data, addr)
 
 
@@ -300,6 +449,20 @@ class RokuHeadphonesSession:
     """Manages an active Roku Private Listening (Headphones Mode) session."""
 
     def __init__(self, hass: HomeAssistant, roku_ip: str, browser_ws: web.WebSocketResponse) -> None:
+        """Initialize UDP/ECP state, PCM send queue, and PyAV Opus-to-PCM decoder pipeline.
+
+        Args:
+            hass: Active Home Assistant instance.
+            roku_ip: Target Roku host or IP address to stream audio from.
+            browser_ws: Open aiohttp server WebSocket connected to the browser audio client.
+
+        Returns:
+            None.
+
+        Notes:
+            Resolves the outbound local LAN IP toward ``roku_ip`` and initializes a PyAV
+            Opus decoder and 48 kHz stereo signed 16-bit interleaved PCM resampler.
+        """
         self.hass = hass
         self.roku_ip = roku_ip
         self.browser_ws = browser_ws
@@ -321,6 +484,7 @@ class RokuHeadphonesSession:
 
         self._tasks: list[asyncio.Task[Any]] = []
         self._pcm_buffer = bytearray()
+        # Bounded queue (~800ms at 20ms/chunk) caps audio latency if the browser falls behind.
         self._send_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=40)
 
         # Initialize PyAV Opus decoder (48kHz stereo signed 16-bit interleaved PCM)
@@ -330,7 +494,19 @@ class RokuHeadphonesSession:
         self._resampler = av.AudioResampler(format="s16", layout="stereo", rate=48000)
 
     def on_rtcp_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
-        """Process incoming RTCP APP acknowledgments (XDLY/NCLI) from the Roku."""
+        """Process incoming RTCP APP acknowledgments (XDLY/NCLI) from the Roku.
+
+        Args:
+            data: Raw RTCP packet bytes received on either the RTCP or multiplexed RTP socket.
+            addr: Sender ``(ip, port)`` tuple.
+
+        Returns:
+            None.
+
+        Notes:
+            Signals ``self.got_xdly`` or ``self.got_ncli`` when Roku acknowledges the
+            ``VDLY`` (A/V delay) or ``CVER`` (client version) RTCP APP control messages.
+        """
         self.rtcp_packets_received += 1
         # PT 204 = RTCP APP; Roku replies XDLY to VDLY and NCLI to CVER.
         if len(data) >= 12 and data[1] == 204:
@@ -341,7 +517,20 @@ class RokuHeadphonesSession:
                 self.got_ncli.set()
 
     def on_rtp_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
-        """Decode an incoming RTP Opus packet into 20ms PCM chunks queued for the browser."""
+        """Decode an incoming RTP Opus packet into 20ms PCM chunks queued for the browser.
+
+        Args:
+            data: Raw UDP datagram received on ``LOCAL_RTP_PORT``.
+            addr: Sender ``(ip, port)`` tuple.
+
+        Returns:
+            None.
+
+        Notes:
+            Demultiplexes RTCP packets (payload types 200-204) onto ``on_rtcp_datagram``,
+            strips RFC 3550 fixed/CSRC/extension headers for Opus PT 97, resamples via PyAV
+            to 48 kHz stereo s16 PCM, and drops oldest queued chunks on backpressure.
+        """
         if self.closed or len(data) < 12:
             return
         # Demux RTCP packets (PT 200-204) when Roku multiplexes them onto the RTP port.
@@ -403,7 +592,15 @@ class RokuHeadphonesSession:
                 _LOGGER.warning("Opus decode error: %s", err)
 
     async def _ws_sender_loop(self) -> None:
-        """Drain decoded PCM audio frames onto the browser WebSocket."""
+        """Drain decoded PCM audio frames onto the browser WebSocket.
+
+        Returns:
+            None.
+
+        Notes:
+            Re-raises ``asyncio.CancelledError`` on teardown and calls ``self.stop()`` if
+            writing to the browser WebSocket raises (e.g., client disconnected).
+        """
         while not self.closed and not self.browser_ws.closed:
             try:
                 chunk = await self._send_queue.get()
@@ -417,9 +614,21 @@ class RokuHeadphonesSession:
                 break
 
     async def start(self) -> None:
-        """Bind RTP/RTCP sockets, authenticate ECP-2, enable datagram audio, and spawn background loops."""
+        """Bind RTP/RTCP sockets, authenticate ECP-2, enable datagram audio, and spawn background loops.
+
+        Returns:
+            None.
+
+        Notes:
+            Binds local UDP ports 6970 (RTP) and 6971 (RTCP) with ``SO_REUSEADDR``/``SO_REUSEPORT``,
+            authenticates over ECP-2, sends ``set-audio-output`` with ``datagram`` targeting
+            ``<local_ip>:6970:97:960``, notifies the browser client, and starts the WebSocket
+            sender, RTCP RR keepalive, RTCP APP handshake, and ECP reader tasks.
+            Raises ``RuntimeError`` if ECP-2 challenge, auth, or ``set-audio-output`` fails.
+        """
         loop = asyncio.get_running_loop()
 
+        # Bind UDP RTP (6970) and RTCP (6971) sockets before requesting datagram output from Roku.
         rtp_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         rtp_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
@@ -441,6 +650,7 @@ class RokuHeadphonesSession:
         self.rtp_transport, _ = await loop.create_datagram_endpoint(lambda: _RtpProtocol(self), sock=rtp_sock)
         self.rtcp_transport, _ = await loop.create_datagram_endpoint(lambda: _RtcpProtocol(self), sock=rtcp_sock)
 
+        # Open and authenticate the persistent ECP-2 WebSocket session used to keep audio routing active.
         self.ecp_session = aiohttp.ClientSession()
         ecp_url = f"ws://{self.roku_ip}:8060/ecp-session"
         self.ecp_ws = await self.ecp_session.ws_connect(
@@ -481,6 +691,7 @@ class RokuHeadphonesSession:
         if str(msg3.get("status")) != "200":
             raise RuntimeError(f"ECP set-audio-output failed: {msg3}")
 
+        # Signal audio format to the browser before enabling RTP decoding and background tasks.
         await self.browser_ws.send_json({
             "type": "state",
             "state": "streaming",
@@ -497,18 +708,38 @@ class RokuHeadphonesSession:
         self._tasks.append(asyncio.create_task(self._ecp_reader_loop()))
 
     def _send_rtcp(self, packet: bytes) -> None:
-        """Transmit an RTCP packet from the RTP socket so Roku matches our registered source port."""
+        """Transmit an RTCP packet from the RTP socket so Roku matches our registered source port.
+
+        Args:
+            packet: Raw RTCP packet bytes to send to ``(self.roku_ip, self.remote_rtcp_port)``.
+
+        Returns:
+            None.
+        """
         if self.rtp_transport is not None and not self.closed:
             self.rtp_transport.sendto(packet, (self.roku_ip, self.remote_rtcp_port))
 
     async def _rtcp_rr_loop(self) -> None:
-        """Send 1 Hz RTCP Receiver Reports to prevent Roku from timing out Private Listening."""
+        """Send 1 Hz RTCP Receiver Reports to prevent Roku from timing out Private Listening.
+
+        Returns:
+            None.
+        """
         while not self.closed:
             self._send_rtcp(RTCP_RR_PACKET)
             await asyncio.sleep(1.0)
 
     async def _rtcp_handshake(self) -> None:
-        """Complete Roku's VDLY->XDLY and CVER->NCLI RTCP APP handshake with retries."""
+        """Complete Roku's VDLY->XDLY and CVER->NCLI RTCP APP handshake with retries.
+
+        Returns:
+            None.
+
+        Notes:
+            Sends up to 6 retries (1s apart) for ``VDLY`` (A/V delay) until ``XDLY`` arrives,
+            then up to 6 retries for ``CVER`` (client version) until ``NCLI`` arrives.
+        """
+        # Phase 1: Negotiate A/V sync delay (VDLY -> XDLY).
         for _ in range(6):
             if self.closed:
                 return
@@ -519,6 +750,7 @@ class RokuHeadphonesSession:
             except asyncio.TimeoutError:
                 pass
 
+        # Phase 2: Announce Private Listening client version (CVER -> NCLI).
         for _ in range(6):
             if self.closed:
                 return
@@ -530,7 +762,15 @@ class RokuHeadphonesSession:
                 pass
 
     async def _ecp_reader_loop(self) -> None:
-        """Keep reading the ECP-2 WebSocket until Roku or local teardown closes it."""
+        """Keep reading the ECP-2 WebSocket until Roku or local teardown closes it.
+
+        Returns:
+            None.
+
+        Notes:
+            Draining inbound ECP-2 frames keeps aiohttp's WebSocket ping/pong active while
+            Private Listening is streaming.
+        """
         if self.ecp_ws is None:
             return
         try:
@@ -541,7 +781,15 @@ class RokuHeadphonesSession:
             pass
 
     async def stop(self) -> None:
-        """Cancel background tasks, send RTCP BYE to restore TV speakers, and close transports."""
+        """Cancel background tasks, send RTCP BYE to restore TV speakers, and close transports.
+
+        Returns:
+            None.
+
+        Notes:
+            Idempotent; safe to call multiple times from both WebSocket disconnect handlers
+            and internal error paths.
+        """
         if self.closed:
             return
         self.closed = True
@@ -550,6 +798,7 @@ class RokuHeadphonesSession:
             t.cancel()
         self._tasks.clear()
 
+        # Notify Roku with RTCP BYE so the TV unmutes its local speakers immediately.
         try:
             if self.rtp_transport is not None:
                 self.rtp_transport.sendto(RTCP_BYE_PACKET, (self.roku_ip, self.remote_rtcp_port))
@@ -573,7 +822,19 @@ class RokuHeadphonesSession:
 
 
 def _send_wol_packets_sync(mac_list: list[str], bursts: int = 1) -> list[str]:
-    """Send a single synchronous Wake-on-LAN UDP magic packet burst (no blocking sleep)."""
+    """Send synchronous Wake-on-LAN UDP magic packet bursts without blocking sleeps.
+
+    Args:
+        mac_list: List of target MAC address strings.
+        bursts: Number of consecutive transmit bursts (clamped to >= 1).
+
+    Returns:
+        Deduplicated list of normalized MAC strings for which magic packets were sent.
+
+    Notes:
+        Broadcasts each 102-byte magic packet to both ``255.255.255.255`` and the configured
+        directed LAN broadcast address on UDP ports 9 and 7 for broad NIC compatibility.
+    """
     sent: list[str] = []
     valid = build_wol_magic_packets(mac_list)
     if not valid:
@@ -604,7 +865,17 @@ async def async_send_wol_packets(
     bursts: int = 3,
     interval_sec: float = 0.15,
 ) -> list[str]:
-    """Send Wake-on-LAN UDP magic packet bursts spaced with non-blocking asyncio.sleep."""
+    """Send Wake-on-LAN UDP magic packet bursts spaced with non-blocking asyncio.sleep.
+
+    Args:
+        hass: Active Home Assistant instance used to offload socket I/O to the executor.
+        mac_list: List of target MAC address strings.
+        bursts: Number of spaced bursts to transmit (clamped to >= 1).
+        interval_sec: Non-blocking delay in seconds between consecutive bursts.
+
+    Returns:
+        Deduplicated list of MAC strings transmitted across all bursts.
+    """
     sent: list[str] = []
     count = max(1, bursts)
     for b_idx in range(count):
@@ -618,7 +889,19 @@ async def async_send_wol_packets(
 
 
 async def _find_live_ip_for_macs(hass: HomeAssistant, mac_list: list[str]) -> str:
-    """Query HA's asuswrt integration for the current DHCP IP of any matching MAC."""
+    """Query HA's asuswrt integration for the current DHCP IP of any matching MAC.
+
+    Args:
+        hass: Active Home Assistant instance holding configured ``asuswrt`` config entries.
+        mac_list: Candidate TV MAC addresses (wired and/or Wi-Fi) to match case-insensitively.
+
+    Returns:
+        First non-zero IPv4 address string found for a matching MAC, or ``""`` if unavailable.
+
+    Notes:
+        Swallows integration/timeout errors so wake watchers degrade gracefully when the
+        router integration is absent or temporarily unreachable.
+    """
     mac_set = {m.strip().lower() for m in mac_list if m.strip()}
     if not mac_set:
         return ""
@@ -641,7 +924,16 @@ async def _find_live_ip_for_macs(hass: HomeAssistant, mac_list: list[str]) -> st
 
 
 async def _probe_tcp_any(host: str, ports: tuple[int, ...] = (3000, 3001), timeout: float = 0.75) -> bool:
-    """Return True as soon as any TCP port in `ports` accepts a connection (used for webOS SSAP)."""
+    """Return True as soon as any TCP port in ``ports`` accepts a connection.
+
+    Args:
+        host: Target hostname or IP address (returns False immediately if empty).
+        ports: Ordered tuple of TCP ports to probe (defaults to webOS SSAP 3000/3001).
+        timeout: Per-port connection timeout in seconds.
+
+    Returns:
+        True if any port accepted a TCP handshake; False otherwise.
+    """
     if not host:
         return False
     for port in ports:
@@ -664,7 +956,22 @@ async def _launch_webos_app_on_entity(
     launch_source: str = "",
     launch_app_id: str = "",
 ) -> bool:
-    """Launch an app/input on an LG webOS entity via source_list match, SSAP launcher, or raw source."""
+    """Launch an app or input on an LG webOS entity via source_list match, SSAP launcher, or raw source.
+
+    Args:
+        hass: Active Home Assistant instance.
+        entity_id: Target ``media_player.*`` webOS entity ID.
+        launch_source: Human-readable input or app name to match against ``source_list``.
+        launch_app_id: Explicit webOS app ID for ``system.launcher/launch`` fallback.
+
+    Returns:
+        True if any launch strategy succeeded without raising; False otherwise.
+
+    Notes:
+        Tries strategies in priority order: (1) exact/substring match in HA's ``source_list``
+        via ``media_player.select_source``, (2) ``webostv.command`` ``system.launcher/launch``,
+        and (3) raw ``launch_source`` passed directly to ``media_player.select_source``.
+    """
     st = hass.states.get(entity_id)
     src_list = list(st.attributes.get("source_list") or []) if st else []
     matched_src = ""
@@ -681,6 +988,7 @@ async def _launch_webos_app_on_entity(
                     matched_src = str(s)
                     break
 
+    # Strategy 1: Select a verified entry from the entity's current source_list.
     if matched_src:
         try:
             await hass.services.async_call(
@@ -693,6 +1001,7 @@ async def _launch_webos_app_on_entity(
         except Exception as err:
             _LOGGER.warning("webOS select_source(%s) failed on %s: %s", matched_src, entity_id, err)
 
+    # Strategy 2: Launch directly by webOS application ID over SSAP.
     if launch_app_id:
         try:
             await hass.services.async_call(
@@ -709,6 +1018,7 @@ async def _launch_webos_app_on_entity(
         except Exception as err:
             _LOGGER.warning("webOS system.launcher/launch(%s) failed on %s: %s", launch_app_id, entity_id, err)
 
+    # Strategy 3: Attempt raw source selection in case source_list has not populated yet after boot.
     if launch_source and not matched_src:
         try:
             await hass.services.async_call(
@@ -730,7 +1040,22 @@ def _schedule_webos_wake_and_sync(
     launch_source: str = "",
     launch_app_id: str = "",
 ) -> None:
-    """Spawn a background watcher that reconciles DHCP IP drift, reloads webostv on boot, and launches an app."""
+    """Spawn a background watcher that reconciles DHCP IP drift, reloads webostv on boot, and launches an app.
+
+    Args:
+        hass: Active Home Assistant instance.
+        entity_id: Target ``media_player.*`` webOS entity ID to monitor.
+        mac_list: TV MAC addresses used to detect DHCP IP changes via ``asuswrt``.
+        launch_source: Optional input/app source name to select once the TV comes online.
+        launch_app_id: Optional webOS app ID to launch once the TV comes online.
+
+    Returns:
+        None.
+
+    Notes:
+        Side effects: cancels any prior wake task for ``entity_id`` stored in
+        ``hass.data[DOMAIN]["webos_wake_tasks"]`` and schedules a new background watcher task.
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
     tasks_map: dict[str, asyncio.Task[Any]] = domain_data.setdefault("webos_wake_tasks", {})
     # Supersede any prior wake watcher for the same TV so concurrent wake presses do not race.
@@ -739,7 +1064,16 @@ def _schedule_webos_wake_and_sync(
         old_task.cancel()
 
     async def _watcher() -> None:
-        """Poll up to 42s for webOS boot, reload the config entry once SSAP responds, then launch."""
+        """Poll up to 42s for webOS boot, reload the config entry once SSAP responds, then launch.
+
+        Returns:
+            None.
+
+        Notes:
+            Checks ``asuswrt`` every 3s for DHCP IP drift (updating the ``webostv`` config
+            entry if changed), triggers up to 3 ``webostv`` reloads once SSAP TCP 3000/3001
+            accepts connections, and retries the requested app/source launch once if needed.
+        """
         try:
             deadline = time.monotonic() + 42.0
             reloads_done = 0
@@ -751,6 +1085,7 @@ def _schedule_webos_wake_and_sync(
             while time.monotonic() < deadline:
                 st = hass.states.get(entity_id)
                 if st is not None and _is_tv_state_active(st.state):
+                    # Wait briefly after entity activation so webOS finishes initializing SSAP services.
                     if launch_source or launch_app_id:
                         await asyncio.sleep(1.0)
                         ok = await _launch_webos_app_on_entity(hass, entity_id, launch_source, launch_app_id)
@@ -807,7 +1142,22 @@ async def webos_send_type_input(
     text: str = "",
     special_key: str = "",
 ) -> None:
-    """Send text or special navigation/IME keys to an LG webOS TV entity."""
+    """Send text or special navigation/IME keys to an LG webOS TV entity.
+
+    Args:
+        hass: Active Home Assistant instance.
+        tv_entity: Target ``media_player.*`` webOS entity ID.
+        text: Optional literal text appended via ``com.webos.service.ime/insertText`` (``replace=0``).
+        special_key: Optional special key name (``"backspace"``, ``"enter"``/``"return"``,
+            ``"select"``/``"ok"``/``"search"``, or ``"back"``).
+
+    Returns:
+        None.
+
+    Notes:
+        Text insertion and backspace/enter use webOS IME SSAP commands, while select/back
+        dispatch hardware remote buttons via ``webostv.button``.
+    """
     if text:
         await hass.services.async_call(
             "webostv",
@@ -862,7 +1212,20 @@ async def webos_send_type_input(
 
 
 def vizio_lookup_connection(hass: HomeAssistant, tv_entity: str, tv_remote: str) -> tuple[str, str]:
-    """Look up Vizio SmartCast host and auth token from HA's vizio config entry."""
+    """Look up Vizio SmartCast host and auth token from HA's vizio config entry.
+
+    Args:
+        hass: Active Home Assistant instance holding the entity and config registries.
+        tv_entity: Primary Vizio ``media_player.*`` entity ID.
+        tv_remote: Fallback Vizio ``remote.*`` entity ID.
+
+    Returns:
+        Tuple ``(vizio_host, vizio_token)`` where either element may be ``""`` if not found.
+
+    Notes:
+        Checks both ``access_token`` (current HA schema) and ``auth_token`` (legacy schema)
+        on the owning ``vizio`` config entry.
+    """
     vizio_host = ""
     vizio_token = ""
     try:
@@ -896,7 +1259,23 @@ async def vizio_send_key_command(
     text: str = "",
     special_key: str = "",
 ) -> tuple[str, int] | None:
-    """Send SmartCast key_command batches to a Vizio TV. Returns (normalized_host, sent_count) or None."""
+    """Send SmartCast key_command batches to a Vizio TV.
+
+    Args:
+        hass: Active Home Assistant instance for the pooled HTTPS session.
+        vizio_host: Vizio host or ``host:port`` string.
+        vizio_token: SmartCast ``AUTH`` header token (optional if pairing is disabled).
+        text: Optional literal text string converted to SmartCast key codes.
+        special_key: Optional special key identifier (e.g., ``"backspace"``, ``"enter"``).
+
+    Returns:
+        Tuple ``(normalized_host_port, sent_count)``, or ``None`` if ``vizio_host`` is empty
+        or ``build_vizio_keylist`` yields no keys.
+
+    Notes:
+        Transmits keys in 6-item PUT batches spaced by 60 ms so SmartCast on-screen keyboards
+        do not drop characters, using ``ssl=False`` for Vizio's self-signed HTTPS certificate.
+    """
     keylist = build_vizio_keylist(text=text, special_key=special_key)
     if not vizio_host or not keylist:
         return None
@@ -933,7 +1312,19 @@ async def vizio_get_audio_settings(
     *,
     timeout: float = 4.0,
 ) -> dict[str, Any] | None:
-    """Read Vizio SmartCast /menu_native/dynamic/tv_settings/audio (non-mutating)."""
+    """Read Vizio SmartCast `/menu_native/dynamic/tv_settings/audio` (non-mutating).
+
+    Args:
+        hass: Active Home Assistant instance for the pooled HTTPS session.
+        vizio_host: Vizio host or ``host:port`` string.
+        vizio_token: SmartCast ``AUTH`` header token.
+        timeout: HTTP GET timeout in seconds.
+
+    Returns:
+        Dict with keys ``host``, ``status``, and normalized ``items`` list (each item having
+        ``cname``, ``name``, ``value``, ``type``, ``min``, ``max``, ``enabled``); or
+        ``{"error": ..., "host": ...}`` on HTTP >= 400; or ``None`` if ``vizio_host`` is empty.
+    """
     if not vizio_host:
         return None
     host_port = vizio_host if ":" in vizio_host else f"{vizio_host}:{env_config.VIZIO_DEFAULT_PORT}"
@@ -973,7 +1364,23 @@ async def vizio_get_volume_info(
     *,
     timeout: float = 3.0,
 ) -> dict[str, Any]:
-    """Read live Vizio SmartCast volume, hashval, and enabled flag directly from the TV."""
+    """Read live Vizio SmartCast volume, hashval, and enabled flag directly from the TV.
+
+    Args:
+        hass: Active Home Assistant instance for the pooled HTTPS session.
+        vizio_host: Vizio host or ``host:port`` string.
+        vizio_token: SmartCast ``AUTH`` header token.
+        timeout: Per-endpoint HTTP GET timeout in seconds.
+
+    Returns:
+        Dict with keys ``volume`` (int 0..100 or None), ``hashval`` (int | None),
+        ``enabled`` (str | None), ``tv_speakers`` (str | None, omitted when ``vizio_host`` is
+        empty), and ``host`` (normalized ``host:port``, omitted when ``vizio_host`` is empty).
+
+    Notes:
+        Probes three ``menu_native`` paths in priority order to support both Vizio TVs and
+        SmartCast soundbars, stopping as soon as a numeric ``volume`` item is found.
+    """
     if not vizio_host:
         return {"volume": None, "hashval": None, "enabled": None}
     host_port = vizio_host if ":" in vizio_host else f"{vizio_host}:{env_config.VIZIO_DEFAULT_PORT}"
@@ -982,6 +1389,14 @@ async def vizio_get_volume_info(
         headers["AUTH"] = vizio_token
 
     async def _fetch_endpoint(path: str) -> list[dict[str, Any]]:
+        """Fetch and extract dict entries from ``ITEMS`` at a SmartCast ``menu_native`` path.
+
+        Args:
+            path: Relative SmartCast API path beginning with ``/``.
+
+        Returns:
+            List of ``ITEMS`` dicts from the JSON response, or ``[]`` on HTTP >= 400.
+        """
         url = f"https://{host_port}{path}"
         async with _pooled_session(hass) as session:
             async with session.get(
@@ -1044,7 +1459,18 @@ async def vizio_set_mute(
     muted: bool = False,
     timeout: float = 3.0,
 ) -> bool:
-    """Send explicit SmartCast MUTE_OFF (5, 2) or MUTE_ON (5, 3) keypress (idempotent)."""
+    """Send explicit SmartCast MUTE_OFF (5, 2) or MUTE_ON (5, 3) keypress (idempotent).
+
+    Args:
+        hass: Active Home Assistant instance for the pooled HTTPS session.
+        vizio_host: Vizio host or ``host:port`` string.
+        vizio_token: SmartCast ``AUTH`` header token.
+        muted: True to send discrete ``MUTE_ON`` (code 3); False for ``MUTE_OFF`` (code 2).
+        timeout: HTTP PUT timeout in seconds.
+
+    Returns:
+        True if SmartCast returned HTTP < 400; False on missing host, HTTP error, or exception.
+    """
     if not vizio_host:
         return False
     host_port = vizio_host if ":" in vizio_host else f"{vizio_host}:{env_config.VIZIO_DEFAULT_PORT}"
@@ -1052,6 +1478,7 @@ async def vizio_set_mute(
     headers = {"Content-Type": "application/json"}
     if vizio_token:
         headers["AUTH"] = vizio_token
+    # Discrete codeset 5 commands: 3 = MUTE_ON, 2 = MUTE_OFF (non-toggling).
     code = 3 if muted else 2
     try:
         async with _pooled_session(hass) as session:
@@ -1074,7 +1501,18 @@ async def vizio_get_live_audio_state(
     *,
     timeout: float = 2.5,
 ) -> dict[str, Any]:
-    """Quickly read live Vizio volume & mute state (works even in Quick Start standby)."""
+    """Quickly read live Vizio volume and mute state in parallel (works in Quick Start standby).
+
+    Args:
+        hass: Active Home Assistant instance for the pooled HTTPS session.
+        vizio_host: Vizio host or ``host:port`` string.
+        vizio_token: SmartCast ``AUTH`` header token.
+        timeout: Per-request HTTP GET timeout in seconds.
+
+    Returns:
+        Dict with keys ``volume`` (int | None), ``muted`` (bool | None), ``enabled``
+        (str | None), and ``host`` (normalized ``host:port``, omitted if ``vizio_host`` is empty).
+    """
     if not vizio_host:
         return {"volume": None, "muted": None, "enabled": None}
     host_port = vizio_host if ":" in vizio_host else f"{vizio_host}:{env_config.VIZIO_DEFAULT_PORT}"
@@ -1083,6 +1521,11 @@ async def vizio_get_live_audio_state(
         headers["AUTH"] = vizio_token
 
     async def _get_mute() -> bool | None:
+        """Query the SmartCast audio mute setting and normalize its string value to bool.
+
+        Returns:
+            True if muted, False if unmuted, or ``None`` if unreachable or unrecognized.
+        """
         url = f"https://{host_port}/menu_native/dynamic/tv_settings/audio/mute"
         try:
             async with _pooled_session(hass) as session:
@@ -1125,7 +1568,18 @@ async def vizio_get_power_and_input(
     *,
     timeout: float = 2.5,
 ) -> dict[str, Any]:
-    """Read live Vizio SmartCast power state and current HDMI input in parallel."""
+    """Read live Vizio SmartCast power state and current HDMI input in parallel.
+
+    Args:
+        hass: Active Home Assistant instance for the pooled HTTPS session.
+        vizio_host: Vizio host or ``host:port`` string.
+        vizio_token: SmartCast ``AUTH`` header token.
+        timeout: Per-request HTTP GET timeout in seconds.
+
+    Returns:
+        Dict with keys ``power_on`` (bool | None), ``current_input`` (str | None), and
+        ``host`` (normalized ``host:port`` or ``""``).
+    """
     if not vizio_host:
         return {"power_on": None, "current_input": None, "host": ""}
     host_port = vizio_host if ":" in vizio_host else f"{vizio_host}:{env_config.VIZIO_DEFAULT_PORT}"
@@ -1134,6 +1588,11 @@ async def vizio_get_power_and_input(
         headers["AUTH"] = vizio_token
 
     async def _fetch_power() -> bool | None:
+        """Query SmartCast ``/state/device/power_mode`` and interpret its value as a boolean.
+
+        Returns:
+            True when powered on, False when in standby/off, or ``None`` on error.
+        """
         url = f"https://{host_port}/state/device/power_mode"
         try:
             async with _pooled_session(hass) as session:
@@ -1161,6 +1620,11 @@ async def vizio_get_power_and_input(
         return None
 
     async def _fetch_input() -> str | None:
+        """Query SmartCast ``devices/current_input`` to read the active HDMI/input label.
+
+        Returns:
+            Non-empty input name string, or ``None`` if unavailable or on error.
+        """
         url = f"https://{host_port}/menu_native/dynamic/tv_settings/devices/current_input"
         try:
             async with _pooled_session(hass) as session:
@@ -1201,7 +1665,21 @@ async def vizio_send_volume_steps(
     chunk_delay: float = 0.12,
     timeout: float = 4.0,
 ) -> int:
-    """Send paced Vizio SmartCast VOL_UP/VOL_DOWN keypresses in CEC-safe small chunks."""
+    """Send paced Vizio SmartCast VOL_UP/VOL_DOWN keypresses in CEC-safe small chunks.
+
+    Args:
+        hass: Active Home Assistant instance for the pooled HTTPS session.
+        vizio_host: Vizio host or ``host:port`` string.
+        vizio_token: SmartCast ``AUTH`` header token.
+        direction: Positive for ``VOL_UP`` (codeset 5, code 1); negative for ``VOL_DOWN`` (code 0).
+        count: Total number of volume keypresses to transmit.
+        chunk_size: Number of keys per PUT ``KEYLIST`` (clamped to 1..6).
+        chunk_delay: Inter-batch delay in seconds to avoid overflowing HDMI-CEC queues.
+        timeout: Per-PUT HTTP timeout in seconds.
+
+    Returns:
+        Total number of keypresses acknowledged with HTTP < 400.
+    """
     if not vizio_host or count <= 0 or direction == 0:
         return 0
     host_port = vizio_host if ":" in vizio_host else f"{vizio_host}:{env_config.VIZIO_DEFAULT_PORT}"
@@ -1209,6 +1687,7 @@ async def vizio_send_volume_steps(
     headers = {"Content-Type": "application/json"}
     if vizio_token:
         headers["AUTH"] = vizio_token
+    # Codeset 5: code 1 = VOL_UP, code 0 = VOL_DOWN.
     code = 1 if direction > 0 else 0
     key_obj = {"CODESET": 5, "CODE": code, "ACTION": "KEYPRESS"}
     csize = max(1, min(6, int(chunk_size)))
@@ -1246,10 +1725,28 @@ async def vizio_set_volume_closed_loop(
 ) -> dict[str, Any]:
     """Set Vizio volume accurately across both internal TV speakers and HDMI-ARC CEC soundbars.
 
-    Tries direct SmartCast MODIFY when volume setting is enabled (internal speakers),
-    then falls back to hardware-matched paced closed-loop stepping that prevents CEC queue
-    overflow, enforces `max_volume` ceiling trims if CEC overshoots, auto-unmutes when
-    moving up from 0, and filters transient 0s.
+    Args:
+        hass: Active Home Assistant instance for the pooled HTTPS session.
+        vizio_host: Vizio host or ``host:port`` string.
+        vizio_token: SmartCast ``AUTH`` header token.
+        target_vol: Requested target volume (clamped to ``0..max_volume``).
+        timeout: Per-request HTTP timeout in seconds.
+        ha_read_volume: Optional async zero-arg fallback callable returning HA's volume (0..100)
+            when SmartCast volume endpoints return ``None``.
+        on_unmuted: Optional async zero-arg callback invoked after sending discrete ``MUTE_OFF``.
+        max_volume: Safety volume ceiling (clamped to 1..100) enforced via trim passes if CEC overshoots.
+
+    Returns:
+        Dict with ``ok`` (bool), ``target`` (int), and on success ``volume`` (int), ``method``
+        (``"noop"``, ``"modify"``, or ``"closed_loop"``), ``steps_sent`` (int), ``unmuted``
+        (bool), plus ``initial``, ``modify_status``, and ``passes`` audit details when applicable;
+        on failure returns ``ok: False``, ``error``, ``target``, and optionally ``host``.
+
+    Notes:
+        Tries direct SmartCast ``MODIFY`` when the TV's volume setting is enabled (internal
+        speakers), then falls back to hardware-matched paced closed-loop stepping that prevents
+        CEC queue overflow, enforces ``max_volume`` ceiling trims if CEC overshoots, auto-unmutes
+        when moving up from 0, and filters transient 0s.
     """
     cap_vol = max(1, min(100, int(round(float(max_volume)))))
     target = max(0, min(cap_vol, int(round(float(target_vol)))))
@@ -1262,6 +1759,12 @@ async def vizio_set_volume_closed_loop(
         headers["AUTH"] = vizio_token
 
     async def _read_vol_now() -> dict[str, Any]:
+        """Read current volume directly from SmartCast, falling back to ``ha_read_volume``.
+
+        Returns:
+            Volume info dict from ``vizio_get_volume_info``, augmented with ``source="ha_entity"``
+            when the HA callback supplies the volume.
+        """
         inf = await vizio_get_volume_info(hass, vizio_host, vizio_token, timeout=timeout)
         if inf.get("volume") is None and callable(ha_read_volume):
             try:
@@ -1273,6 +1776,7 @@ async def vizio_set_volume_closed_loop(
                 pass
         return inf
 
+    # Initial read with a single brief retry in case the TV is waking from standby.
     info = await _read_vol_now()
     cur = info.get("volume")
     if cur is None:
@@ -1282,6 +1786,7 @@ async def vizio_set_volume_closed_loop(
     if cur is None:
         return {"ok": False, "error": "Unable to read Vizio volume", "target": target, "host": host_port}
 
+    # Short-circuit when already at target, still ensuring audio is unmuted for non-zero targets.
     if cur == target:
         did_unmute = False
         if target > 0:
@@ -1321,6 +1826,7 @@ async def vizio_set_volume_closed_loop(
                             modify_resp_status = str((mdata.get("STATUS") or {}).get("RESULT") or "")
                         except Exception:
                             modify_resp_status = str(resp.status)
+                        # Verify MODIFY actually stuck after 450ms before declaring success.
                         await asyncio.sleep(0.45)
                         after = await _read_vol_now()
                         after_v = after.get("volume")
@@ -1374,7 +1880,15 @@ async def vizio_set_volume_closed_loop(
     passes_log: list[dict[str, Any]] = []
 
     async def _read_valid_once(direction: int, prev_vol: int) -> int | None:
-        """Read volume once, discarding transient 0 glitches reported mid-rise over HDMI-CEC."""
+        """Read volume once, discarding transient 0 glitches reported mid-rise over HDMI-CEC.
+
+        Args:
+            direction: Current stepping direction (+1 up, -1 down).
+            prev_vol: Last known valid volume prior to this read.
+
+        Returns:
+            Valid integer volume (0..100), or ``None`` if missing or filtered as a glitch.
+        """
         after = await _read_vol_now()
         cand = after.get("volume")
         if cand is not None and not (direction > 0 and prev_vol > 0 and cand == 0):
@@ -1382,7 +1896,17 @@ async def vizio_set_volume_closed_loop(
         return None
 
     async def _wait_settled_volume(direction: int, prev_vol: int, clicks_sent: int) -> int | None:
-        """Wait for the CEC command queue to drain until two consecutive reads match."""
+        """Wait for the CEC command queue to drain until two consecutive reads match.
+
+        Args:
+            direction: Current stepping direction (+1 up, -1 down).
+            prev_vol: Last known valid volume before the burst.
+            clicks_sent: Number of volume clicks sent in the preceding pass (scales initial wait).
+
+        Returns:
+            Settled integer volume (0..100), or the last valid reading if still moving after 7 polls.
+        """
+        # Scale initial drain delay with burst size (0.70s..1.90s) before polling for stability.
         await asyncio.sleep(min(1.9, 0.70 + 0.09 * min(clicks_sent, 14)))
         last_valid: int | None = None
         for _ in range(7):
@@ -1396,12 +1920,14 @@ async def vizio_set_volume_closed_loop(
                 await asyncio.sleep(0.45)
         return last_valid
 
+    # Closed-loop controller: up to 16 passes and 165 total clicks with reversal/cap-trim guards.
     for pass_num in range(1, 17):
         err = target - cur
         over_cap = cur > cap_vol
         if (abs(err) <= tol and not over_cap) or total_steps >= 165:
             break
         direction = 1 if err > 0 else -1
+        # Allow up to 3 downward cap-trim passes if CEC overshoots max_volume, or 1 normal reversal.
         if direction != initial_dir:
             if over_cap and direction < 0:
                 if cap_trims >= 3:
@@ -1414,9 +1940,11 @@ async def vizio_set_volume_closed_loop(
             leg_start_vol = cur
             leg_steps_sent = 0
 
+        # Track remaining click budget for the current monotonic leg to prevent cumulative overshoot.
         leg_est_total = max(1, int(round(abs(target - leg_start_vol) / max(1.0, step_gain))))
         leg_rem_budget = max(0, leg_est_total - leg_steps_sent)
 
+        # Pass 1 sends a modest probe (<=6 clicks on large moves) to calibrate actual soundbar step_gain.
         if pass_num == 1:
             clicks = abs(err) if abs(err) <= 10 else 6
         else:
@@ -1455,6 +1983,7 @@ async def vizio_set_volume_closed_loop(
                 except Exception:
                     pass
 
+        # Decide between a full CEC drain settle (near target/reversal/budget end) vs fast cruise read.
         rem_budget_after = leg_est_total - leg_steps_sent
         est_rem = abs(err) - sent * step_gain
         is_small_first = (pass_num == 1 and abs(err) <= 10)
@@ -1509,6 +2038,7 @@ async def vizio_set_volume_closed_loop(
             if pass_num == 1 and moved > sent + 1:
                 step_gain = max(1.0, min(6.0, moved / max(1, sent)))
 
+    # Guarantee a final settled read if the loop exited immediately after a cruising pass.
     if not last_settled and total_steps > 0:
         final_v = await _wait_settled_volume(last_dir, cur, last_sent)
         if final_v is not None:

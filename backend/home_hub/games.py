@@ -58,7 +58,16 @@ VALID_VM_POWER_ACTIONS: tuple[str, ...] = ("start", "shutdown", "reboot")
 
 
 async def _load_store(hass: HomeAssistant) -> dict[str, Any]:
-    """Load persisted agent URL override and per-game display preferences from `.storage/games_hub.json`."""
+    """Load persisted agent URL override and per-game display preferences from `.storage/games_hub.json`.
+
+    Args:
+        hass: Active Home Assistant instance for storage path resolution and executor I/O.
+
+    Returns:
+        Normalized dict with keys:
+        - `agent_url`: Trimmed URL override string without trailing slash (or `""`).
+        - `game_prefs`: Per-game display preference mapping (`dict[str, Any]`).
+    """
     data = await async_load_storage_json(
         hass,
         STORAGE_FILE,
@@ -75,8 +84,16 @@ async def _load_store(hass: HomeAssistant) -> dict[str, Any]:
 
 
 async def _load_proxmox_cfg(hass: HomeAssistant) -> dict[str, str]:
-    """Load Proxmox VE API credentials (prefers dedicated games token if present)."""
+    """Load Proxmox VE API credentials from `secrets.yaml` (preferring a dedicated games token).
+
+    Args:
+        hass: Active Home Assistant instance used to read `secrets.yaml` off the event loop.
+
+    Returns:
+        Dict with keys `url`, `token_id`, and `token_secret` ready for `proxmox_conn`.
+    """
     sec = await hass.async_add_executor_job(lambda: secrets_config.load_secrets_sync(hass=hass))
+    # Prefer scoped games-only Proxmox token when present, falling back to general PVE token
     tok_id = sec.get("proxmox_games_token_id") or sec.get("proxmox_token_id", "")
     tok_sec = sec.get("proxmox_games_token_secret") or sec.get("proxmox_token_secret", "")
     return {
@@ -87,13 +104,24 @@ async def _load_proxmox_cfg(hass: HomeAssistant) -> dict[str, str]:
 
 
 async def _resolve_proxmox_vm_meta(hass: HomeAssistant, *, force: bool = False) -> dict[str, Any]:
-    """Fetch live Proxmox VM name/status/power-permission for GAME_SERVER_PROXMOX_VMID (60s TTL cache)."""
+    """Fetch live Proxmox VM metadata and power-control permissions for `GAME_SERVER_PROXMOX_VMID`.
+
+    Args:
+        hass: Active Home Assistant instance for caching and pooled aiohttp access.
+        force: When `True`, bypasses the 60s monotonic TTL cache in `hass.data[DOMAIN]`.
+
+    Returns:
+        Dict with keys `vmid`, `name`, `type`, `raw_type`, `status`, `node`, `maxcpu`,
+        `maxmem_mb`, and `can_power_control` — or `{}` if unconfigured, unauthenticated,
+        or unreachable.
+    """
     vmid = int(env_config.GAME_SERVER_PROXMOX_VMID or 0)
     if vmid <= 0:
         return {}
     domain_data = hass.data.setdefault(DOMAIN, {})
     cache = domain_data.get("games_pve_vm_cache")
     now_m = time.monotonic()
+    # Return cached VM metadata within the 60s monotonic TTL unless forced
     if (
         not force
         and isinstance(cache, dict)
@@ -112,6 +140,11 @@ async def _resolve_proxmox_vm_meta(hass: HomeAssistant, *, force: bool = False) 
     try:
         async with _pooled_session(hass) as session:
             async def _fetch_vm() -> Any:
+                """Query Proxmox `/cluster/resources?type=vm` for live guest runtime state.
+
+                Returns:
+                    Parsed JSON response dict on HTTP 200, or `None` otherwise.
+                """
                 async with session.get(
                     f"{pve_cfg['url']}/api2/json/cluster/resources?type=vm",
                     headers=hdrs,
@@ -123,6 +156,11 @@ async def _resolve_proxmox_vm_meta(hass: HomeAssistant, *, force: bool = False) 
                 return None
 
             async def _fetch_perms() -> Any:
+                """Query Proxmox `/access/permissions` for token privileges on `/vms/{vmid}`.
+
+                Returns:
+                    Parsed JSON response dict on HTTP 200, or `None` otherwise.
+                """
                 async with session.get(
                     f"{pve_cfg['url']}/api2/json/access/permissions?path=/vms/{vmid}",
                     headers=hdrs,
@@ -136,11 +174,13 @@ async def _resolve_proxmox_vm_meta(hass: HomeAssistant, *, force: bool = False) 
             # Query VM runtime status and token power permissions in parallel to minimize latency
             vm_body, perm_body = await asyncio.gather(_fetch_vm(), _fetch_perms(), return_exceptions=True)
 
+            # Inspect token privileges to determine whether UI power controls should be enabled
             if isinstance(perm_body, dict):
                 perm_data = perm_body.get("data") if isinstance(perm_body.get("data"), dict) else {}
                 vm_perms = perm_data.get(f"/vms/{vmid}") if isinstance(perm_data.get(f"/vms/{vmid}"), dict) else {}
                 can_power = bool(vm_perms.get("VM.PowerMgmt"))
 
+            # Locate the configured VMID in the cluster resource list and normalize fields
             if isinstance(vm_body, dict):
                 items = vm_body.get("data")
                 for it in items if isinstance(items, list) else []:
@@ -166,11 +206,25 @@ async def _resolve_proxmox_vm_meta(hass: HomeAssistant, *, force: bool = False) 
 
 
 async def _trigger_proxmox_vm_power(hass: HomeAssistant, power_action: str) -> dict[str, Any]:
-    """Trigger start/shutdown/reboot on GAME_SERVER_PROXMOX_VMID via Proxmox VE API."""
+    """Trigger `start`, `shutdown`, or `reboot` on `GAME_SERVER_PROXMOX_VMID` via Proxmox VE API.
+
+    Args:
+        hass: Active Home Assistant instance.
+        power_action: Desired VM power action (`"start"`, `"shutdown"`, or `"reboot"`).
+
+    Returns:
+        Result dict with `ok: bool`, `status: int` (HTTP status code), and either
+        `vmid`, `name`, `power_action`, and `upid` on success or `error: str` on failure.
+
+    Notes:
+        - Invalidates `games_pve_vm_cache` and records a transient state marker in
+          `hass.data[DOMAIN]["games_vm_transition"]` so UI polls display live progress.
+    """
     act = str(power_action or "").strip().lower()
     if act not in VALID_VM_POWER_ACTIONS:
         return {"ok": False, "status": 400, "error": f"Invalid power_action (expected {', '.join(VALID_VM_POWER_ACTIONS)})"}
 
+    # Force-refresh VM metadata to ensure accurate target Proxmox node and guest type (qemu/lxc)
     meta = await _resolve_proxmox_vm_meta(hass, force=True)
     vmid = int(meta.get("vmid") or env_config.GAME_SERVER_PROXMOX_VMID or 0)
     if vmid <= 0:
@@ -220,7 +274,15 @@ async def _trigger_proxmox_vm_power(hass: HomeAssistant, power_action: str) -> d
 
 
 def _apply_game_prefs(games_list: list[dict[str, Any]], prefs: dict[str, Any]) -> None:
-    """Apply HA-stored per-game display preferences (e.g., show_connect)."""
+    """Apply HA-stored per-game display preferences (e.g. `show_connect`) onto game dicts in place.
+
+    Args:
+        games_list: List of normalized game status dicts returned by the game-server agent.
+        prefs: Mapping from game ID to stored preference dicts from `.storage/games_hub.json`.
+
+    Returns:
+        None. Mutates matching game entries in `games_list` in place.
+    """
     for g in games_list:
         gid = str(g.get("id") or "")
         pref = prefs.get(gid)
@@ -229,13 +291,30 @@ def _apply_game_prefs(games_list: list[dict[str, Any]], prefs: dict[str, Any]) -
 
 
 async def _save_store(hass: HomeAssistant, store: dict[str, Any]) -> None:
-    """Persist agent URL override and per-game preferences to `.storage/games_hub.json`."""
+    """Persist agent URL override and per-game preferences atomically to `.storage/games_hub.json`.
+
+    Args:
+        hass: Active Home Assistant instance.
+        store: Store dict containing `agent_url` and `game_prefs`.
+
+    Returns:
+        None.
+    """
     await async_save_storage_json(hass, STORAGE_FILE, store)
 
 
 async def _read_request_payload(request: web.Request) -> dict[str, Any]:
-    """Read parameters from query string, optional JSON `data` param, or POST JSON body."""
+    """Merge parameters from query string, optional JSON `data` query param, and POST JSON body.
+
+    Args:
+        request: Incoming aiohttp web request.
+
+    Returns:
+        Unified parameter dict where JSON `data` overrides query params and POST JSON body
+        takes highest precedence.
+    """
     out: dict[str, Any] = dict(request.query)
+    # Support GET requests encoding structured payloads inside a `data` JSON query parameter
     raw_data = request.query.get("data")
     if raw_data:
         try:
@@ -255,11 +334,22 @@ async def _read_request_payload(request: web.Request) -> dict[str, Any]:
 
 
 async def _save_config_impl(hass: HomeAssistant, payload: dict[str, Any]) -> dict[str, Any]:
-    """Update the game-server agent URL in storage and/or its API key in `secrets.yaml`, then probe health."""
+    """Update the game-server agent URL in storage and/or its API key in `secrets.yaml`, then probe health.
+
+    Args:
+        hass: Active Home Assistant instance.
+        payload: Dict with optional `agent_url` (empty string resets override to `.env` default)
+            and optional `api_key` (persisted into `secrets.yaml`).
+
+    Returns:
+        Dict with `ok: True`, `agent_url`, `api_key_configured`, and live `health` probe dict,
+        or `{"ok": False, "error": str}` if `agent_url` fails sanitization.
+    """
     store = await _load_store(hass)
     url_raw = str(payload.get("agent_url") or "").strip()
     api_key_raw = str(payload.get("api_key") or "").strip()
 
+    # Validate and save custom agent URL, or clear override when explicitly emptied
     if url_raw:
         ok_u, clean_u, err_u = sanitize_agent_url(url_raw)
         if not ok_u:
@@ -270,6 +360,7 @@ async def _save_config_impl(hass: HomeAssistant, payload: dict[str, Any]) -> dic
         store["agent_url"] = ""
         await _save_store(hass, store)
 
+    # Store API key strictly in secrets.yaml (never in .storage JSON)
     if api_key_raw:
         await hass.async_add_executor_job(
             lambda: secrets_config.upsert_secrets_sync(
@@ -290,7 +381,16 @@ async def _save_config_impl(hass: HomeAssistant, payload: dict[str, Any]) -> dic
 
 
 async def _save_game_impl(hass: HomeAssistant, payload: dict[str, Any]) -> dict[str, Any]:
-    """Validate and upsert a game definition on the remote agent and persist local display prefs."""
+    """Validate and upsert a game definition on the remote agent and persist local display prefs.
+
+    Args:
+        hass: Active Home Assistant instance.
+        payload: Dict containing either a nested `game` dict or flat game configuration fields.
+
+    Returns:
+        Dict `{"ok": True, "game": saved}` on success, or `{"ok": False, "error": str}` on
+        validation or remote agent failure.
+    """
     store = await _load_store(hass)
     eff_url = store.get("agent_url") or env_config.GAME_SERVER_AGENT_URL
     game_raw = payload.get("game") if isinstance(payload.get("game"), dict) else payload
@@ -300,6 +400,7 @@ async def _save_game_impl(hass: HomeAssistant, payload: dict[str, Any]) -> dict[
     ok, saved, err = await agent_conn.async_save_game(hass, clean, url_override=eff_url)
     if not ok:
         return {"ok": False, "error": err}
+    # Persist HA-only display preference (`show_connect`) locally alongside the remote save
     prefs = dict(store.get("game_prefs") or {})
     prefs[clean["id"]] = {"show_connect": bool(clean.get("show_connect", False))}
     store["game_prefs"] = prefs
@@ -310,7 +411,16 @@ async def _save_game_impl(hass: HomeAssistant, payload: dict[str, Any]) -> dict[
 
 
 async def _provision_game_impl(hass: HomeAssistant, payload: dict[str, Any]) -> dict[str, Any]:
-    """Validate a SteamCMD provisioning request, fail fast on port collisions, and enqueue the agent job."""
+    """Validate a SteamCMD provisioning request, fail fast on port collisions, and enqueue the agent job.
+
+    Args:
+        hass: Active Home Assistant instance.
+        payload: Provisioning payload validated by `validate_provision_payload`.
+
+    Returns:
+        Dict `{"ok": True, "job": job, "game": clean["game"]}` on success, or
+        `{"ok": False, "error": str}` on validation failure, port conflict, or agent error.
+    """
     store = await _load_store(hass)
     eff_url = store.get("agent_url") or env_config.GAME_SERVER_AGENT_URL
     valid, clean, v_err = validate_provision_payload(payload)
@@ -335,6 +445,7 @@ async def _provision_game_impl(hass: HomeAssistant, payload: dict[str, Any]) -> 
     if not ok:
         return {"ok": False, "error": err}
 
+    # Default newly provisioned servers to showing connection info in the dashboard card
     prefs = dict(store.get("game_prefs") or {})
     prefs[clean["game"]["id"]] = {"show_connect": bool(clean["game"].get("show_connect", True))}
     store["game_prefs"] = prefs
@@ -343,7 +454,16 @@ async def _provision_game_impl(hass: HomeAssistant, payload: dict[str, Any]) -> 
 
 
 async def _create_world_impl(hass: HomeAssistant, payload: dict[str, Any]) -> dict[str, Any]:
-    """Validate and create a new custom seeded world on the agent."""
+    """Validate and create a new custom seeded world on the remote game-server agent.
+
+    Args:
+        hass: Active Home Assistant instance.
+        payload: World creation parameters validated by `validate_create_world_payload`.
+
+    Returns:
+        Dict merging `{"ok": True}` with the agent response on success, or
+        `{"ok": False, "error": str}` on validation/agent failure.
+    """
     store = await _load_store(hass)
     eff_url = store.get("agent_url") or env_config.GAME_SERVER_AGENT_URL
     valid, clean, v_err = validate_create_world_payload(payload)
@@ -359,21 +479,61 @@ async def _create_world_impl(hass: HomeAssistant, payload: dict[str, Any]) -> di
 
 
 def _ensure_games_engine(hass: HomeAssistant) -> None:
-    """Register Game Servers Hub WebSocket services once (safe on ?reload=1)."""
+    """Register Game Servers Hub WebSocket services once per service version (safe on `?reload=1`).
+
+    Args:
+        hass: Active Home Assistant instance for registering `home_hub.games_*` services
+            with `SupportsResponse.OPTIONAL`.
+
+    Returns:
+        None. Tracks registration version in `hass.data[DOMAIN]["games_services_ver"]`.
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
     if domain_data.get("games_services_ver") == 3:
         return
 
     async def _svc_save_config(call: Any) -> dict[str, Any]:
+        """WebSocket service handler for `home_hub.games_save_config`.
+
+        Args:
+            call: Home Assistant ServiceCall containing `agent_url` and/or `api_key`.
+
+        Returns:
+            Result dict from `_save_config_impl`.
+        """
         return await _save_config_impl(hass, dict(getattr(call, "data", {}) or {}))
 
     async def _svc_save_game(call: Any) -> dict[str, Any]:
+        """WebSocket service handler for `home_hub.games_save_game`.
+
+        Args:
+            call: Home Assistant ServiceCall containing game configuration fields.
+
+        Returns:
+            Result dict from `_save_game_impl`.
+        """
         return await _save_game_impl(hass, dict(getattr(call, "data", {}) or {}))
 
     async def _svc_provision_game(call: Any) -> dict[str, Any]:
+        """WebSocket service handler for `home_hub.games_provision_game`.
+
+        Args:
+            call: Home Assistant ServiceCall containing SteamCMD provisioning parameters.
+
+        Returns:
+            Result dict from `_provision_game_impl`.
+        """
         return await _provision_game_impl(hass, dict(getattr(call, "data", {}) or {}))
 
     async def _svc_create_world(call: Any) -> dict[str, Any]:
+        """WebSocket service handler for `home_hub.games_create_world`.
+
+        Args:
+            call: Home Assistant ServiceCall containing custom world creation parameters.
+
+        Returns:
+            Result dict from `_create_world_impl`.
+        """
         return await _create_world_impl(hass, dict(getattr(call, "data", {}) or {}))
 
     try:
@@ -410,17 +570,32 @@ def _ensure_games_engine(hass: HomeAssistant) -> None:
 
 
 async def handle_games_hub(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """HTTP router for /api/home_hub/status?action=games_hub&cmd=..."""
+    """HTTP router for `/api/home_hub/status?action=games_hub&cmd=...`.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp web request with `cmd` (and command-specific params via
+            query string, JSON `data` param, or POST JSON body). Supported commands:
+            `health`, `catalog`, `status`, `vm_power`, `action`, `autostart`, `logs`,
+            `job`, `save_game`, `provision_game`, `select_world`, `create_world`,
+            `delete_game`, and `save_config`.
+
+    Returns:
+        JSON `web.Response` with command result payload and appropriate HTTP status code
+        (`200`, `400`, `403`, or `502`).
+    """
     _ensure_games_engine(hass)
     payload = await _read_request_payload(request)
     cmd = str(payload.get("cmd") or "status").strip().lower()
     store = await _load_store(hass)
     eff_url = store.get("agent_url") or env_config.GAME_SERVER_AGENT_URL
 
+    # Lightweight agent reachability & API-key presence check
     if cmd == "health":
         health = await agent_conn.async_get_health(hass, url_override=eff_url)
         return web.json_response({"ok": True, "agent": health})
 
+    # Local curated catalog search + optional live SteamCMD/Gemini online discovery
     if cmd == "catalog":
         q = str(payload.get("q") or "").strip()
         category = str(payload.get("category") or "All").strip()
@@ -460,6 +635,7 @@ async def handle_games_hub(hass: HomeAssistant, request: web.Request) -> web.Res
                 elif not ai_err and isinstance(ai_data, list):
                     ai_items = ai_data
 
+                # Verify up to 4 AI-suggested App IDs concurrently against SteamCMD metadata
                 if not ai_err and ai_items:
                     candidates = [
                         c for c in ai_items
@@ -498,6 +674,7 @@ async def handle_games_hub(hass: HomeAssistant, request: web.Request) -> web.Res
                 "(uncheck Auto-Install below to register a custom server manually)."
             )
 
+        # Annotate each catalog hit with conflict-free suggested ports against installed servers
         known_games = list(hass.data.get(DOMAIN, {}).get("games_last_known") or [])
         enriched_results: list[dict[str, Any]] = []
         for item in results:
@@ -525,11 +702,13 @@ async def handle_games_hub(hass: HomeAssistant, request: web.Request) -> web.Res
             "online_error": online_error,
         })
 
+    # Unified dashboard status combining Proxmox VM power state, agent health, and server telemetry
     if cmd == "status":
         domain_data = hass.data.setdefault(DOMAIN, {})
         trans_obj = domain_data.get("games_vm_transition")
         active_trans = ""
         trans_age = 0.0
+        # Expire transient VM power transition banners after 180s
         if isinstance(trans_obj, dict):
             trans_age = time.time() - float(trans_obj.get("ts") or 0.0)
             if 0.0 <= trans_age <= 180.0:
@@ -577,6 +756,7 @@ async def handle_games_hub(hass: HomeAssistant, request: web.Request) -> web.Res
             active_trans = ""
         pve_vm_out = {**pve_vm, "transition": active_trans} if pve_vm else {}
 
+        # Return normalized offline/unconfigured skeleton so the UI still renders VM power & config controls
         if not health["online"] or not health["api_key_configured"]:
             empty = normalize_games_status({}, default_host=health["host"])
             empty["host"]["proxmox_vm"] = pve_vm_out
@@ -603,6 +783,7 @@ async def handle_games_hub(hass: HomeAssistant, request: web.Request) -> web.Res
                 **empty,
                 "error": err,
             })
+        # Merge HA-local display prefs and cache latest server list for catalog port-conflict checks
         _apply_game_prefs(status_data.get("games") or [], store.get("game_prefs") or {})
         domain_data["games_last_known"] = list(status_data.get("games") or [])
         status_data["host"]["proxmox_vm"] = pve_vm_out
@@ -614,12 +795,14 @@ async def handle_games_hub(hass: HomeAssistant, request: web.Request) -> web.Res
             "error": "",
         })
 
+    # Host VM power control via Proxmox VE
     if cmd == "vm_power":
         power_action = str(payload.get("power_action") or payload.get("op") or "").strip().lower()
         res = await _trigger_proxmox_vm_power(hass, power_action)
         status_code = int(res.pop("status", 200 if res.get("ok") else 400))
         return web.json_response(res, status=status_code)
 
+    # Trigger a per-game lifecycle action (start/stop/restart/update/backup)
     if cmd == "action":
         game_id = str(payload.get("game_id") or "").strip().lower()
         game_action = str(payload.get("game_action") or payload.get("op") or "").strip().lower()
@@ -637,6 +820,7 @@ async def handle_games_hub(hass: HomeAssistant, request: web.Request) -> web.Res
             return web.json_response({"ok": False, "error": err}, status=502)
         return web.json_response({"ok": True, "job": job})
 
+    # Toggle systemd boot autostart for a specific game server
     if cmd == "autostart":
         game_id = str(payload.get("game_id") or "").strip().lower()
         if not is_valid_game_id(game_id):
@@ -657,6 +841,7 @@ async def handle_games_hub(hass: HomeAssistant, request: web.Request) -> web.Res
             return web.json_response({"ok": False, "error": err}, status=502)
         return web.json_response({"ok": True, **(res_data or {})})
 
+    # Fetch recent journald log lines for a configured game server
     if cmd == "logs":
         game_id = str(payload.get("game_id") or "").strip().lower()
         if not is_valid_game_id(game_id):
@@ -672,6 +857,7 @@ async def handle_games_hub(hass: HomeAssistant, request: web.Request) -> web.Res
             return web.json_response({"ok": False, "error": err}, status=502)
         return web.json_response({"ok": True, **(log_data or {})})
 
+    # Poll asynchronous agent job status (provisioning, updates, backups)
     if cmd == "job":
         job_id = str(payload.get("job_id") or "").strip()
         if not is_valid_job_id(job_id):
@@ -689,6 +875,7 @@ async def handle_games_hub(hass: HomeAssistant, request: web.Request) -> web.Res
         res = await _provision_game_impl(hass, payload)
         return web.json_response(res, status=200 if res.get("ok") else 400)
 
+    # Switch the active world slot for multi-world game servers
     if cmd == "select_world":
         game_id = str(payload.get("game_id") or "").strip().lower()
         world_id = str(payload.get("world_id") or "").strip().lower()
@@ -707,6 +894,7 @@ async def handle_games_hub(hass: HomeAssistant, request: web.Request) -> web.Res
         res = await _create_world_impl(hass, payload)
         return web.json_response(res, status=200 if res.get("ok") else 400)
 
+    # Remove a registered game definition from the remote agent
     if cmd == "delete_game":
         game_id = str(payload.get("game_id") or "").strip().lower()
         if not is_valid_game_id(game_id):

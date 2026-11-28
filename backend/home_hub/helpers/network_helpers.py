@@ -94,7 +94,7 @@ _MAC_COLON_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", re.I)
 _IPV4_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
 _PROXMOX_DISK_KEY_RE = re.compile(r"^(?:scsi|sata|virtio|ide|efidisk|tpmstate|unused|mp)\d+$|^rootfs$")
 _PROXMOX_SIZE_RE = re.compile(r"(?:^|,)size=([^,]+)")
-_PROXMOX_SIZE_UNIT_RE = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*([kmgtp]?)(?:i?b)?\s*$", re.I)
+_PROXMOX_SIZE_UNIT_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s{0,4}([kmgtp]?)(?:i?b)?$", re.I)
 _PROXMOX_FS_SLOT_RE = re.compile(r"drive-((?:scsi|virtio|sata|ide)\d+)", re.I)
 _PROXMOX_VIRTUAL_FS_TYPES = frozenset({
     "tmpfs",
@@ -117,7 +117,15 @@ _PROXMOX_VIRTUAL_FS_TYPES = frozenset({
 
 
 def lookup_oui_vendor(mac_val: str) -> str:
-    """Resolve vendor name from the first 3 octets (OUI) of a MAC address."""
+    """Resolve a hardware vendor name from the first 3 octets (OUI) of a MAC address.
+
+    Args:
+        mac_val: Colon-delimited MAC address string (case-insensitive).
+
+    Returns:
+        Vendor label from ``OUI_VENDORS``, or ``""`` if the prefix is shorter
+        than 8 characters or unrecognized.
+    """
     mv = str(mac_val or "").lower().strip()
     if len(mv) >= 8:
         return OUI_VENDORS.get(mv[:8], "")
@@ -125,12 +133,32 @@ def lookup_oui_vendor(mac_val: str) -> str:
 
 
 def host_to_entity_slug(host: str) -> str:
-    """Convert an IP/hostname (e.g. router host) into a Home Assistant entity ID slug."""
+    """Convert an IP address or hostname into a Home Assistant entity ID slug.
+
+    Replaces runs of non-alphanumeric characters with ``_`` and strips leading
+    or trailing underscores.
+
+    Args:
+        host: Hostname or IPv4/IPv6 string (e.g. router host).
+
+    Returns:
+        Lowercase HA-safe slug string.
+    """
     return re.sub(r"[^a-z0-9]+", "_", str(host or "").strip().lower()).strip("_")
 
 
 def clean_asus_vendor(v_raw: str) -> str:
-    """Drop noisy DHCP class identifiers reported by ASUSWRT as vendor strings."""
+    """Drop noisy DHCP class identifiers reported by ASUSWRT as vendor strings.
+
+    Filters out generic client fingerprints starting with ``dhcpcd-``,
+    ``android-dhcp``, or ``msft `` so real OUI lookups can fill the gap.
+
+    Args:
+        v_raw: Raw ``vendor`` field returned by ASUSWRT ``appGet.cgi``.
+
+    Returns:
+        Cleaned vendor string, or ``""`` if empty or a filtered DHCP token.
+    """
     v = str(v_raw or "").strip()
     if not v or v.lower().startswith(("dhcpcd-", "android-dhcp", "msft ")):
         return ""
@@ -143,7 +171,31 @@ def parse_asus_appget_payload(
     *,
     excluded_ips: set[str] | None = None,
 ) -> tuple[dict[str, dict[str, Any]], set[str]]:
-    """Parse ASUS appGet.cgi live + JSON database payloads into normalized client dicts and router MACs."""
+    """Parse ASUS ``appGet.cgi`` live + JSON database payloads into normalized clients.
+
+    Performs a 3-pass merge:
+      1. Collects router and AiMesh node BSSIDs from ``get_cfg_clientlist`` so AP
+         radios and gateway entries are excluded from the LAN client inventory.
+      2. Normalizes live entries from ``get_clientlist`` (filtering invalid IPs,
+         bounding Wi-Fi RSSI to ``-110..-1`` dBm, and mapping ``isWL`` bands).
+      3. Merges ``get_clientlist_from_json_database`` (returned by the separate
+         second POST required by ASUS GT-BE98 Pro firmware) to backfill offline
+         clients, custom nicknames, vendors, and post-2020 ``conn_ts`` values.
+
+    Args:
+        body: Primary ``appGet.cgi`` JSON dict containing ``get_cfg_clientlist``
+            and ``get_clientlist``.
+        db_body: Optional secondary ``appGet.cgi`` JSON dict containing
+            ``get_clientlist_from_json_database``.
+        excluded_ips: Optional set of IPv4 addresses (in addition to ``0.0.0.0``)
+            to blank out on client records (e.g. router/WAN placeholder IPs).
+
+    Returns:
+        Two-tuple ``(clients_by_mac, router_node_macs)`` where ``clients_by_mac``
+        maps lowercase colon-separated MACs to dicts with keys ``mac``, ``ip``,
+        ``name``, ``nick``, ``vendor``, ``connected``, ``conn_band``, ``rssi``,
+        ``aimesh``, and ``conn_ts``.
+    """
     skip_ips = {"0.0.0.0"}
     if excluded_ips:
         skip_ips.update(excluded_ips)
@@ -160,6 +212,7 @@ def parse_asus_appget_payload(
                 if _MAC_COLON_RE.match(mv):
                     router_node_macs.add(mv)
 
+    # Pass 2: normalize live active/recent clients from get_clientlist.
     clients_by_mac: dict[str, dict[str, Any]] = {}
     cl_raw = body.get("get_clientlist")
     if isinstance(cl_raw, dict):
@@ -230,6 +283,7 @@ def parse_asus_appget_payload(
             db_band = ASUS_BAND_MAP.get(wl_i, "")
 
             if m_lo in clients_by_mac:
+                # Merge missing fields onto the live record without clobbering richer live RSSI/IP data.
                 ex = clients_by_mac[m_lo]
                 if db_on and not ex["connected"]:
                     ex["connected"] = True
@@ -261,7 +315,19 @@ def parse_asus_appget_payload(
 
 
 def parse_asus_guest_wifi_output(lines: list[str]) -> dict[str, Any]:
-    """Parse stdout lines from the ASUS Broadcom `wl` guest Wi-Fi SSH probe."""
+    """Parse stdout lines from the ASUS Broadcom ``wl`` guest Wi-Fi SSH probe.
+
+    Recognizes ``SSID=...``, ``HIDE=0|1``, ``SEC=...``, and pipe-delimited
+    per-interface records formatted as ``IF|<ifname>|bss=...|closed=...|cnt=...``.
+
+    Args:
+        lines: List of stdout lines captured from the router SSH probe command.
+
+    Returns:
+        Dict with keys ``ssid`` (``str``), ``hidden`` (``bool``), ``sec`` (``str``),
+        and ``interfaces`` (list of dicts with ``ifname``, ``bss``, ``closed``,
+        and ``clients``).
+    """
     parsed_ifaces: list[dict[str, Any]] = []
     ssid_v = ""
     hide_v = False
@@ -274,6 +340,7 @@ def parse_asus_guest_wifi_output(lines: list[str]) -> dict[str, Any]:
         elif ln.startswith("SEC="):
             sec_v = ln[4:].strip()
         elif ln.startswith("IF|"):
+            # Split pipe-delimited interface metadata into key=value pairs.
             ps = ln.split("|")
             kv: dict[str, str] = {}
             for item in ps[2:]:
@@ -295,7 +362,15 @@ def parse_asus_guest_wifi_output(lines: list[str]) -> dict[str, Any]:
 
 
 def parse_apg_password(sec_raw: str) -> str:
-    """Extract WPA PSK from ASUSWRT `apg1_security` NVRAM string."""
+    """Extract the WPA pre-shared key from an ASUSWRT ``apg1_security`` NVRAM string.
+
+    Args:
+        sec_raw: Raw NVRAM security profile string formatted as ``<``-delimited
+            records whose fields are ``>``-delimited (``idx>auth_mode>crypto>psk``).
+
+    Returns:
+        Stripped WPA PSK password string, or ``""`` if no PSK segment is present.
+    """
     # ASUSWRT encodes APG security profiles as '<idx>auth_mode>crypto>psk>' segments
     for seg in str(sec_raw or "").split("<"):
         if not seg:
@@ -307,7 +382,17 @@ def parse_apg_password(sec_raw: str) -> str:
 
 
 def _esc_wifi_qr(val: str) -> str:
-    """Escape special characters in a Wi-Fi QR onboarding payload field."""
+    """Escape special characters in a Wi-Fi QR onboarding payload field.
+
+    Escapes ``\\``, ``;``, ``,``, ``"``, and ``:`` per the ZXing ``WIFI:`` URI
+    specification (escaping backslashes first to avoid double-escaping).
+
+    Args:
+        val: Raw SSID or password string.
+
+    Returns:
+        Escaped string safe for embedding inside a ``WIFI:`` QR payload.
+    """
     out = str(val or "")
     for ch in ("\\", ";", ",", '"', ":"):
         out = out.replace(ch, f"\\{ch}")
@@ -318,7 +403,21 @@ esc_wifi_qr = _esc_wifi_qr
 
 
 def build_wifi_qr_data_uri(ssid: str, password: str, hidden: bool) -> str:
-    """Build a local offline SVG data URI QR code for Wi-Fi onboarding."""
+    """Build a local offline SVG data URI QR code for Wi-Fi onboarding.
+
+    Encodes a standard ``WIFI:T:...;S:...;H:...;;`` payload using the optional
+    ``segno`` library at error-correction level M so guest credentials never
+    leave the local network.
+
+    Args:
+        ssid: Wi-Fi network name.
+        password: WPA passphrase (empty string selects ``T:nopass`` open mode).
+        hidden: Whether the SSID broadcast is hidden (adds ``H:true;``).
+
+    Returns:
+        Base64-encoded ``data:image/svg+xml;base64,...`` URI string, or ``""``
+        if ``segno`` is unavailable or QR generation fails.
+    """
     try:
         # Lazy import because `segno` is an optional dependency in minimal test environments
         import segno
@@ -365,13 +464,36 @@ APPLE_HARDWARE_MODELS: dict[str, str] = {
 
 
 def decode_apple_model(raw_slug: str) -> str | None:
-    """Decode an Apple Tailscale host slug (e.g. `iphone182` or `iPhone18,2`) to a marketing model name."""
+    """Decode an Apple hardware identifier slug to a marketing model name.
+
+    Strips commas, hyphens, and whitespace so both ``"iPhone18,2"`` and
+    Tailscale DNS slugs like ``"iphone182"`` resolve identically.
+
+    Args:
+        raw_slug: Raw Apple model identifier or Tailscale host slug.
+
+    Returns:
+        Friendly marketing name from ``APPLE_HARDWARE_MODELS``, or ``None`` if
+        unmapped.
+    """
     slug_norm = re.sub(r"[^a-z0-9]", "", str(raw_slug or "").lower())
     return APPLE_HARDWARE_MODELS.get(slug_norm)
 
 
 def extract_tailscale_routes(raw_routes: list[Any], is_exit_opt: bool = False) -> tuple[list[str], bool]:
-    """Filter Tailscale subnet routes and detect whether exit-node default routes are advertised."""
+    """Filter Tailscale advertised routes into LAN subnets and an exit-node flag.
+
+    Detects IPv4/IPv6 default routes (``0.0.0.0/0``, ``::/0``) as exit-node
+    advertisement, omits single-host ``/32`` and ``/128`` entries, and
+    deduplicates remaining subnet CIDRs while preserving order.
+
+    Args:
+        raw_routes: List of CIDR route strings reported by the Tailscale API.
+        is_exit_opt: Initial exit-node boolean from device options (preserved if True).
+
+    Returns:
+        Two-tuple ``(subnet_cidrs, is_exit_node)``.
+    """
     subnets: list[str] = []
     is_exit = bool(is_exit_opt)
     for r in raw_routes:
@@ -394,7 +516,17 @@ def extract_tailscale_routes(raw_routes: list[Any], is_exit_opt: bool = False) -
 # ---------------------------------------------------------------------------
 
 def _ber_len(n: int) -> bytes:
-    """Encode a BER length field."""
+    """Encode a definite ASN.1 BER length field.
+
+    Uses short form (single octet) for ``n < 128`` and long form
+    (``0x80 | byte_count`` followed by big-endian length bytes) otherwise.
+
+    Args:
+        n: Non-negative payload byte length.
+
+    Returns:
+        Encoded BER length bytes.
+    """
     # Short form (<128) fits in 1 byte; long form prefixes (0x80 | byte_count) before big-endian length
     if n < 0x80:
         return bytes([n])
@@ -403,12 +535,28 @@ def _ber_len(n: int) -> bytes:
 
 
 def _ber_tlv(tag: int, val: bytes) -> bytes:
-    """Encode a BER Tag-Length-Value tuple."""
+    """Encode an ASN.1 BER Tag-Length-Value (TLV) triplet.
+
+    Args:
+        tag: Single-byte BER identifier tag (e.g. ``0x02`` INTEGER, ``0x04``
+            OCTET STRING, ``0x30`` SEQUENCE, ``0xA0`` GetRequest-PDU).
+        val: Raw encoded value payload bytes.
+
+    Returns:
+        Concatenated ``tag || _ber_len(len(val)) || val`` bytes.
+    """
     return bytes([tag]) + _ber_len(len(val)) + val
 
 
 def _ber_int(n: int) -> bytes:
-    """Encode a signed integer as a BER INTEGER (tag 0x02)."""
+    """Encode a signed integer as an ASN.1 BER ``INTEGER`` (tag ``0x02``).
+
+    Args:
+        n: Signed integer value (e.g. SNMP version, request ID, or error index).
+
+    Returns:
+        Complete BER TLV bytes for the two's-complement integer.
+    """
     if n == 0:
         return _ber_tlv(0x02, b"\x00")
     # Reserve an extra sign bit so positive values with MSB=1 get a leading 0x00 byte
@@ -417,7 +565,17 @@ def _ber_int(n: int) -> bytes:
 
 
 def _ber_oid(oid_str: str) -> bytes:
-    """Encode a dotted OID string as a BER OBJECT IDENTIFIER (tag 0x06)."""
+    """Encode a dotted numeric OID string as a BER ``OBJECT IDENTIFIER`` (tag ``0x06``).
+
+    Packs the first two arcs into ``arc0 * 40 + arc1`` and encodes subsequent
+    arcs >= 128 using big-endian base-128 VLQ with continuation bit ``0x80``.
+
+    Args:
+        oid_str: Dotted OID string (with or without leading dot, e.g. ``"1.3.6.1.2.1.1.3.0"``).
+
+    Returns:
+        Complete BER TLV bytes for the OBJECT IDENTIFIER.
+    """
     parts = [int(x) for x in oid_str.strip(".").split(".")]
     # ASN.1 packs the first two OID arcs into a single octet: (arc0 * 40) + arc1
     out = bytearray([parts[0] * 40 + parts[1]])
@@ -437,11 +595,21 @@ def _ber_oid(oid_str: str) -> bytes:
 
 
 def _ber_read_tlv(data: bytes, pos: int) -> tuple[int, bytes, int]:
-    """Decode one BER Tag-Length-Value at `pos` and return `(tag, value, next_pos)`."""
+    """Decode one definite-length ASN.1 BER TLV starting at byte offset ``pos``.
+
+    Args:
+        data: Raw BER-encoded byte buffer.
+        pos: Byte offset of the TLV tag within ``data``.
+
+    Returns:
+        Three-tuple ``(tag, value_bytes, next_pos)`` pointing immediately after
+        the decoded TLV.
+    """
     tag = data[pos]
     pos += 1
     first = data[pos]
     pos += 1
+    # Decode either single-byte short length or multi-byte big-endian long length.
     if first < 0x80:
         length = first
     else:
@@ -452,7 +620,14 @@ def _ber_read_tlv(data: bytes, pos: int) -> tuple[int, bytes, int]:
 
 
 def _ber_decode_oid(raw: bytes) -> str:
-    """Decode raw BER OID value bytes into a dotted numeric string."""
+    """Decode raw BER ``OBJECT IDENTIFIER`` value bytes into a dotted numeric string.
+
+    Args:
+        raw: Value bytes extracted from a tag ``0x06`` BER TLV.
+
+    Returns:
+        Dotted OID string (e.g. ``"1.3.6.1.2.1.2.2.1.8.1"``), or ``""`` if empty.
+    """
     if not raw:
         return ""
     nums = [raw[0] // 40, raw[0] % 40]
@@ -475,7 +650,19 @@ ber_decode_oid = _ber_decode_oid
 
 
 def build_snmp_v2c_get_packet(community: str, oids: list[str], req_id: int) -> bytes:
-    """Encode a complete SNMPv2c GetRequest packet for the requested OIDs."""
+    """Encode a complete SNMPv2c ``GetRequest`` packet for the requested OIDs.
+
+    Constructs ``SEQUENCE { version=1, community, GetRequest-PDU(0xA0) {
+    request-id, error-status=0, error-index=0, VarBindList } }``.
+
+    Args:
+        community: SNMPv2c community string (UTF-8 encoded as OCTET STRING).
+        oids: Ordered list of dotted OID strings to query.
+        req_id: Caller-chosen integer request ID for matching the UDP reply.
+
+    Returns:
+        BER-encoded SNMPv2c UDP packet bytes.
+    """
     # Each VarBind is SEQUENCE(0x30) { OID, NULL(0x05 0x00) } inside GetRequest-PDU(0xA0) with version=1 (SNMPv2c)
     vbs = b"".join(_ber_tlv(0x30, _ber_oid(o) + b"\x05\x00") for o in oids)
     pdu = _ber_tlv(0xA0, _ber_int(req_id) + _ber_int(0) + _ber_int(0) + _ber_tlv(0x30, vbs))
@@ -483,12 +670,26 @@ def build_snmp_v2c_get_packet(community: str, oids: list[str], req_id: int) -> b
 
 
 def parse_snmp_v2c_response(resp: bytes) -> dict[str, int | None]:
-    """Parse an SNMPv2c GetResponse packet into `{oid: int_or_none}`."""
+    """Parse an SNMPv2c ``GetResponse`` packet into ``{oid: int_or_none}``.
+
+    Walks the outer message SEQUENCE, skips version/community and PDU header
+    fields, and decodes each VarBind. Numeric ASN.1/SMI tags ``0x02`` (signed
+    INTEGER), ``0x41`` (Counter32), ``0x42`` (Gauge32), and ``0x43`` (TimeTicks)
+    are converted to integers; non-numeric or ``noSuchInstance`` values map to ``None``.
+
+    Args:
+        resp: Raw UDP response bytes received from an SNMPv2c agent.
+
+    Returns:
+        Dict mapping dotted OID strings to decoded integer values or ``None``.
+    """
+    # Unwrap outer SNMP Message SEQUENCE and step past version + community to the GetResponse PDU.
     _, seq, _ = _ber_read_tlv(resp, 0)
     pos = 0
     _, _, pos = _ber_read_tlv(seq, pos)  # version
     _, _, pos = _ber_read_tlv(seq, pos)  # community
     _, rpdu, _ = _ber_read_tlv(seq, pos)  # GetResponse PDU
+    # Step past request-id, error-status, and error-index to reach the VarBindList SEQUENCE.
     p2 = 0
     _, _, p2 = _ber_read_tlv(rpdu, p2)  # req_id
     _, _, p2 = _ber_read_tlv(rpdu, p2)  # err_status
@@ -513,13 +714,28 @@ def parse_snmp_v2c_response(resp: bytes) -> dict[str, int | None]:
 # ---------------------------------------------------------------------------
 
 def strip_url_to_host(raw_url: str) -> str:
-    """Extract the bare hostname or IPv4 address from a URL or host:port string."""
+    """Extract the bare hostname or IPv4 address from a URL or ``host:port`` string.
+
+    Args:
+        raw_url: Full HTTP(S) URL or bare ``host[:port][/path]`` string.
+
+    Returns:
+        Trimmed hostname or IPv4 address without scheme, port, or path.
+    """
     cleaned = re.sub(r"^https?://", "", str(raw_url or "").strip())
     return cleaned.split("/")[0].split(":")[0].strip()
 
 
 def extract_url_host_port(base_url: str) -> tuple[str, int]:
-    """Extract `(host, port)` from an HTTP(S) base URL with default 80/443 fallback."""
+    """Extract ``(host, port)`` from an HTTP(S) base URL with 80/443 fallback.
+
+    Args:
+        base_url: HTTP or HTTPS service URL (with or without explicit port).
+
+    Returns:
+        Two-tuple ``(host, port_int)`` defaulting to ``443`` for ``https://``
+        and ``80`` otherwise.
+    """
     url_s = str(base_url or "").strip().rstrip("/")
     netloc = re.sub(r"^https?://", "", url_s).split("/")[0]
     host_only = netloc.split(":")[0]
@@ -529,7 +745,16 @@ def extract_url_host_port(base_url: str) -> tuple[str, int]:
 
 
 def normalize_pihole_top_blocked(raw_domains: Any, limit: int = 8) -> list[dict[str, Any]]:
-    """Normalize Pi-hole `/api/stats/top_domains` response list."""
+    """Normalize a Pi-hole v6 ``/api/stats/top_domains`` response list.
+
+    Args:
+        raw_domains: Raw ``domains`` list from Pi-hole's top-blocked endpoint.
+        limit: Maximum number of leading entries to include.
+
+    Returns:
+        List of ``{"domain": str, "count": int}`` dicts (omitting entries without
+        a domain string).
+    """
     if not isinstance(raw_domains, list):
         return []
     return [
@@ -540,7 +765,16 @@ def normalize_pihole_top_blocked(raw_domains: Any, limit: int = 8) -> list[dict[
 
 
 def normalize_pihole_top_clients(raw_clients: Any, limit: int = 6) -> list[dict[str, Any]]:
-    """Normalize Pi-hole `/api/stats/top_clients` response list."""
+    """Normalize a Pi-hole v6 ``/api/stats/top_clients`` response list.
+
+    Args:
+        raw_clients: Raw ``clients`` list from Pi-hole's top-clients endpoint.
+        limit: Maximum number of leading client records to return.
+
+    Returns:
+        List of ``{"name": str, "ip": str, "count": int}`` dicts (falling back to
+        ``ip`` when ``name`` is absent).
+    """
     if not isinstance(raw_clients, list):
         return []
     return [
@@ -555,7 +789,15 @@ def normalize_pihole_top_clients(raw_clients: Any, limit: int = 6) -> list[dict[
 
 
 def normalize_pihole_versions(raw_version: Any) -> dict[str, Any] | None:
-    """Extract local core/ftl/web versions from Pi-hole `/api/info/version`."""
+    """Extract local core, FTL, and web versions from Pi-hole ``/api/info/version``.
+
+    Args:
+        raw_version: Raw ``version`` dict from Pi-hole v6.
+
+    Returns:
+        Dict with keys ``core``, ``ftl``, and ``web`` (each ``str | None``), or
+        ``None`` if ``raw_version`` is not a dict.
+    """
     if not isinstance(raw_version, dict):
         return None
     return {
@@ -566,7 +808,15 @@ def normalize_pihole_versions(raw_version: Any) -> dict[str, Any] | None:
 
 
 def normalize_pihole_system(raw_system: Any) -> dict[str, Any] | None:
-    """Extract uptime, CPU %, and RAM % from Pi-hole `/api/info/system`."""
+    """Extract uptime, CPU %, and RAM % from Pi-hole ``/api/info/system``.
+
+    Args:
+        raw_system: Raw ``system`` dict from Pi-hole v6.
+
+    Returns:
+        Dict with keys ``uptime``, ``cpu_pct``, and ``ram_pct``, or ``None`` if
+        ``raw_system`` is not a dict.
+    """
     if not isinstance(raw_system, dict):
         return None
     cpu_obj = raw_system.get("cpu") or {}
@@ -579,7 +829,15 @@ def normalize_pihole_system(raw_system: Any) -> dict[str, Any] | None:
 
 
 def normalize_pihole_history(raw_history: Any) -> list[dict[str, int]]:
-    """Normalize Pi-hole `/api/history` buckets."""
+    """Normalize Pi-hole v6 ``/api/history`` time-series buckets.
+
+    Args:
+        raw_history: Raw list of 10-minute history bucket dicts.
+
+    Returns:
+        List of ``{"ts": int, "total": int, "blocked": int}`` dicts (skipping
+        entries missing a truthy ``timestamp``).
+    """
     if not isinstance(raw_history, list):
         return []
     return [
@@ -599,7 +857,22 @@ def normalize_pihole_recent_blocked(
     server_id: str,
     limit: int = 25,
 ) -> list[dict[str, Any]]:
-    """Filter and normalize blocked DNS queries from Pi-hole `/api/queries`."""
+    """Filter and normalize blocked DNS queries from Pi-hole ``/api/queries``.
+
+    Matches any query whose uppercase status contains ``GRAVITY``, ``DENY``,
+    ``BLOCK``, ``REGEX``, or ``SPECIAL``, and handles both Pi-hole v6 object
+    ``client`` dicts and plain string client values.
+
+    Args:
+        raw_queries: Raw ``queries`` list from Pi-hole's query log endpoint.
+        server_name: Human-readable Pi-hole server label attached to each row.
+        server_id: Stable server identifier attached to each row.
+        limit: Maximum number of blocked queries to return.
+
+    Returns:
+        List of normalized blocked-query dicts with keys ``ts``, ``domain``,
+        ``client``, ``ip``, ``status``, ``server``, and ``server_id``.
+    """
     if not isinstance(raw_queries, list):
         return []
     blk_rows: list[dict[str, Any]] = []
@@ -608,6 +881,7 @@ def normalize_pihole_recent_blocked(
             continue
         st_s = str(row.get("status") or "").upper()
         if any(tok in st_s for tok in ("GRAVITY", "DENY", "BLOCK", "REGEX", "SPECIAL")):
+            # Pi-hole v6 may return client as {"name": ..., "ip": ...} or a bare IP/host string.
             cli = row.get("client")
             if isinstance(cli, dict):
                 c_name = str(cli.get("name") or cli.get("ip") or "")
@@ -630,7 +904,16 @@ def normalize_pihole_recent_blocked(
 
 
 def get_active_temp_allows(domain_data: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return active (non-expired) temporary Pi-hole allow entries for status payloads."""
+    """Return active (non-expired) temporary Pi-hole allow entries for status payloads.
+
+    Args:
+        domain_data: Home Hub runtime state dict containing an optional
+            ``temp_allows`` mapping of ``domain -> {"expires_at": epoch_sec}``.
+
+    Returns:
+        List of ``{"domain": str, "remaining_sec": int, "expires_at": float}``
+        dicts for entries whose ``expires_at`` is still in the future.
+    """
     now_ta = time.time()
     raw_ta = domain_data.get("temp_allows") or {}
     return [
@@ -649,7 +932,18 @@ def get_active_temp_allows(domain_data: dict[str, Any]) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 def parse_proxmox_size_to_gb(size_str: str) -> float | None:
-    """Convert a Proxmox disk config size token (e.g. '32G', '4M', '1.5T') into GiB."""
+    """Convert a Proxmox disk config size token into binary GiB.
+
+    Supports ``P``, ``T``, ``G``, ``M``, ``K``, and unitless byte values (with
+    optional trailing ``B`` / ``iB`` suffix, case-insensitive).
+
+    Args:
+        size_str: Proxmox size token (e.g. ``"32G"``, ``"4M"``, ``"1.5T"``).
+
+    Returns:
+        Positive size in GiB as a ``float``, or ``None`` if empty, non-positive,
+        or unparseable.
+    """
     s = str(size_str or "").strip()
     if not s:
         return None
@@ -674,7 +968,21 @@ def parse_proxmox_size_to_gb(size_str: str) -> float | None:
 
 
 def parse_proxmox_guest_disks(cdata: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
-    """Extract and sort attached disk definitions and storage pool names from a Proxmox guest config."""
+    """Extract and sort attached disk definitions and storage pool names from a Proxmox guest config.
+
+    Scans Proxmox QEMU/LXC config keys matching ``_PROXMOX_DISK_KEY_RE``
+    (``rootfs``, ``scsi*``, ``virtio*``, ``sata*``, ``ide*``, ``efidisk*``,
+    ``tpmstate*``, ``unused*``, ``mp*``), skips empty ``none`` or host bind-mount
+    paths, and sorts primary boot disks before data, firmware, and CD-ROM slots.
+
+    Args:
+        cdata: Raw guest configuration dict from Proxmox ``.../config``.
+
+    Returns:
+        Two-tuple ``(disks_found, pools_seen)`` where each disk dict contains
+        ``slot``, ``storage``, ``volid``, ``size``, ``size_gb``, and ``is_cdrom``,
+        and ``pools_seen`` lists unique storage pool IDs in discovery order.
+    """
     disks_found: list[dict[str, Any]] = []
     pools_seen: list[str] = []
     for k, v in (cdata or {}).items():
@@ -683,6 +991,7 @@ def parse_proxmox_guest_disks(cdata: dict[str, Any]) -> tuple[list[dict[str, Any
         v_str = v.strip()
         if not v_str or v_str.startswith("none") or ":" not in v_str:
             continue
+        # First comma-separated token is "<storage_pool>:<volume_id>"; reject raw host paths.
         first_tok = v_str.split(",", 1)[0].strip()
         if ":" not in first_tok:
             continue
@@ -705,6 +1014,15 @@ def parse_proxmox_guest_disks(cdata: dict[str, Any]) -> tuple[list[dict[str, Any
             pools_seen.append(pool_name)
 
     def _disk_sort_key(d: dict[str, Any]) -> tuple[int, str]:
+        """Compute deterministic display priority ``(tier, slot)`` for a guest disk.
+
+        Args:
+            d: Normalized disk dict containing ``slot`` and ``is_cdrom``.
+
+        Returns:
+            Tuple ``(priority_tier, slot_name)`` placing boot/root disks first (0),
+            data disks second (1), firmware/unused disks third (2), and CD-ROMs last (3).
+        """
         # Order primary boot/root disks first (0), data disks (1), firmware/unused (2), CD-ROMs last (3)
         sl = d["slot"]
         if d["is_cdrom"]:
@@ -718,11 +1036,27 @@ def parse_proxmox_guest_disks(cdata: dict[str, Any]) -> tuple[list[dict[str, Any
 
 
 def parse_proxmox_fsinfo(fs_list: Any) -> dict[str, Any]:
-    """Summarize QEMU Guest Agent `get-fsinfo` filesystems into real disk used/total GB and per-slot stats."""
+    """Summarize QEMU Guest Agent ``get-fsinfo`` filesystems into real disk usage.
+
+    Filters out pseudo-filesystems (``_PROXMOX_VIRTUAL_FS_TYPES``) and virtual
+    block devices (``zram``, ``loop``, ``sr``, ``cdrom``), drops unbacked bind
+    mounts when real block-device metadata is present, deduplicates multiple
+    mount views of the same device, and aggregates totals both globally and per
+    Proxmox drive slot parsed from ``drive-<slot>`` disk serials.
+
+    Args:
+        fs_list: Raw ``result`` list returned by QEMU Guest Agent ``get-fsinfo``.
+
+    Returns:
+        Dict with keys ``used_gb``, ``total_gb``, ``pct`` (each ``float | None``),
+        and ``by_slot`` mapping slot name (e.g. ``"scsi0"``) to
+        ``{"used_gb": float, "total_gb": float, "pct": float}``.
+    """
     empty: dict[str, Any] = {"used_gb": None, "total_gb": None, "pct": None, "by_slot": {}}
     if not isinstance(fs_list, list) or not fs_list:
         return empty
 
+    # Pass 1: filter valid mounted filesystems and extract optional Proxmox slot names from serials.
     candidates: list[dict[str, Any]] = []
     any_has_disk = False
     for item in fs_list:
@@ -776,6 +1110,7 @@ def parse_proxmox_fsinfo(fs_list: Any) -> dict[str, Any]:
         if prev is None or (c["total"], c["used"]) > (prev["total"], prev["used"]):
             deduped[k] = c
 
+    # Accumulate overall and per-slot byte totals, then convert to GiB and percentages.
     gb = float(1024 ** 3)
     total_used_b = 0.0
     total_cap_b = 0.0
@@ -809,7 +1144,18 @@ def parse_proxmox_fsinfo(fs_list: Any) -> dict[str, Any]:
 
 
 def parse_proxmox_ts_interfaces(ts_ifaces: list[dict[str, Any]]) -> dict[str, Any]:
-    """Extract LAN IP, MAC, Tailscale IPv4/IPv6, and tunnel state from LXC interfaces."""
+    """Extract LAN IP, MAC, Tailscale IPv4/IPv6, and tunnel state from LXC interfaces.
+
+    Inspects ``eth0`` for the container's LAN IPv4 address and non-zero MAC, and
+    any ``tailscale*`` interface for its tunnel IPv4 and ``fd7a::`` ULA IPv6.
+
+    Args:
+        ts_ifaces: Raw interface list from Proxmox ``/lxc/<vmid>/interfaces``.
+
+    Returns:
+        Dict with keys ``lan_ip``, ``mac``, ``tailscale_ip``, ``tailscale_ipv6``
+        (each ``str | None``), and ``tunnel_up`` (``bool``).
+    """
     ts_lan_ip: str | None = None
     ts_mac: str | None = None
     ts_vpn_ip: str | None = None
@@ -820,6 +1166,7 @@ def parse_proxmox_ts_interfaces(ts_ifaces: list[dict[str, Any]]) -> dict[str, An
             continue
         iname = str(ifc.get("name") or "").strip().lower()
         inet_raw = str(ifc.get("inet") or "").strip()
+        # Strip CIDR prefix length (e.g. "/24") from Proxmox inet strings.
         ip_only = inet_raw.split("/", 1)[0].strip() if inet_raw else ""
         if iname == "eth0":
             if ip_only:
@@ -831,6 +1178,7 @@ def parse_proxmox_ts_interfaces(ts_ifaces: list[dict[str, Any]]) -> dict[str, An
             if ip_only:
                 ts_vpn_ip = ip_only
                 ts_tunnel_up = True
+            # Also scan ip-addresses[] for QEMU-agent-style multi-address records (IPv4 fallback + IPv6 ULA).
             for ip_rec in (ifc.get("ip-addresses") or []):
                 if not isinstance(ip_rec, dict):
                     continue
@@ -855,7 +1203,19 @@ def normalize_proxmox_rrd_history(
     ts_rrd: list[dict[str, Any]],
     limit: int = 60,
 ) -> tuple[list[dict[str, Any]], float | None, float | None]:
-    """Normalize Proxmox hourly RRD samples into `(history, last_rx_bps, last_tx_bps)`."""
+    """Normalize Proxmox RRD network throughput samples into bounded history + latest rates.
+
+    Clamps negative RRD counter interpolation glitches to ``0.0`` and skips
+    samples lacking both ``netin`` and ``netout`` or a timestamp.
+
+    Args:
+        ts_rrd: Raw RRD sample list from Proxmox ``.../rrddata``.
+        limit: Maximum number of trailing samples to retain.
+
+    Returns:
+        Three-tuple ``(history, last_rx_bps, last_tx_bps)`` where ``history`` is
+        a list of ``{"ts": int, "rx_bps": float, "tx_bps": float}`` dicts.
+    """
     ts_hist: list[dict[str, Any]] = []
     last_rrd_rx: float | None = None
     last_rrd_tx: float | None = None
@@ -895,7 +1255,17 @@ _LAN_IPV6_NETS: tuple[ipaddress.IPv6Network, ...] = (
 
 
 def is_lan_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True if ip_obj falls strictly inside private LAN, loopback, link-local, or Tailscale CIDRs."""
+    """Return True if ``ip_obj`` falls inside allowed private LAN or Tailscale CIDRs.
+
+    Checks RFC1918, loopback, link-local, and Tailscale CGNAT (``100.64.0.0/10``)
+    for IPv4, and loopback, ULA (``fc00::/7``), and link-local for IPv6.
+
+    Args:
+        ip_obj: Parsed ``IPv4Address`` or ``IPv6Address`` instance.
+
+    Returns:
+        ``True`` if ``ip_obj`` belongs to any allowed local network, else ``False``.
+    """
     if isinstance(ip_obj, ipaddress.IPv4Address):
         return any(ip_obj in net for net in _LAN_IPV4_NETS)
     return any(ip_obj in net for net in _LAN_IPV6_NETS)
@@ -907,13 +1277,31 @@ def normalize_lan_url(
     *,
     strip_trailing_slash: bool = True,
 ) -> tuple[bool, str, str]:
-    """Validate and normalize a local/LAN/Tailscale service URL to prevent SSRF."""
+    """Validate and normalize a local/LAN/Tailscale service URL to prevent SSRF.
+
+    Enforces strict SSRF bounds:
+      - Only ``http`` and ``https`` schemes are permitted.
+      - Embedded URL credentials (``user:pass@``) are rejected.
+      - Host must be ``localhost``, ``homeassistant.local``, ``*.local``,
+        ``*.lan``, or an IP literal accepted by :func:`is_lan_ip`.
+      - Validates port range and cleanly re-brackets IPv6 literals.
+    An empty string is accepted as ``(True, "", "")`` to support optional config fields.
+
+    Args:
+        raw_url: User- or config-supplied URL (scheme optional; defaults to ``default_scheme``).
+        default_scheme: Fallback scheme (``"http"`` or ``"https"``) when omitted.
+        strip_trailing_slash: If ``True``, strips trailing ``/`` from the URL and path.
+
+    Returns:
+        Three-tuple ``(is_valid, normalized_url, error_message)``.
+    """
     val = str(raw_url or "").strip()
     if strip_trailing_slash:
         val = val.rstrip("/")
     if not val:
         return True, "", ""
 
+    # Prepend default scheme when caller supplies a bare host:port string.
     scheme_def = "https" if default_scheme == "https" else "http"
     candidate = val if "://" in val else f"{scheme_def}://{val}"
     parsed = urlparse(candidate)
@@ -926,6 +1314,7 @@ def normalize_lan_url(
     if not host:
         return False, "", "Missing hostname"
 
+    # Allow only local mDNS/LAN suffixes or explicitly parsed private/Tailscale IP literals.
     allowed_host = host in ("localhost", "homeassistant.local") or host.endswith((".local", ".lan"))
     if not allowed_host:
         try:

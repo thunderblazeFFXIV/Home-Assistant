@@ -243,6 +243,51 @@ class TestAdminHelpers(unittest.TestCase):
         self.assertTrue(ok)
         assert clean3 is not None
         self.assertEqual(clean3["preset"], "adult")
+        self.assertEqual(clean3["birthday"], "")
+
+        # Optional birthday validation in create_user payload
+        ok, clean_bday, err_bday = ah.validate_create_user_payload(
+            {"name": "Birthday User", "create_login": False, "birthday": "4/9"}
+        )
+        self.assertTrue(ok)
+        self.assertEqual(err_bday, "")
+        assert clean_bday is not None
+        self.assertEqual(clean_bday["birthday"], "04-09")
+
+        ok, _, err_bad_bday = ah.validate_create_user_payload(
+            {"name": "Bad Birthday", "create_login": False, "birthday": "02-30"}
+        )
+        self.assertFalse(ok)
+        self.assertIn("Birthday", err_bad_bday)
+
+    def test_birthday_normalization_and_collection(self) -> None:
+        self.assertEqual(ah.normalize_birthday("06-15"), "06-15")
+        self.assertEqual(ah.normalize_birthday("6/5"), "06-05")
+        self.assertEqual(ah.normalize_birthday("2015-02-29"), "02-29")
+        self.assertEqual(ah.normalize_birthday((11, 3)), "11-03")
+        self.assertEqual(ah.normalize_birthday(""), "")
+        self.assertEqual(ah.normalize_birthday(None), "")
+        self.assertEqual(ah.normalize_birthday("02-30"), "")
+        self.assertEqual(ah.normalize_birthday("13-01"), "")
+        self.assertEqual(ah.normalize_birthday(("bad", "val")), "")
+
+        # Setting a birthday on an adult preset must not mark the user custom or restricted
+        adult_bday = ah.normalize_user_policy({"preset": "adult", "birthday": "08-22"}, is_admin=False)
+        self.assertEqual(adult_bday["birthday"], "08-22")
+        self.assertEqual(adult_bday["preset"], "adult")
+        self.assertFalse(adult_bday["restricted"])
+
+        collected = ah.collect_user_birthdays(
+            {
+                "u1": {"birthday": "11-04"},
+                "u2": {"birthday": "3/9"},
+                "u3": {"birthday": "11-04"},
+                "u4": {"birthday": "invalid"},
+                "u5": "not_a_dict",
+            }
+        )
+        self.assertEqual(collected, ["03-09", "11-04"])
+        self.assertEqual(ah.collect_user_birthdays(None), [])
 
 
 if __name__ == "__main__":

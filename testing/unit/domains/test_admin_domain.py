@@ -140,6 +140,7 @@ class TestAdminDomain(unittest.IsolatedAsyncioTestCase):
                         "default_panel": "dashboard-meals",
                         "allow_assist": False,
                         "shopping_kid_mode": False,
+                        "birthday": "04-18",
                         "notes": "iPad profile",
                     },
                 },
@@ -149,6 +150,8 @@ class TestAdminDomain(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(saved_sam["policy_version"], 2)
             self.assertEqual(saved_sam["user"]["policy"]["default_panel"], "dashboard-meals")
             self.assertEqual(saved_sam["user"]["policy"]["notes"], "iPad profile")
+            self.assertEqual(saved_sam["user"]["policy"]["birthday"], "04-18")
+            self.assertEqual(await admin.async_get_configured_birthdays(hass), ["04-18"])
 
             # Verify Lovelace storage + in-memory dashboards updated
             # Meals is visible to u_admin, u_adult, AND Sam -> ALL active users -> no `visible` restriction!
@@ -400,6 +403,7 @@ class TestAdminDomain(unittest.IsolatedAsyncioTestCase):
                         "preset": "kid",
                         "local_only": True,
                         "create_person": True,
+                        "birthday": "09-12",
                         "notes": "Kid iPad",
                         "caller_user_id": "u_owner",
                     },
@@ -412,6 +416,8 @@ class TestAdminDomain(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(j_ok["username"], "charlie")
             self.assertTrue(j_ok["user"]["policy"]["kid_mode"])
             self.assertEqual(j_ok["user"]["policy"]["default_panel"], "dashboard-calendar")
+            self.assertEqual(j_ok["user"]["policy"]["birthday"], "09-12")
+            self.assertEqual(await admin.async_get_configured_birthdays(hass), ["09-12"])
             created_uid = j_ok["user"]["user_id"]
             self.assertEqual(len(person_col.items), 1)
 

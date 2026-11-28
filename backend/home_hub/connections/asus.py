@@ -51,7 +51,24 @@ ASUS_APPGET_UA = "asusrouter-Android-DUTUtil-1.0.0.245"
 
 
 async def ensure_asuswrt_temp_sensors(hass: HomeAssistant) -> dict[str, Any]:
-    """Enable the 5 disabled-by-default ASUS GT-BE98 Pro temperature sensors once and reload asuswrt."""
+    """Enable the 5 disabled-by-default ASUS GT-BE98 Pro temperature sensors once and reload asuswrt.
+
+    Args:
+        hass: Active Home Assistant instance used to access the entity registry
+            and reload ``asuswrt`` config entries.
+
+    Returns:
+        Result dictionary with keys:
+        - ``enabled`` (``list[str]``): Entity IDs re-enabled during this call.
+        - ``reloaded`` (``bool``): Whether at least one ``asuswrt`` config entry
+          was reloaded after enabling sensors.
+        - ``reload_err`` (``str``, optional): ``repr()`` of any config-entry reload failure.
+        - ``err`` (``str``, optional): ``repr()`` of any unexpected outer exception.
+
+    Notes:
+        Mutates Home Assistant's entity registry and triggers an integration reload
+        only when one or more thermal sensors were previously disabled.
+    """
     res: dict[str, Any] = {"enabled": [], "reloaded": False}
     try:
         from homeassistant.helpers import entity_registry as er
@@ -66,6 +83,7 @@ async def ensure_asuswrt_temp_sensors(hass: HomeAssistant) -> dict[str, Any]:
             f"sensor.{router_slug}_5ghz_temperature_radio_2",
             f"sensor.{router_slug}_6ghz_temperature",
         )
+        # Re-enable any thermal sensor currently marked disabled in the entity registry.
         changed = False
         for eid in temp_ids:
             entry = ent_reg.async_get(eid)
@@ -73,6 +91,7 @@ async def ensure_asuswrt_temp_sensors(hass: HomeAssistant) -> dict[str, Any]:
                 ent_reg.async_update_entity(eid, disabled_by=None)
                 res["enabled"].append(eid)
                 changed = True
+        # Reload asuswrt entries only when registry state changed so HA starts polling the sensors.
         if changed:
             for ce in hass.config_entries.async_entries("asuswrt"):
                 try:
@@ -86,7 +105,24 @@ async def ensure_asuswrt_temp_sensors(hass: HomeAssistant) -> dict[str, Any]:
 
 
 def discover_asuswrt_runtime(hass: HomeAssistant) -> tuple[list[Any], list[dict[Any, Any]]]:
-    """Discover live HA asuswrt API objects and device maps from hass.data / config entry runtime_data."""
+    """Discover live HA asuswrt API objects and device maps from hass.data / config entry runtime_data.
+
+    Args:
+        hass: Active Home Assistant instance to introspect.
+
+    Returns:
+        Tuple ``(api_objs_found, dev_dicts_found)`` where:
+        - ``api_objs_found`` is a list of runtime objects exposing
+          ``async_get_connected_devices``.
+        - ``dev_dicts_found`` is a list of internal ``devices`` / ``_devices`` dicts
+          found on traversed wrapper objects.
+
+    Notes:
+        Performs a cycle-safe breadth-first traversal over ``hass.data["asuswrt"]``
+        and ``runtime_data`` on all ``asuswrt`` config entries to stay compatible
+        across Home Assistant versions.
+    """
+    # Collect top-level candidate roots from both legacy hass.data and modern config entry runtime_data.
     asus_objs: list[Any] = []
     aw_data = hass.data.get("asuswrt")
     if isinstance(aw_data, dict):
@@ -108,6 +144,7 @@ def discover_asuswrt_runtime(hass: HomeAssistant) -> tuple[list[Any], list[dict[
         if obj is None or id(obj) in seen_cands:
             continue
         seen_cands.add(id(obj))
+        # Expand nested mapping containers (e.g. entry_id -> runtime wrapper).
         if isinstance(obj, dict):
             for v in obj.values():
                 if v is not None and id(v) not in seen_cands:
@@ -115,10 +152,12 @@ def discover_asuswrt_runtime(hass: HomeAssistant) -> tuple[list[Any], list[dict[
             continue
         if hasattr(obj, "async_get_connected_devices"):
             api_objs_found.append(obj)
+        # Follow common HA coordinator/router wrapper attributes to uncover the underlying API client.
         for sub_attr in ("router", "api", "_api", "asuswrt", "coordinator"):
             sub = getattr(obj, sub_attr, None)
             if sub is not None and id(sub) not in seen_cands:
                 queue_objs.append(sub)
+        # Collect internal device tables when exposed by the coordinator or router object.
         devs = getattr(obj, "devices", None)
         if not isinstance(devs, dict):
             devs = getattr(obj, "_devices", None)
@@ -132,8 +171,26 @@ async def poll_asus_live_devices(
     domain_data: dict[str, Any],
     cache_ttl: float = 30.0,
 ) -> dict[str, dict[str, Any]]:
-    """Poll fresh live client names directly from HA's asuswrt API object (cached 30s)."""
+    """Poll fresh live client names directly from HA's asuswrt API object (cached 30s).
+
+    Args:
+        api_objs_found: Discovered HA ``asuswrt`` runtime objects implementing
+            ``async_get_connected_devices()``.
+        domain_data: Mutable Home Hub domain store used to read and update
+            ``asus_live_devs_cache``.
+        cache_ttl: Minimum age in seconds before triggering a fresh router poll.
+
+    Returns:
+        Mapping of lowercase MAC address string to ``{"mac": str, "ip": str, "name": str}``.
+        Returns the last cached device map (or ``{}``) if the cache is still fresh
+        or all API objects fail.
+
+    Notes:
+        Mutates ``domain_data["asus_live_devs_cache"]`` only when a non-empty device
+        snapshot is returned so transient poll failures preserve prior data.
+    """
     live_cache = domain_data.get("asus_live_devs_cache") or {}
+    # Refresh only when cache has expired and at least one API client is available.
     if time.time() - float(live_cache.get("ts") or 0) > cache_ttl and api_objs_found:
         fresh_map: dict[str, dict[str, Any]] = {}
         for api_o in api_objs_found:
@@ -156,6 +213,7 @@ async def poll_asus_live_devices(
                             or ""
                         ).strip()
                         fresh_map[ms] = {"mac": ms, "ip": dip, "name": dnm}
+                    # Stop at the first API object that yields connected clients.
                     if fresh_map:
                         break
             except Exception:
@@ -167,12 +225,34 @@ async def poll_asus_live_devices(
 
 
 def get_asus_router_info(hass: HomeAssistant) -> dict[str, Any]:
-    """Read ASUS GT-BE98 Pro telemetry sensors from Home Assistant state machine."""
+    """Read ASUS GT-BE98 Pro telemetry sensors from Home Assistant state machine.
+
+    Args:
+        hass: Active Home Assistant instance whose state machine holds the
+            ``asuswrt`` router sensors.
+
+    Returns:
+        Dictionary of router telemetry values (``str | None`` per metric) with keys:
+        ``name``, ``host``, ``download_speed``, ``upload_speed``, ``download_total``,
+        ``upload_total``, ``devices_connected``, ``cpu_usage``, ``cpu_cores``
+        (4-element list), ``memory_usage``, ``memory_used``, ``memory_free``,
+        ``uptime``, ``last_boot``, ``cpu_temp``, ``temp_2g``, ``temp_5g``,
+        ``temp_5g2``, and ``temp_6g``.
+    """
     def _sval(eid: str) -> str | None:
-        """Return an entity's state string, normalizing HA unavailable/unknown sentinels to None."""
+        """Return an entity's state string, normalizing HA unavailable/unknown sentinels to None.
+
+        Args:
+            eid: Full Home Assistant entity ID to look up.
+
+        Returns:
+            The entity's state string, or ``None`` if the entity is missing or
+            in the ``"unavailable"`` / ``"unknown"`` state.
+        """
         st = hass.states.get(eid)
         return st.state if (st is not None and st.state not in ("unavailable", "unknown")) else None
 
+    # Derive the HA sensor prefix from the configured router host.
     router_host = env_config.MAIN_ROUTER_HOST
     router_slug = host_to_entity_slug(router_host)
     return {
@@ -216,9 +296,28 @@ async def poll_asus_appget(
     (both Online across Main+AiMesh and full Offline list from get_clientlist + nmp_client_list).
     Cached for 30s; cleared on Sync Router.
 
-    CRITICAL: `get_clientlist_from_json_database()` MUST remain in its own separate POST from
-    `get_clientlist();get_cfg_clientlist()` because the ~80KB JSON DB exceeds appGet's combined buffer.
+    Args:
+        hass: Active Home Assistant instance used to read ``asuswrt`` config entry credentials.
+        session: Shared ``aiohttp.ClientSession`` for router HTTP(S) POST calls.
+        api_objs_found: Discovered HA ``asuswrt`` objects inspected for existing host/port/token state.
+        domain_data: Mutable Home Hub domain store caching ``asus_appget_cache``,
+            ``asus_appget_token``, and ``asus_appget_base_url``.
+
+    Returns:
+        Snapshot dictionary with keys:
+        - ``ok`` (``bool``): ``True`` when at least one online client was parsed.
+        - ``ts`` (``float``): Unix epoch timestamp of the snapshot.
+        - ``clients_by_mac`` (``dict[str, dict[str, Any]]``): Normalized client table keyed by MAC.
+        - ``router_node_macs`` (``set[str]``): MAC addresses belonging to the router / AiMesh nodes.
+        - ``online_count`` (``int``): Count of currently connected clients.
+        - ``offline_count`` (``int``): Count of offline/historical clients.
+        - ``error`` (``str | None``): Diagnostic error message if polling failed.
+
+    Notes:
+        CRITICAL: ``get_clientlist_from_json_database()`` MUST remain in its own separate POST from
+        ``get_clientlist();get_cfg_clientlist()`` because the ~80KB JSON DB exceeds appGet's combined buffer.
     """
+    # Return the cached snapshot immediately while within the 30-second TTL window.
     cache = domain_data.get("asus_appget_cache")
     if isinstance(cache, dict) and (time.time() - float(cache.get("ts") or 0)) < 30.0 and cache.get("ok"):
         return cache
@@ -233,6 +332,7 @@ async def poll_asus_appget(
         "error": None,
     }
     try:
+        # Read router host, protocol, port, and login credentials from HA's asuswrt config entry.
         ce_list = list(hass.config_entries.async_entries("asuswrt"))
         if not ce_list:
             out["error"] = "No asuswrt config entry"
@@ -265,6 +365,7 @@ async def poll_asus_appget(
                     u_c = f"{c_proto}://{host}:{c_port}"
                     if u_c not in cand_urls:
                         cand_urls.append(u_c)
+                # Opportunistically reuse an active session token from pyasuswrt to avoid redundant logins.
                 if not token:
                     t_attr = getattr(cand, "_token", None) or getattr(cand, "token", None)
                     if isinstance(t_attr, str) and len(t_attr) > 8:
@@ -277,6 +378,7 @@ async def poll_asus_appget(
                             if m_tk:
                                 token = m_tk.group(1).strip()
 
+        # Append configured entry URL and standard ASUS HTTPS/HTTP fallbacks in priority order.
         if port_raw and str(port_raw) not in ("0", ""):
             u_cfg = f"{proto}://{host}:{port_raw}"
             if u_cfg not in cand_urls:
@@ -287,9 +389,22 @@ async def poll_asus_appget(
                 cand_urls.append(u_def)
 
         async def _login_router(b_url: str) -> str:
-            """Authenticate via login.cgi and cache the returned asus_token and working base URL."""
+            """Authenticate via login.cgi and cache the returned asus_token and working base URL.
+
+            Args:
+                b_url: Candidate router base URL (scheme, host, and optional port).
+
+            Returns:
+                Stripped ``asus_token`` string on success, or ``""`` on missing
+                credentials, non-200 HTTP status, or transport error.
+
+            Notes:
+                Caches working ``asus_appget_token`` and ``asus_appget_base_url`` in
+                ``domain_data`` and records transport failures on ``out["error"]``.
+            """
             if not username or not password:
                 return ""
+            # ASUS login.cgi expects URL-encoded Base64("username:password") as form data.
             b64_auth = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
             hdrs_l = {
                 "User-Agent": ua,
@@ -319,7 +434,22 @@ async def poll_asus_appget(
         hook_db = "hook=get_clientlist_from_json_database()"
 
         async def _call_appget(b_url: str, tk: str, payload_str: str) -> dict[str, Any] | None:
-            """POST an appGet.cgi hook payload with cookie auth; returns None on HTTP or token error."""
+            """POST an appGet.cgi hook payload with cookie auth; returns None on HTTP or token error.
+
+            Args:
+                b_url: Candidate router base URL.
+                tk: Active ``asus_token`` cookie value.
+                payload_str: Form-encoded ``hook=...`` query string to POST.
+
+            Returns:
+                Parsed JSON dictionary on success, or ``None`` if the token is empty,
+                the HTTP status is non-200, the router returned an ``error_status``
+                envelope, or parsing/transport failed.
+
+            Notes:
+                Persists ``b_url`` into ``domain_data["asus_appget_base_url"]`` on success
+                and records failure context into ``out["error"]``.
+            """
             if not tk:
                 return None
             hdrs_q = {
@@ -375,6 +505,7 @@ async def poll_asus_appget(
         # Fetch full persistent JSON database in a separate POST (it is ~80KB and exceeds appGet's combined buffer if chained)
         db_body = await _call_appget(active_base, token, hook_db) if active_base and token else None
 
+        # Merge live client list and persistent offline database, filtering out the router and AiMesh node IPs.
         clients_by_mac, router_node_macs = parse_asus_appget_payload(
             body,
             db_body,
@@ -399,7 +530,16 @@ async def poll_asus_appget(
 
 
 def get_asus_ssh_config(hass: HomeAssistant) -> dict[str, Any] | None:
-    """Read SSH credentials and candidate ports from the HA `asuswrt` config entry."""
+    """Read SSH credentials and candidate ports from the HA ``asuswrt`` config entry.
+
+    Args:
+        hass: Active Home Assistant instance holding the ``asuswrt`` config entry.
+
+    Returns:
+        Dictionary with keys ``username``, ``password``, ``port``, ``ssh_key``,
+        and ``ports_list`` (prioritized candidate SSH ports), or ``None`` if no
+        ``asuswrt`` config entry is configured.
+    """
     asus_ce = next(iter(hass.config_entries.async_entries("asuswrt")), None)
     if asus_ce is None:
         return None
@@ -424,7 +564,25 @@ async def run_ssh_command(
     connect_timeout: float = 6.0,
     cmd_timeout: float = 10.0,
 ) -> dict[str, Any]:
-    """Run a single SSH command against an ASUS main router or AiMesh node."""
+    """Run a single SSH command against an ASUS main router or AiMesh node.
+
+    Args:
+        host_ip: Target router or AiMesh node hostname/IP.
+        ssh_cfg: SSH configuration dict from ``get_asus_ssh_config`` containing
+            ``username``, ``password``, ``ssh_key``, and ``ports_list``.
+        remote_cmd: POSIX shell command string to execute remotely.
+        connect_timeout: Per-port SSH handshake timeout in seconds.
+        cmd_timeout: Remote command execution timeout in seconds.
+
+    Returns:
+        Dictionary with ``{"ok": True, "host": host_ip, "port": int, "output": list[str]}``
+        on success, or ``{"ok": False, "host": host_ip, "error": str | None}`` when
+        all candidate ports fail.
+
+    Notes:
+        Lazy-imports ``asyncssh``, tries candidate ports sequentially, and disables
+        ``known_hosts`` verification because router host keys can regenerate on reset.
+    """
     # Lazy import avoids pulling asyncssh into non-SSH code paths or unit tests.
     import asyncssh
 
@@ -433,6 +591,7 @@ async def run_ssh_command(
     u_key = str(ssh_cfg.get("ssh_key") or "")
     ports_try = list(ssh_cfg.get("ports_list") or env_config.MAIN_ROUTER_SSH_PORTS or [22, 5885])
     last_err = None
+    # Attempt each candidate port until a connection and command execution succeed.
     for pt in ports_try:
         try:
             kw: dict[str, Any] = {
@@ -459,7 +618,24 @@ async def ssh_guest_wifi_op(
     op: str,
     target_ssid: str = GUEST_WIFI_SSID,
 ) -> dict[str, Any]:
-    """Execute zero-drop Broadcom `wl -i <ifn> bss up/down/status` across main router + AiMesh node."""
+    """Execute zero-drop Broadcom ``wl -i <ifn> bss up/down/status`` across main router + AiMesh node.
+
+    Args:
+        ssh_cfg: SSH credentials and candidate ports from ``get_asus_ssh_config``.
+        op: Operation mode: ``"up"`` to bring guest BSS interfaces up, ``"down"`` to
+            deauthenticate active guest clients and drop the BSS, or any other value
+            (e.g. ``"status"``) to query current state without mutating interfaces.
+        target_ssid: Guest SSID substring used to match Broadcom virtual interfaces.
+
+    Returns:
+        Dictionary with keys ``"basement"`` (main router) and ``"office"`` (AiMesh node),
+        each mapping to a per-node result dict containing ``ok``, ``host``, and either
+        parsed guest Wi-Fi metadata/interfaces or ``error`` + empty ``interfaces``.
+
+    Notes:
+        Executes concurrently against both nodes via ``asyncio.gather`` to keep Guest
+        Wi-Fi BSS state synchronized across the mesh without restarting primary radios.
+    """
     # Toggle only the matching guest virtual BSS via `wl` instead of `service restart_wireless`
     # so primary LAN/IoT Wi-Fi clients experience zero disconnects.
     if op == "up":
@@ -474,6 +650,7 @@ async def ssh_guest_wifi_op(
     else:
         act_sn = ""
 
+    # Read APG1 NVRAM settings and inspect/toggle every wl* interface matching target_ssid.
     remote_cmd = (
         'echo "SSID=$(nvram get apg1_ssid)"; '
         'echo "HIDE=$(nvram get apg1_hide_ssid)"; '
@@ -490,7 +667,16 @@ async def ssh_guest_wifi_op(
     )
 
     async def _run_on_host(host_ip: str) -> dict[str, Any]:
-        """Run the guest Wi-Fi shell snippet on a single node and parse its structured output."""
+        """Run the guest Wi-Fi shell snippet on a single node and parse its structured output.
+
+        Args:
+            host_ip: Target router or AiMesh node hostname/IP.
+
+        Returns:
+            Dictionary with ``ok``, ``host``, and either ``error`` + empty
+            ``interfaces`` on SSH failure or unpacked fields from
+            ``parse_asus_guest_wifi_output``.
+        """
         raw = await run_ssh_command(host_ip, ssh_cfg, remote_cmd, connect_timeout=6, cmd_timeout=10.0)
         if not raw.get("ok"):
             return {"ok": False, "host": host_ip, "error": raw.get("error"), "interfaces": []}
@@ -514,11 +700,27 @@ async def query_asus_radio_diagnostics(
     sub_cmd: str = "radios",
     do_down: bool = False,
 ) -> dict[str, Any]:
-    """Query ASUS main router + AiMesh node over SSH for radio/client RSSI, SDN APGs, or Guest probe."""
+    """Query ASUS main router + AiMesh node over SSH for radio/client RSSI, SDN APGs, or Guest probe.
+
+    Args:
+        hass: Active Home Assistant instance used to look up SSH credentials.
+        sub_cmd: Diagnostic probe to run: ``"guest_probe"`` (list/optionally drop guest
+            BSS interfaces), ``"dhcp"`` (static reservations and dnsmasq leases),
+            ``"sdn"`` (SDN/Guest Network Pro APG slots 1–8), or default ``"radios"``
+            (active wireless interfaces and per-client RSSI).
+        do_down: When ``True`` and ``sub_cmd == "guest_probe"``, also runs
+            ``wl -i <ifn> bss down`` on matching guest interfaces.
+
+    Returns:
+        Dictionary with ``{"ok": False, "error": str}`` if no ``asuswrt`` config entry
+        exists, or ``{"ok": True, "qr_libs": list[str], "basement": dict, "office": dict}``
+        containing available QR encoder modules and raw SSH results for both nodes.
+    """
     ssh_cfg = get_asus_ssh_config(hass)
     if ssh_cfg is None:
         return {"ok": False, "error": "No asuswrt config entry found"}
 
+    # Select the remote diagnostic shell command for the requested sub-command.
     if sub_cmd == "guest_probe":
         # Strip shell metacharacters before interpolating the SSID into the remote `case` pattern.
         ssid_safe = re.sub(r"[^A-Za-z0-9_ . -]", "", env_config.GUEST_WIFI_SSID or GUEST_WIFI_SSID or "GuestWiFi")
@@ -537,6 +739,7 @@ async def query_asus_radio_diagnostics(
             'done'
         )
     elif sub_cmd == "dhcp":
+        # Dump NVRAM static DHCP table alongside active dnsmasq lease entries.
         cmd_str = (
             'echo "DHCP_STATIC_X=$(nvram get dhcp_static_x)"; '
             'echo "DHCP_STATICLIST=$(nvram get dhcp_staticlist)"; '
@@ -574,6 +777,7 @@ async def query_asus_radio_diagnostics(
             'done'
         )
 
+    # Probe main router and AiMesh node in parallel to minimize diagnostic latency.
     base_res, off_res = await asyncio.gather(
         run_ssh_command(env_config.MAIN_ROUTER_HOST, ssh_cfg, cmd_str, connect_timeout=6, cmd_timeout=10.0),
         run_ssh_command(env_config.AIMESH_NODE_HOST, ssh_cfg, cmd_str, connect_timeout=6, cmd_timeout=10.0),

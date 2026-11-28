@@ -176,7 +176,19 @@ HA_PRESET_TARGETS: tuple[dict[str, Any], ...] = (
 
 
 def normalize_tools(raw_tools: Any, default: Iterable[str] = ("gitleaks", "semgrep")) -> list[str]:
-    """Validate and deduplicate sec-scanner tool names into canonical order."""
+    """Validate and deduplicate sec-scanner tool names in canonical ``VALID_TOOLS`` order.
+
+    Accepts a comma/whitespace/semicolon-separated string or any iterable, drops
+    unrecognized tool names, and falls back to ``default`` (or ``["gitleaks", "semgrep"]``)
+    if no valid tools remain.
+
+    Args:
+        raw_tools: User-supplied tool selection string or iterable.
+        default: Fallback tool names applied when ``raw_tools`` yields no valid tools.
+
+    Returns:
+        Non-empty deduplicated list of tool names ordered per ``VALID_TOOLS``.
+    """
     items: list[str] = []
     if isinstance(raw_tools, str):
         items = [p.strip().lower() for p in re.split(r"[,\s;]+", raw_tools) if p.strip()]
@@ -188,6 +200,7 @@ def normalize_tools(raw_tools: Any, default: Iterable[str] = ("gitleaks", "semgr
 
     seen: set[str] = set()
     out: list[str] = []
+    # Iterate VALID_TOOLS to guarantee deterministic canonical ordering.
     for tool in VALID_TOOLS:
         if tool in items and tool not in seen:
             seen.add(tool)
@@ -205,9 +218,19 @@ def split_requested_tools(
     raw_tools: Any,
     default: Iterable[str] = ("gitleaks", "semgrep"),
 ) -> tuple[list[str], bool]:
-    """Split user-selected tools into (sec_scanner_tools, run_sonarqube).
+    """Split user-selected tools into ``(sec_scanner_tools, run_sonarqube)``.
 
-    Allows running sec-scanner alone, SonarQube alone, or both in parallel.
+    Allows running sec-scanner alone, SonarQube alone (recognizing ``"sonarqube"``
+    or ``"sonar"``), or both in parallel. Falls back to default sec-scanner tools
+    only when neither sec-scanner nor SonarQube was selected.
+
+    Args:
+        raw_tools: Delimited string or iterable of requested tool names.
+        default: Fallback tools used when ``raw_tools`` is empty or invalid.
+
+    Returns:
+        Two-tuple ``(sec_tools, run_sonar)`` where ``sec_tools`` is a subset of
+        ``VALID_TOOLS`` in canonical order and ``run_sonar`` is a boolean.
     """
     items: list[str] = []
     if isinstance(raw_tools, str):
@@ -229,7 +252,20 @@ def split_requested_tools(
 
 
 def target_to_sonar_key(raw: Any, fallback: str = "Home-Assistant") -> str:
-    """Convert a target name into a valid SonarQube projectKey."""
+    """Convert a scan target name into a valid SonarQube ``projectKey``.
+
+    Maps built-in Home Assistant preset targets (prefixed ``ha-`` or ``ha_``) to
+    the unified ``"Home-Assistant"`` project key; otherwise replaces disallowed
+    characters with ``-`` and falls back if empty or all-numeric (rejected by SonarQube).
+
+    Args:
+        raw: Target name or preset identifier.
+        fallback: Fallback SonarQube project key when sanitization yields an
+            empty or digits-only string.
+
+    Returns:
+        Valid SonarQube project key string (at most 200 characters).
+    """
     s = str(raw or "").strip()
     if s.lower().startswith("ha-") or s.lower().startswith("ha_"):
         return "Home-Assistant"
@@ -240,7 +276,19 @@ def target_to_sonar_key(raw: Any, fallback: str = "Home-Assistant") -> str:
 
 
 def sanitize_target_name(raw: Any, fallback: str = "custom-target") -> str:
-    """Clean a scan target name for display and scanner API submission."""
+    """Clean a scan target name for display and scanner API submission.
+
+    Normalizes backslashes, strips ``..`` path-traversal tokens and unsafe
+    characters outside ``_SAFE_TARGET_RE``, collapses whitespace, and caps length
+    at 80 characters.
+
+    Args:
+        raw: Raw user-provided target label.
+        fallback: Label returned if sanitization produces an empty string.
+
+    Returns:
+        Sanitized target name string (1..80 characters).
+    """
     s = str(raw or "").strip()
     s = s.replace("\\", "/").replace("..", "")
     s = _SAFE_TARGET_RE.sub("", s)
@@ -251,18 +299,39 @@ def sanitize_target_name(raw: Any, fallback: str = "custom-target") -> str:
 
 
 def is_valid_job_id(job_id: Any) -> bool:
-    """Validate scanner job_id before interpolating into /scans/{job_id}."""
+    """Validate a scanner ``job_id`` before interpolating it into ``/scans/{job_id}``.
+
+    Prevents path traversal or URL injection by enforcing ``_JOB_ID_RE``
+    (``[A-Za-z0-9_.:-]{1,128}``) and rejecting ``..``.
+
+    Args:
+        job_id: Candidate job identifier string.
+
+    Returns:
+        ``True`` if ``job_id`` is safe for URL path interpolation, else ``False``.
+    """
     s = str(job_id or "").strip()
     return bool(s and _JOB_ID_RE.match(s) and ".." not in s)
 
 
 def normalize_severity(raw: Any) -> str:
-    """Normalize arbitrary scanner severity strings into critical|high|medium|low|info."""
+    """Normalize arbitrary scanner severity labels into ``critical|high|medium|low|info``.
+
+    Checks exact match in ``_SEVERITY_ALIASES`` first, then substring match for
+    compound strings (e.g. ``"HIGH_IMPACT"``), defaulting to ``"info"``.
+
+    Args:
+        raw: Raw severity, level, or impact value from any scanner.
+
+    Returns:
+        Canonical lowercase severity string in ``SEVERITY_ORDER``.
+    """
     s = str(raw or "").strip().lower()
     if not s:
         return "info"
     if s in _SEVERITY_ALIASES:
         return _SEVERITY_ALIASES[s]
+    # Substring fallback catches compound labels like "SEVERITY_HIGH" or "WARNING_MINOR".
     for key, canon in _SEVERITY_ALIASES.items():
         if key in s:
             return canon
@@ -270,7 +339,14 @@ def normalize_severity(raw: Any) -> str:
 
 
 def severity_rank(severity: str) -> int:
-    """Return sort rank (0=critical .. 4=info)."""
+    """Return an integer sort rank for a severity label (``0`` = critical .. ``4`` = info).
+
+    Args:
+        severity: Raw or canonical severity label.
+
+    Returns:
+        Zero-based index into ``SEVERITY_ORDER`` (or ``len(SEVERITY_ORDER)`` on miss).
+    """
     norm = normalize_severity(severity)
     try:
         return SEVERITY_ORDER.index(norm)
@@ -279,7 +355,19 @@ def severity_rank(severity: str) -> int:
 
 
 def extract_error_message(status: int, body_text: str) -> str:
-    """Extract a readable error string from FastAPI / HTTP error responses."""
+    """Extract a concise, readable error string from FastAPI or HTTP error responses.
+
+    Unwraps FastAPI 422 validation error lists (``detail[0].loc`` + ``msg``) and
+    common JSON error keys (``detail``, ``error``, ``message``, ``note``), falling
+    back to the first 240 characters of plain text.
+
+    Args:
+        status: HTTP status code (e.g. ``422``, ``500``).
+        body_text: Raw HTTP response body text.
+
+    Returns:
+        Human-readable ``"HTTP <status>: <reason>"`` (or ``"HTTP <status>"``).
+    """
     raw = str(body_text or "").strip()
     if raw:
         try:
@@ -288,6 +376,7 @@ def extract_error_message(status: int, body_text: str) -> str:
             parsed = json.loads(raw)
             if isinstance(parsed, dict):
                 detail = parsed.get("detail")
+                # FastAPI Pydantic validation errors return detail as a list of {loc, msg, type} dicts.
                 if isinstance(detail, list) and detail:
                     first = detail[0]
                     if isinstance(first, dict):
@@ -311,7 +400,19 @@ def extract_error_message(status: int, body_text: str) -> str:
 
 
 def normalize_finding(raw: Any) -> dict[str, Any]:
-    """Normalize a single finding object from GET /scans/{job_id}."""
+    """Normalize a single finding object from ``GET /scans/{job_id}``.
+
+    Unifies heterogeneous field aliases across Gitleaks, Semgrep, and Vacuum,
+    truncates long snippets to 600 chars, and synthesizes a deterministic 12-hex
+    SHA-256 fallback fingerprint when the upstream scanner omits one.
+
+    Args:
+        raw: Raw finding dictionary (or arbitrary fallback value) from sec-scanner.
+
+    Returns:
+        Canonical finding dict with keys ``scanner``, ``severity``, ``rule_id``,
+        ``file``, ``line``, ``message``, ``snippet``, and ``fingerprint``.
+    """
     if not isinstance(raw, dict):
         return {
             "scanner": "unknown",
@@ -368,7 +469,20 @@ def normalize_finding(raw: Any) -> dict[str, Any]:
 
 
 def normalize_counts(raw_counts: Any, findings: list[dict[str, Any]] | None = None) -> dict[str, int]:
-    """Produce canonical {critical, high, medium, low, info, total} integer counts."""
+    """Produce canonical ``{critical, high, medium, low, info, total}`` integer counts.
+
+    Maps severity alias keys from ``raw_counts`` into ``SEVERITY_ORDER`` buckets;
+    when ``raw_counts`` yields no recognized severity entries and ``findings`` is
+    provided, tallies the findings list directly.
+
+    Args:
+        raw_counts: Optional severity-count dict from a scanner response.
+        findings: Optional list of normalized finding dicts used as fallback tally source.
+
+    Returns:
+        Dict with integer keys ``critical``, ``high``, ``medium``, ``low``,
+        ``info``, and computed ``total``.
+    """
     counts: dict[str, int] = {k: 0 for k in SEVERITY_ORDER}
     used_raw = False
     if isinstance(raw_counts, dict):
@@ -395,7 +509,17 @@ def normalize_counts(raw_counts: Any, findings: list[dict[str, Any]] | None = No
 
 
 def _extract_tools_field(raw: dict[str, Any]) -> list[str]:
-    """Extract normalized lowercase tool names from varying scanner summary keys."""
+    """Extract normalized lowercase tool names from varying scanner summary keys.
+
+    Probes ``tools``, ``scanners``, and ``requested_tools`` in order, accepting
+    either a delimited string or a list.
+
+    Args:
+        raw: Raw scan summary dictionary.
+
+    Returns:
+        List of trimmed lowercase tool name strings (``[]`` if absent).
+    """
     t = raw.get("tools") or raw.get("scanners") or raw.get("requested_tools")
     if isinstance(t, str):
         return [p.strip().lower() for p in re.split(r"[,\s;]+", t) if p.strip()]
@@ -405,7 +529,20 @@ def _extract_tools_field(raw: dict[str, Any]) -> list[str]:
 
 
 def normalize_scan_summary(raw: Any) -> dict[str, Any]:
-    """Normalize a scan record from GET /scans (or POST /scans/upload response)."""
+    """Normalize a scan summary record from ``GET /scans`` or ``POST /scans/upload``.
+
+    Unwraps nested severity-count containers (``summary.severity_counts`` or
+    ``summary.by_severity``) and derives ``duration_sec`` from ISO start/end
+    timestamps when the API omits an explicit duration field.
+
+    Args:
+        raw: Raw scan summary dict from sec-scanner.
+
+    Returns:
+        Normalized summary dict with keys ``job_id``, ``target_name``, ``status``,
+        ``tools``, ``counts``, ``created_at``, ``started_at``, ``completed_at``,
+        ``duration_sec``, and ``error``; or ``{}`` if ``raw`` is not a dict.
+    """
     if not isinstance(raw, dict):
         return {}
     job_id = str(raw.get("job_id") or raw.get("id") or raw.get("scan_id") or "").strip()
@@ -414,6 +551,7 @@ def normalize_scan_summary(raw: Any) -> dict[str, Any]:
     ).strip()
     status = str(raw.get("status") or raw.get("state") or "unknown").strip().lower()
     tools = _extract_tools_field(raw)
+    # Unwrap severity counts from either top-level or nested summary sub-objects.
     raw_counts = (
         raw.get("severity_counts")
         or raw.get("counts")
@@ -440,6 +578,7 @@ def normalize_scan_summary(raw: Any) -> dict[str, Any]:
     except (TypeError, ValueError):
         dur_val = None
 
+    # Compute elapsed seconds from ISO timestamps when duration_sec was not reported directly.
     if dur_val is None and completed_at and (started_at or created_at):
         try:
             t_start = datetime.fromisoformat((started_at or created_at).replace("Z", "+00:00"))
@@ -467,7 +606,19 @@ def normalize_scan_summary(raw: Any) -> dict[str, Any]:
 
 
 def normalize_scan_detail(raw: Any) -> dict[str, Any]:
-    """Normalize a full scan report from GET /scans/{job_id}."""
+    """Normalize a full scan report from ``GET /scans/{job_id}``.
+
+    Extends :func:`normalize_scan_summary` with deterministically sorted
+    ``findings`` (by severity rank, scanner, file, line), recomputed ``counts``
+    with finding fallback, ``by_scanner`` tallies, and per-tool ``tool_results``.
+
+    Args:
+        raw: Full scan detail JSON dictionary from sec-scanner.
+
+    Returns:
+        Normalized scan detail dict including ``findings``, ``by_scanner``, and
+        ``tool_results``.
+    """
     base = normalize_scan_summary(raw)
     if not isinstance(raw, dict):
         base["findings"] = []
@@ -479,6 +630,7 @@ def normalize_scan_detail(raw: Any) -> dict[str, Any]:
     if not isinstance(raw_findings, list):
         raw_findings = raw.get("results") if isinstance(raw.get("results"), list) else []
 
+    # Normalize and sort findings highest-severity first, then deterministically by scanner/file/line.
     findings = [normalize_finding(f) for f in raw_findings]
     findings.sort(
         key=lambda f: (
@@ -520,9 +672,21 @@ def compute_finding_diff(
     current_findings: list[dict[str, Any]],
     previous_findings: list[dict[str, Any]] | None,
 ) -> dict[str, Any]:
-    """Compare current findings against a prior scan's findings by fingerprint."""
+    """Compare current scan findings against a prior baseline using fingerprint sets.
+
+    Args:
+        current_findings: Normalized findings from the current scan.
+        previous_findings: Normalized findings from the previous scan for the
+            same target, or ``None`` when no baseline exists.
+
+    Returns:
+        Dict with keys ``has_baseline`` (``bool``), ``new_count`` (``int``),
+        ``resolved_count`` (``int``), ``unchanged_count`` (``int``), and
+        ``new_fingerprints`` (sorted list of newly introduced fingerprint IDs).
+    """
     if previous_findings is None:
         return {"has_baseline": False, "new_count": 0, "resolved_count": 0, "unchanged_count": 0, "new_fingerprints": []}
+    # Compute set differences over non-empty finding fingerprints.
     cur_fps = {str(f.get("fingerprint") or "") for f in current_findings if isinstance(f, dict)}
     prev_fps = {str(f.get("fingerprint") or "") for f in previous_findings if isinstance(f, dict)}
     cur_fps.discard("")
@@ -545,7 +709,18 @@ def compute_finding_diff(
 
 
 def detect_upload_field_name(openapi_doc: Any) -> str:
-    """Inspect FastAPI /openapi.json to find the exact multipart file field for POST /scans/upload."""
+    """Inspect a FastAPI ``/openapi.json`` document to find the multipart file field name.
+
+    Navigates ``paths["/scans/upload"].post.requestBody.content["multipart/form-data"]``,
+    resolves any ``$ref`` into ``components.schemas``, checks for a binary/zip
+    property, and falls back to common candidate field names or ``"file"``.
+
+    Args:
+        openapi_doc: Decoded OpenAPI 3.x JSON document from sec-scanner.
+
+    Returns:
+        Multipart form field name string (default ``"file"``).
+    """
     if not isinstance(openapi_doc, dict):
         return "file"
     paths = openapi_doc.get("paths") or {}
@@ -566,6 +741,7 @@ def detect_upload_field_name(openapi_doc: Any) -> str:
         ctype = str(prop_def.get("contentMediaType") or "").lower()
         if fmt == "binary" or "octet-stream" in ctype or "zip" in ctype:
             return str(prop_name)
+    # Fallback to conventional multipart upload property names if OpenAPI omits binary format.
     for candidate in ("archive", "file", "upload", "zip_file"):
         if candidate in props:
             return candidate
@@ -573,7 +749,19 @@ def detect_upload_field_name(openapi_doc: Any) -> str:
 
 
 def validate_lan_spec_url(raw_url: str) -> tuple[bool, str, str]:
-    """Validate that a user-provided OpenAPI spec URL points strictly to a local/LAN host."""
+    """Validate that a user-provided OpenAPI spec URL targets strictly a local/LAN host.
+
+    Prevents SSRF when fetching remote OpenAPI documents for Vacuum scans by
+    restricting schemes to ``http``/``https`` and hosts to ``localhost``,
+    ``homeassistant.local``, ``*.local``, ``*.lan``, or private/Tailscale IPs
+    validated by :func:`is_lan_ip`.
+
+    Args:
+        raw_url: User-entered OpenAPI specification URL.
+
+    Returns:
+        Three-tuple ``(is_valid, cleaned_url, error_message)``.
+    """
     url = str(raw_url or "").strip()
     if not url:
         return False, "", "URL is required"
@@ -595,7 +783,18 @@ def validate_lan_spec_url(raw_url: str) -> tuple[bool, str, str]:
 
 
 def _is_excluded_name(name: str, extra_globs: Iterable[str] = ()) -> bool:
-    """Return True if a filename matches any secret, binary, database, or caller-supplied exclusion glob."""
+    """Return True if a filename matches any secret, binary, DB, or custom exclusion glob.
+
+    Performs both case-sensitive and lowercase ``fnmatch`` checks against
+    ``DEFAULT_EXCLUDED_GLOBS`` and any caller-provided ``extra_globs``.
+
+    Args:
+        name: Basename of a candidate file.
+        extra_globs: Optional additional glob patterns to exclude.
+
+    Returns:
+        ``True`` if the file should be skipped from packaging, else ``False``.
+    """
     for pat in DEFAULT_EXCLUDED_GLOBS:
         if fnmatch.fnmatch(name, pat) or fnmatch.fnmatch(name.lower(), pat.lower()):
             return True
@@ -606,7 +805,19 @@ def _is_excluded_name(name: str, extra_globs: Iterable[str] = ()) -> bool:
 
 
 def resolve_safe_subpath(root_dir: str, rel_path: str) -> tuple[bool, str, str]:
-    """Resolve rel_path strictly inside root_dir, blocking path traversal."""
+    """Resolve ``rel_path`` strictly inside ``root_dir``, blocking path traversal.
+
+    Rejects explicit ``..`` path segments and verifies symlink-resolved
+    containment via ``os.path.realpath`` + ``os.path.commonpath``.
+
+    Args:
+        root_dir: Trusted root directory (e.g. Home Assistant ``/config``).
+        rel_path: Relative file or directory path to resolve within ``root_dir``.
+
+    Returns:
+        Three-tuple ``(is_safe, resolved_abs_path, normalized_rel_or_error)``;
+        on failure returns ``(False, "", error_reason)``.
+    """
     root_real = os.path.realpath(root_dir)
     clean_rel = str(rel_path or "").strip().replace("\\", "/").lstrip("/")
     if not clean_rel or clean_rel == ".":
@@ -633,9 +844,26 @@ def build_zip_from_ha_paths(
     max_file_bytes: int = 5 * 1024 * 1024,
     max_total_bytes: int = 40 * 1024 * 1024,
 ) -> dict[str, Any]:
-    """Package selected Home Assistant directories/files into an in-memory .zip archive.
+    """Package selected Home Assistant directories/files into an in-memory ``.zip`` archive.
 
-    Always excludes secrets.yaml, .env, .storage, SQLite .db files, logs, and media/binary assets.
+    Always excludes ``secrets.yaml``, ``.env``, ``.storage``, SQLite ``.db``
+    files, logs, and media/binary assets via ``DEFAULT_EXCLUDED_DIRS`` and
+    ``DEFAULT_EXCLUDED_GLOBS``, and enforces traversal containment plus per-file
+    and cumulative uncompressed byte caps.
+
+    Args:
+        root_dir: Absolute Home Assistant config root directory.
+        rel_paths: Iterable of relative file/directory paths under ``root_dir``.
+        root_yaml_only: When ``True``, pack only root ``*.yaml``/``*.yml`` and
+            ``packages/`` YAML files, ignoring ``rel_paths``.
+        include_root_yaml: When ``True``, include root + ``packages/`` YAML files
+            in addition to ``rel_paths``.
+        max_file_bytes: Maximum allowed raw size of any single packed file (bytes).
+        max_total_bytes: Maximum cumulative uncompressed payload size (bytes).
+
+    Returns:
+        Dict with keys ``zip_bytes`` (``bytes``), ``zip_size`` (``int``),
+        ``files_packed`` (``int``), ``raw_bytes`` (``int``), and ``skipped`` (``int``).
     """
     root_real = os.path.realpath(root_dir)
     buf = io.BytesIO()
@@ -645,6 +873,17 @@ def build_zip_from_ha_paths(
     total_raw_bytes = 0
 
     def _add_file(zf: zipfile.ZipFile, abs_file: str, arcname: str) -> None:
+        """Validate, size-check, and append one file into the open ZIP archive.
+
+        Deduplicates archive paths, filters excluded globs, enforces
+        ``max_file_bytes`` and ``max_total_bytes``, and updates outer packing
+        counters in place.
+
+        Args:
+            zf: Open writable ``zipfile.ZipFile`` instance.
+            abs_file: Absolute filesystem path of the file to read.
+            arcname: Relative archive member path inside the ZIP.
+        """
         nonlocal files_packed, skipped, total_raw_bytes
         norm_arc = arcname.replace("\\", "/").lstrip("/")
         if not norm_arc or norm_arc in added_arcs:
@@ -670,6 +909,7 @@ def build_zip_from_ha_paths(
         total_raw_bytes += len(data)
 
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        # Phase 1: optionally collect top-level YAML configs and packages/**/*.yaml.
         if root_yaml_only or include_root_yaml:
             try:
                 for entry in sorted(os.listdir(root_real)):
@@ -691,6 +931,7 @@ def build_zip_from_ha_paths(
             except OSError:
                 pass
 
+        # Phase 2: walk each traversal-validated relative path when not in root_yaml_only mode.
         if not root_yaml_only:
             for rel in rel_paths:
                 ok, target_abs, clean_rel = resolve_safe_subpath(root_real, rel)
@@ -720,7 +961,18 @@ def build_zip_from_ha_paths(
 
 
 def wrap_single_file_as_zip(filename: str, raw_bytes: bytes) -> bytes:
-    """Wrap a single file (e.g. openapi.json / openapi.yaml) into an in-memory .zip archive."""
+    """Wrap a single file (e.g. ``openapi.json`` / ``openapi.yaml``) into an in-memory ``.zip``.
+
+    Sanitizes ``filename`` to its safe basename (replacing unsafe characters
+    with ``_``) so archive entries cannot contain directory traversal paths.
+
+    Args:
+        filename: Desired archive entry filename (defaults to ``"spec.json"``).
+        raw_bytes: Raw file payload bytes to compress.
+
+    Returns:
+        Complete deflated ZIP archive bytes containing the single file.
+    """
     clean_name = os.path.basename(str(filename or "spec.json").replace("\\", "/")) or "spec.json"
     clean_name = re.sub(r"[^A-Za-z0-9._-]", "_", clean_name)
     buf = io.BytesIO()
@@ -730,7 +982,21 @@ def wrap_single_file_as_zip(filename: str, raw_bytes: bytes) -> bytes:
 
 
 def inject_files_into_zip(zip_bytes: bytes, extra_files: dict[str, bytes]) -> bytes:
-    """Return a copy of ``zip_bytes`` with ``extra_files`` added or replaced."""
+    """Return a copy of ``zip_bytes`` with ``extra_files`` added or replaced safely.
+
+    Rejects any injected archive key containing ``..`` path-traversal segments,
+    copies all non-replaced entries from the source ZIP, and writes the new or
+    updated entries without duplicate filenames.
+
+    Args:
+        zip_bytes: Existing in-memory ZIP archive bytes.
+        extra_files: Mapping of archive-relative path -> ``bytes`` (or string
+            UTF-8 encoded on the fly) to inject.
+
+    Returns:
+        New ZIP archive bytes (or original ``zip_bytes`` unchanged if no valid
+        ``extra_files`` remain).
+    """
     if not extra_files:
         return zip_bytes
     normalized: dict[str, bytes] = {}
@@ -763,7 +1029,24 @@ def build_sonar_project_properties(
     coverage_report_path: str = "coverage.xml",
     suppressions: Iterable[dict[str, Any]] | None = None,
 ) -> str:
-    """Build sonar-project.properties injected into SonarQube scan archives."""
+    """Build ``sonar-project.properties`` text injected into SonarQube scan archives.
+
+    Configures baseline test/cache exclusions, optional Cobertura Python coverage
+    reporting (excluding non-Python frontend/config assets from coverage
+    denominators), and ``sonar.issue.ignore.multicriteria`` rules derived from
+    active SonarQube suppressions.
+
+    Args:
+        has_python_coverage: If ``True``, emit ``sonar.python.coverage.reportPaths``
+            and ``sonar.coverage.exclusions``.
+        coverage_report_path: Archive-relative path to the Cobertura XML report.
+        suppressions: Optional iterable of normalized suppression dicts; only
+            entries with ``source`` in ``("sonarqube", "any")`` and a valid
+            ``repo:rule`` key are emitted.
+
+    Returns:
+        Newline-terminated ``sonar-project.properties`` file content string.
+    """
     lines: list[str] = [
         "sonar.exclusions=**/testing/**,**/__pycache__/**,coverage.xml",
     ]
@@ -774,6 +1057,7 @@ def build_sonar_project_properties(
             "sonar.coverage.exclusions=www/**,**/*.js,**/*.yaml,**/*.yml,**/*.json,**/*.html,**/*.css"
         )
 
+    # Translate active SonarQube suppressions into multicriteria ruleKey/resourceKey pairs.
     mc_ids: list[str] = []
     mc_lines: list[str] = []
     for sup in suppressions or ():
@@ -810,7 +1094,21 @@ def build_sonar_project_properties(
 
 
 def normalize_test_run_summary(raw: Any, *, include_tests: bool = True) -> dict[str, Any]:
-    """Normalize a JSON report produced by testing/run_tests.py for storage and API responses."""
+    """Normalize a JSON report produced by ``testing/run_tests.py`` for storage and API replies.
+
+    Sanitizes counts, coverage figures, per-module coverage rows, suite timings,
+    and (when ``include_tests=True``) individual test cases with traceback tails
+    capped at 2,400 chars. Compact mode (``include_tests=False``) replaces the
+    arrays with ``module_count`` and ``suite_count`` for lightweight history logs.
+
+    Args:
+        raw: Raw unit test runner JSON dictionary.
+        include_tests: Whether to include full ``modules``, ``suites``, and
+            ``tests`` arrays in the returned dict.
+
+    Returns:
+        Normalized unit test summary dict (or ``{}`` if ``raw`` is not a dict).
+    """
     if not isinstance(raw, dict):
         return {}
     counts_raw = raw.get("counts") if isinstance(raw.get("counts"), dict) else {}
@@ -836,6 +1134,7 @@ def normalize_test_run_summary(raw: Any, *, include_tests: bool = True) -> dict[
         "xml_path": str(cov_raw.get("xml_path") or "").strip(),
     }
 
+    # Normalize per-module statement coverage breakdown rows.
     modules: list[dict[str, Any]] = []
     for m in raw.get("modules") or []:
         if not isinstance(m, dict):
@@ -854,6 +1153,7 @@ def normalize_test_run_summary(raw: Any, *, include_tests: bool = True) -> dict[
             "missing_ranges": str(m.get("missing_ranges") or "-").strip(),
         })
 
+    # Normalize per-suite pass/fail tallies and elapsed seconds.
     suites: list[dict[str, Any]] = []
     for s in raw.get("suites") or []:
         if not isinstance(s, dict):
@@ -872,6 +1172,7 @@ def normalize_test_run_summary(raw: Any, *, include_tests: bool = True) -> dict[
             "duration_sec": sdur,
         })
 
+    # Optionally include individual test case outcomes and capped failure tracebacks.
     tests: list[dict[str, Any]] = []
     if include_tests:
         for t in raw.get("tests") or []:
@@ -938,7 +1239,19 @@ def filter_findings(
     new_only: bool = False,
     query: str = "",
 ) -> list[dict[str, Any]]:
-    """Filter normalized findings by severity, scanner tool, new-only flag, and substring query."""
+    """Filter normalized findings by severity, scanner tool, new-only flag, and substring query.
+
+    Args:
+        findings: Iterable of normalized finding dicts.
+        severity: Optional severity filter (``""`` or ``"all"`` disables filtering).
+        tool: Optional scanner name filter (``""`` or ``"all"`` disables filtering).
+        new_only: If ``True``, keep only findings with truthy ``is_new``.
+        query: Optional case-insensitive substring matched against rule ID, file,
+            message, snippet, and scanner name.
+
+    Returns:
+        Filtered list of matching finding dicts in input order.
+    """
     sev_f = str(severity or "").strip().lower()
     if sev_f in ("", "all"):
         sev_f = ""
@@ -972,7 +1285,16 @@ def filter_findings(
 
 
 def build_export_filename(scan: dict[str, Any], ext: str) -> str:
-    """Build a safe download filename like `ha-full-codebase_20261125-153315-b22e71.md`."""
+    """Build a safe download filename from scan target name, job ID, and extension.
+
+    Args:
+        scan: Normalized scan dict containing ``target_name`` and optional ``job_id``.
+        ext: Desired file extension with or without leading dot (e.g. ``"md"``,
+            ``".sarif"``, ``"json"``).
+
+    Returns:
+        Slugified filename such as ``"ha-full-codebase_20261125-153315-b22e71.md"``.
+    """
     raw_target = str(scan.get("target_name") or "security-scan").strip().lower()
     slug = re.sub(r"[^a-z0-9._-]+", "-", raw_target).strip("-") or "security-scan"
     jid = re.sub(r"[^A-Za-z0-9._-]+", "-", str(scan.get("job_id") or "").strip()).strip("-")
@@ -987,7 +1309,21 @@ def format_report_markdown(
     diff: dict[str, Any] | None = None,
     prompt_mode: bool = True,
 ) -> str:
-    """Format a scan report as an actionable Markdown remediation document / AI fix prompt."""
+    """Format a scan report as an actionable Markdown remediation plan or summary.
+
+    Emits an optional AI-remediation prompt preamble, scan summary metadata,
+    a severity-ordered Markdown checklist, and detailed findings grouped by file
+    with fenced code snippets.
+
+    Args:
+        scan: Normalized scan summary/detail dict.
+        findings: List of normalized (and optionally filtered) finding dicts.
+        diff: Optional baseline diff dict from :func:`compute_finding_diff`.
+        prompt_mode: When ``True``, prepends step-by-step remediation instructions.
+
+    Returns:
+        Newline-terminated Markdown document string.
+    """
     target = str(scan.get("target_name") or "unknown")
     job_id = str(scan.get("job_id") or "")
     tools = ", ".join(scan.get("tools") or []) or "gitleaks, semgrep, vacuum"
@@ -996,6 +1332,7 @@ def format_report_markdown(
     counts = normalize_counts(None, findings=findings)
 
     lines: list[str] = []
+    # Emit either an AI-ready remediation prompt header or a neutral report title.
     if prompt_mode:
         lines.extend([
             f"# Security Remediation Plan — `{target}`",
@@ -1080,7 +1417,21 @@ def format_report_markdown(
 
 
 def format_report_sarif(scan: dict[str, Any], findings: list[dict[str, Any]]) -> dict[str, Any]:
-    """Format normalized findings as standard OASIS SARIF 2.1.0 for IDE / GitHub Code Scanning."""
+    """Format normalized findings as standard OASIS SARIF 2.1.0 for IDE / GitHub Code Scanning.
+
+    Groups findings into one SARIF ``run`` per scanner tool, builds deduplicated
+    driver rule descriptors with CVSS-like ``security-severity`` scores, strips
+    leading ``src/`` archive prefixes from artifact URIs, and clamps ``startLine``
+    to ``>= 1`` per the SARIF 2.1.0 schema.
+
+    Args:
+        scan: Normalized scan summary/detail dict (used for ``target_name``,
+            ``job_id``, and empty-scan ``tools`` list).
+        findings: List of normalized finding dicts.
+
+    Returns:
+        SARIF 2.1.0 JSON-serializable dict with ``$schema``, ``version``, and ``runs``.
+    """
     sev_to_level = {
         "critical": "error",
         "high": "error",
@@ -1096,6 +1447,7 @@ def format_report_sarif(scan: dict[str, Any], findings: list[dict[str, Any]]) ->
         "info": "1.0",
     }
 
+    # Bucket findings per scanner engine; emit empty runs for configured tools on clean scans.
     by_tool: dict[str, list[dict[str, Any]]] = {}
     for f in findings:
         sc = str(f.get("scanner") or "sec-scanner").strip().lower() or "sec-scanner"
@@ -1112,6 +1464,7 @@ def format_report_sarif(scan: dict[str, Any], findings: list[dict[str, Any]]) ->
             rule_id = str(f.get("rule_id") or f"{tool_name}.finding")
             sev = normalize_severity(f.get("severity"))
             level = sev_to_level.get(sev, "note")
+            # Register each unique rule once in the SARIF tool driver catalog.
             if rule_id not in rules_map:
                 rules_map[rule_id] = {
                     "id": rule_id,
@@ -1177,7 +1530,20 @@ def format_report_json(
     *,
     diff: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Format a clean project-ready JSON report grouped both flat and by file."""
+    """Format a structured ``home_hub.security_report.v1`` JSON export payload.
+
+    Includes both flat ``findings`` and file-grouped ``findings_by_file`` views
+    alongside recomputed severity counts and optional baseline diff metadata.
+
+    Args:
+        scan: Normalized scan summary/detail dict.
+        findings: List of normalized finding dicts.
+        diff: Optional baseline diff dict from :func:`compute_finding_diff`.
+
+    Returns:
+        JSON-serializable report dict with schema version, metadata, ``counts``,
+        ``diff``, ``findings_by_file``, and ``findings``.
+    """
     by_file: dict[str, list[dict[str, Any]]] = {}
     for f in findings:
         fp = str(f.get("file") or "(general)").strip() or "(general)"
@@ -1239,7 +1605,17 @@ _SONAR_SEVERITY_MAP: dict[str, str] = {
 
 
 def validate_sonar_project_key(raw: Any) -> tuple[bool, str, str]:
-    """Validate a SonarQube project key (alphanumeric plus . _ : -, at least one non-digit)."""
+    """Validate a SonarQube project key against SonarQube naming constraints.
+
+    Requires 1..400 characters from ``[A-Za-z0-9._:-]`` with at least one
+    non-digit character.
+
+    Args:
+        raw: Candidate SonarQube project key.
+
+    Returns:
+        Three-tuple ``(is_valid, trimmed_key, error_message)``.
+    """
     key = str(raw or "").strip()
     if not key:
         return False, "", "Project key is required"
@@ -1251,7 +1627,17 @@ def validate_sonar_project_key(raw: Any) -> tuple[bool, str, str]:
 
 
 def normalize_sonar_rating(raw: Any) -> str:
-    """Convert SonarQube numeric rating ('1.0'..'5.0') to letter grade ('A'..'E')."""
+    """Convert a SonarQube numeric rating (``"1.0"``..``"5.0"``) to a letter grade (``"A"``..``"E"``).
+
+    Passes through existing ``A``..``E`` grades unchanged and returns an em-dash
+    (``"—"``) for empty or out-of-range values.
+
+    Args:
+        raw: Numeric rating string/float or letter grade from SonarQube measures.
+
+    Returns:
+        Single-letter grade ``"A"``..``"E"``, or ``"—"``.
+    """
     s = str(raw or "").strip()
     if not s:
         return "—"
@@ -1265,7 +1651,15 @@ def normalize_sonar_rating(raw: Any) -> str:
 
 
 def normalize_sonar_gate_status(raw: Any) -> dict[str, str]:
-    """Map SonarQube quality gate status ('OK'|'WARN'|'ERROR'|'NONE') to UI label & tone."""
+    """Map a SonarQube quality gate status code to a UI display label and tone.
+
+    Args:
+        raw: Raw status code (``"OK"``, ``"ERROR"``, ``"WARN"``, or ``"NONE"``).
+
+    Returns:
+        Dict with keys ``raw``, ``label`` (``PASSED``/``FAILED``/``WARNING``/``NONE``),
+        and ``tone`` (``pass``/``fail``/``warn``/``none``).
+    """
     code = str(raw or "NONE").strip().upper()
     if code == "OK":
         return {"raw": "OK", "label": "PASSED", "tone": "pass"}
@@ -1277,7 +1671,17 @@ def normalize_sonar_gate_status(raw: Any) -> dict[str, str]:
 
 
 def parse_sonar_quality_gate(raw_payload: Any) -> dict[str, Any]:
-    """Parse GET /api/qualitygates/project_status into normalized status + failing conditions."""
+    """Parse ``GET /api/qualitygates/project_status`` into status and failing conditions.
+
+    Args:
+        raw_payload: Decoded JSON response from SonarQube's quality-gate endpoint.
+
+    Returns:
+        Dict with keys ``status``, ``label``, ``tone``, ``failing_conditions``
+        (entries with status ``ERROR`` or ``WARN``), and ``conditions`` (all
+        evaluated gate condition dicts with ``metric``, ``status``, ``comparator``,
+        ``threshold``, and ``actual``).
+    """
     ps = raw_payload.get("projectStatus") if isinstance(raw_payload, dict) else None
     if not isinstance(ps, dict):
         gate = normalize_sonar_gate_status("NONE")
@@ -1317,7 +1721,21 @@ def parse_sonar_quality_gate(raw_payload: Any) -> dict[str, Any]:
 
 
 def parse_sonar_measures(raw_payload: Any) -> dict[str, Any]:
-    """Parse GET /api/measures/component response into a flat metric dictionary."""
+    """Parse ``GET /api/measures/component`` into a flat, typed metric dictionary.
+
+    Coerces counts to ``int``, percentages to 1-decimal ``float``, numeric
+    ratings to both raw strings and letter grades (``*_grade``), reads ``period.value``
+    for new-code metrics like ``new_coverage``, and derives ``covered_lines``.
+
+    Args:
+        raw_payload: Decoded JSON response from SonarQube's component measures API.
+
+    Returns:
+        Flat dict containing ``bugs``, ``vulnerabilities``, ``code_smells``,
+        ``security_hotspots``, ``coverage``, ``new_coverage``, ``lines_to_cover``,
+        ``uncovered_lines``, ``covered_lines``, ``duplicated_lines_density``,
+        ``ncloc``, raw rating strings, and letter grades (``*_grade``).
+    """
     comp = raw_payload.get("component") if isinstance(raw_payload, dict) else None
     raw_list = (comp.get("measures") if isinstance(comp, dict) else None) or []
 
@@ -1362,6 +1780,7 @@ def parse_sonar_measures(raw_payload: Any) -> dict[str, Any]:
             continue
         k = str(m.get("metric") or "").strip()
         v = m.get("value")
+        # New-code metrics (e.g. new_coverage) store their value inside m["period"]["value"].
         if v is None and isinstance(m.get("period"), dict):
             v = m["period"].get("value")
         if not k or v is None:
@@ -1382,12 +1801,21 @@ def parse_sonar_measures(raw_payload: Any) -> dict[str, Any]:
         else:
             flat[k] = str(v).strip()
 
+    # Derive covered_lines so UI gauges do not need to recompute it from lines_to_cover - uncovered_lines.
     flat["covered_lines"] = max(0, int(flat["lines_to_cover"]) - int(flat["uncovered_lines"]))
     return flat
 
 
 def normalize_sonar_project(raw: Any) -> dict[str, Any]:
-    """Normalize a project entry from GET /api/projects/search or POST /api/projects/create."""
+    """Normalize a project entry from ``/api/projects/search`` or ``/api/projects/create``.
+
+    Args:
+        raw: Raw project dictionary from SonarQube.
+
+    Returns:
+        Dict with keys ``key``, ``name``, ``qualifier``, ``visibility``, and
+        ``lastAnalysisDate``; or ``{}`` if ``raw`` is not a dict.
+    """
     if not isinstance(raw, dict):
         return {}
     return {
@@ -1400,7 +1828,21 @@ def normalize_sonar_project(raw: Any) -> dict[str, Any]:
 
 
 def normalize_sonar_issue(raw: Any) -> dict[str, Any]:
-    """Normalize an issue from GET /api/issues/search."""
+    """Normalize an issue record from SonarQube ``GET /api/issues/search``.
+
+    Extracts the relative file path from ``<projectKey>:<path>`` component keys,
+    supports SonarQube's Clean Code Taxonomy ``impacts[0].severity`` fallback,
+    resolves line numbers from ``line`` or ``textRange.startLine``, and adds a
+    ``canonical_severity`` aligned with ``SEVERITY_ORDER``.
+
+    Args:
+        raw: Raw issue dict from SonarQube's issues search API.
+
+    Returns:
+        Normalized issue dict with keys ``key``, ``rule``, ``severity``,
+        ``canonical_severity``, ``component``, ``file``, ``line``, ``message``,
+        ``type``, ``effort``, and ``creationDate``; or ``{}`` if ``raw`` is not a dict.
+    """
     if not isinstance(raw, dict):
         return {}
     component = str(raw.get("component") or "").strip()
@@ -1490,7 +1932,17 @@ DEFAULT_SUPPRESSIONS: tuple[dict[str, str], ...] = (
 
 
 def normalize_suppression_path(raw_path: Any) -> str:
-    """Normalize a file path for resilient suppression matching (strips /src/ and leading slashes)."""
+    """Normalize a file path for resilient false-positive suppression matching.
+
+    Converts backslashes to forward slashes, strips leading ``./``, ``/``, and
+    the sec-scanner ``src/`` archive unpacking prefix, and lowercases the result.
+
+    Args:
+        raw_path: File or component path string.
+
+    Returns:
+        Normalized lowercase POSIX-style relative path string.
+    """
     p = str(raw_path or "").strip().replace("\\", "/")
     while p.startswith("./"):
         p = p[2:]
@@ -1501,7 +1953,14 @@ def normalize_suppression_path(raw_path: Any) -> str:
 
 
 def _normalize_rule_key(rule_id: Any) -> str:
-    """Lowercase a scanner/SonarQube rule ID and strip Semgrep's optional 'rules.' prefix."""
+    """Lowercase a scanner or SonarQube rule ID and strip Semgrep's ``rules.`` prefix.
+
+    Args:
+        rule_id: Raw rule identifier (e.g. ``"rules.python.lang..."`` or ``"python:S5332"``).
+
+    Returns:
+        Normalized lowercase rule key string for equality matching.
+    """
     r = str(rule_id or "").strip().lower()
     if r.startswith("rules."):
         return r[6:]
@@ -1509,7 +1968,21 @@ def _normalize_rule_key(rule_id: Any) -> str:
 
 
 def normalize_suppression(raw: Any, *, default_id: str = "") -> dict[str, str] | None:
-    """Validate and normalize a single false-positive suppression entry."""
+    """Validate and normalize a single false-positive suppression entry.
+
+    Requires a non-empty ``rule_id`` (or ``rule``), constrains ``source`` to
+    ``"scanner" | "sonarqube" | "any"``, strips ``src/`` prefixes on ``file``,
+    caps field lengths, and generates a deterministic ``sup_<12hex>`` ID if absent.
+
+    Args:
+        raw: Raw suppression mapping from storage or a user request.
+        default_id: Optional fallback suppression ID when ``raw["id"]`` is empty.
+
+    Returns:
+        Normalized suppression dict with keys ``id``, ``source``, ``rule_id``,
+        ``file``, ``target``, ``reason``, and ``created_at``; or ``None`` if
+        ``raw`` is not a dict or lacks a rule ID.
+    """
     if not isinstance(raw, dict):
         return None
     rule_id = str(raw.get("rule_id") or raw.get("rule") or "").strip()[:240]
@@ -1526,6 +1999,7 @@ def normalize_suppression(raw: Any, *, default_id: str = "") -> dict[str, str] |
     created_at = str(raw.get("created_at") or "").strip()[:64]
     sup_id = str(raw.get("id") or default_id or "").strip()[:80]
     if not sup_id:
+        # Derive a stable ID from the rule's matching tuple so duplicate submissions converge.
         seed = f"{source}|{_normalize_rule_key(rule_id)}|{normalize_suppression_path(file_path)}|{target.lower()}"
         sup_id = f"sup_{hashlib.sha256(seed.encode('utf-8')).hexdigest()[:12]}"
     return {
@@ -1540,7 +2014,17 @@ def normalize_suppression(raw: Any, *, default_id: str = "") -> dict[str, str] |
 
 
 def suppressions_signature(suppressions: list[dict[str, str]]) -> str:
-    """Compute a stable short SHA-256 digest of the active suppression list for cache invalidation."""
+    """Compute a stable short SHA-256 digest of the active suppression list.
+
+    Order-independent (sorts canonicalized tuples before hashing) so cached scan
+    views invalidate only when effective suppression rules actually change.
+
+    Args:
+        suppressions: List of normalized suppression dicts.
+
+    Returns:
+        16-character lowercase hexadecimal SHA-256 prefix.
+    """
     canonical = sorted(
         "|".join(
             (
@@ -1563,7 +2047,20 @@ def match_suppression(
     source: str,
     target_name: str = "",
 ) -> dict[str, str] | None:
-    """Return the first suppression matching `item` (finding or SonarQube issue), or None."""
+    """Return the first suppression matching ``item`` (finding or SonarQube issue), or ``None``.
+
+    Matches on source scope (``"any"`` or exact ``source``), normalized rule key,
+    optional ``target`` equality, and optional ``file`` exact or path-suffix match.
+
+    Args:
+        item: Normalized scanner finding or SonarQube issue dict.
+        suppressions: Ordered list of active suppression dicts.
+        source: Engine origin of ``item`` (``"scanner"`` or ``"sonarqube"``).
+        target_name: Optional scan target name or SonarQube project key.
+
+    Returns:
+        First matching suppression dict, or ``None`` if no rule matches.
+    """
     if not isinstance(item, dict) or not suppressions:
         return None
     item_rule = _normalize_rule_key(item.get("rule_id") or item.get("rule") or "")
@@ -1600,7 +2097,19 @@ def apply_suppressions_to_findings(
     *,
     target_name: str = "",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Annotate scanner findings with suppression metadata and split into `(active, suppressed)`."""
+    """Annotate scanner findings with suppression metadata and split into ``(active, suppressed)``.
+
+    Mutates each finding dict in place to set ``suppressed``, ``suppression_id``,
+    and ``suppression_reason``.
+
+    Args:
+        findings: List of normalized sec-scanner finding dicts.
+        suppressions: List of active suppression dicts.
+        target_name: Optional target name for target-scoped suppressions.
+
+    Returns:
+        Two-tuple ``(active_findings, suppressed_findings)``.
+    """
     active: list[dict[str, Any]] = []
     suppressed: list[dict[str, Any]] = []
     for f in findings or []:
@@ -1626,7 +2135,19 @@ def apply_suppressions_to_sonar_issues(
     *,
     project_key: str = "",
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Annotate SonarQube issues with suppression metadata and split into `(active, suppressed)`."""
+    """Annotate SonarQube issues with suppression metadata and split into ``(active, suppressed)``.
+
+    Mutates each issue dict in place to set ``suppressed``, ``suppression_id``,
+    and ``suppression_reason``.
+
+    Args:
+        issues: List of normalized SonarQube issue dicts.
+        suppressions: List of active suppression dicts.
+        project_key: Optional SonarQube project key for target-scoped suppressions.
+
+    Returns:
+        Two-tuple ``(active_issues, suppressed_issues)``.
+    """
     active: list[dict[str, Any]] = []
     suppressed: list[dict[str, Any]] = []
     for it in issues or []:
@@ -1647,7 +2168,22 @@ def apply_suppressions_to_sonar_issues(
 
 
 def build_sonar_ncloc_breakdown(raw_components: Iterable[dict[str, Any]]) -> dict[str, Any]:
-    """Aggregate SonarQube /api/measures/component_tree (qualifiers=FIL) into folder & language breakdowns."""
+    """Aggregate SonarQube ``/api/measures/component_tree`` files into folder & language rollups.
+
+    Extracts per-file ``ncloc``, ``bugs``, ``vulnerabilities``, ``code_smells``,
+    and optional ``coverage``, infers missing language codes from file extensions,
+    computes ``share_pct`` of total lines of code, and sorts languages, folders,
+    and files descending by ``ncloc``.
+
+    Args:
+        raw_components: Iterable of SonarQube ``FIL`` component dicts returned
+            by ``/api/measures/component_tree``.
+
+    Returns:
+        Dict with keys ``total_ncloc`` (``int``), ``total_files`` (``int``),
+        ``by_language`` (list of language rollup dicts), ``folders`` (list of
+        directory rollup dicts), and ``files`` (list of per-file metric dicts).
+    """
     files: list[dict[str, Any]] = []
     for comp in raw_components or []:
         if not isinstance(comp, dict):
@@ -1655,11 +2191,13 @@ def build_sonar_ncloc_breakdown(raw_components: Iterable[dict[str, Any]]) -> dic
         path = str(comp.get("path") or comp.get("name") or "").strip().replace("\\", "/").lstrip("/")
         if not path:
             continue
+        # Infer language from filename extension when SonarQube leaves component.language blank.
         lang = str(comp.get("language") or "").strip().lower()
         if not lang and "." in os.path.basename(path):
             lang = os.path.splitext(path)[1].lstrip(".").lower()
         lang = lang or "other"
 
+        # Flatten SonarQube measures list into {metric_key: string_value}.
         m_map: dict[str, str] = {}
         for m in comp.get("measures") or []:
             if isinstance(m, dict) and m.get("metric"):
@@ -1670,6 +2208,14 @@ def build_sonar_ncloc_breakdown(raw_components: Iterable[dict[str, Any]]) -> dic
                     m_map[str(m["metric"])] = str(val)
 
         def _int_m(key: str) -> int:
+            """Parse a non-negative integer metric from ``m_map``, defaulting to ``0``.
+
+            Args:
+                key: SonarQube metric key name in ``m_map``.
+
+            Returns:
+                Rounded integer value clamped at ``>= 0``, or ``0`` on missing/invalid data.
+            """
             try:
                 return max(0, int(round(float(m_map.get(key, "0")))))
             except (TypeError, ValueError):
@@ -1695,6 +2241,7 @@ def build_sonar_ncloc_breakdown(raw_components: Iterable[dict[str, Any]]) -> dic
             "coverage": cov_val,
         })
 
+    # Guard denominator against zero-NCLOC projects before computing percentage shares.
     total_ncloc = sum(f["ncloc"] for f in files)
     denom = total_ncloc if total_ncloc > 0 else 1
 
@@ -1729,6 +2276,7 @@ def build_sonar_ncloc_breakdown(raw_components: Iterable[dict[str, Any]]) -> dic
         fb["code_smells"] += f["code_smells"]
         fb["languages"].add(f["language"])
 
+    # Sort all three views largest-NCLOC first with alphabetical tie-breaking.
     by_language = sorted(lang_buckets.values(), key=lambda x: (-x["ncloc"], x["language"]))
     for lb in by_language:
         lb["share_pct"] = round(lb["ncloc"] / denom * 100.0, 1) if total_ncloc > 0 else 0.0

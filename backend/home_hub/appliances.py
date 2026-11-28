@@ -48,12 +48,37 @@ async def _handle_moen_hub_request(
     cmd: str,
     query: Any,
 ) -> dict[str, Any]:
-    """Direct async Moen Smart Water faucet controller (no HACS / no external add-ons)."""
+    """Execute a Moen Smart Water faucet command, sync cloud shadow state, and update HA.
+
+    Args:
+        hass: Active Home Assistant instance used for storage paths, executor I/O,
+            shared aiohttp session pooling, in-memory caching, and entity state publishing.
+        cmd: Normalized action command (`"status"`, `"refresh"`, `"start"`, `"stop"`,
+            or `"dispense"`).
+        query: Mapping-like request parameters providing optional `temperature`,
+            `flow_rate`, `volume_ml`, and `debug` values.
+
+    Returns:
+        Result dict with `ok: bool` and either normalized faucet telemetry (`client_id`,
+        `device_name`, `model`, `firmware`, `online`, `state`, `raw_state`, `running`,
+        `dispensing`, `flow_rate`, `temperature_f`, `last_temp_f`, `cold_temp_f`,
+        `warm_temp_f`, `hot_temp_f`, `learned_max_temp_f`, `safety_mode`,
+        `battery_pct`, `wifi_rssi`, `daily_usage_l`, `daily_usage_gal`, `presets`,
+        `cmd_result`, `updated_at`, plus optional `debug_*` fields when `debug=1`) or
+        `error: str` on failure.
+
+    Notes:
+        - Ensures HA services and the 60s background watchdog poller are active.
+        - Caches discovered faucet device metadata for 600s and daily usage/presets for 300s
+          in `hass.data[DOMAIN]` (bypassed on `cmd == "refresh"`).
+        - Publishes normalized live state and attributes to `sensor.kitchen_faucet`.
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
     _ensure_moen_watchdog(hass)
     tok_path = hub_storage_path(hass, "moen_hub_tokens.json")
     sec_path = hass.config.path("secrets.yaml")
 
+    # Load Moen cloud credentials from secrets.yaml and cached OAuth tokens off the event loop
     moen_email, moen_pass, tok_cache = await hass.async_add_executor_job(
         load_moen_creds_and_tokens_sync, sec_path, tok_path
     )
@@ -93,6 +118,7 @@ async def _handle_moen_hub_request(
             dev_name = str(cached_dev.get("nickname") or cached_dev.get("name") or "Kitchen Faucet")
             dev_model = str(cached_dev.get("deviceType") or cached_dev.get("model") or "VAK")
 
+            # Dispatch optional valve control commands with safe numeric bounds before shadow sync
             cmd_res: Any = None
             if cmd == "start":
                 temp_v = parse_moen_temperature(
@@ -129,6 +155,7 @@ async def _handle_moen_hub_request(
 
             # 2. Fetch live shadow (+ periodic usage & presets)
             shadow = await client.get_shadow(client_id)
+            # Unwrap AWS IoT shadow envelope (`state.reported`) when present, else use flat payload
             rep = shadow.get("state", {}).get("reported", {}) if isinstance(shadow.get("state"), dict) else shadow
             if not isinstance(rep, dict) or not rep:
                 rep = shadow
@@ -138,6 +165,7 @@ async def _handle_moen_hub_request(
                 try:
                     from .shared import get_local_tz
 
+                    # Moen daily usage API expects whole-hour UTC offset for local day bucketing
                     tz_off = int(datetime.now(get_local_tz(hass)).utcoffset().total_seconds() // 3600)
                 except Exception:
                     tz_off = 0
@@ -165,6 +193,7 @@ async def _handle_moen_hub_request(
             except (TypeError, ValueError):
                 flow_num = 0
 
+            # Derive canonical faucet state (`offline`, `dispensing`, `running`, or `idle`)
             is_dispensing = raw_state in ("dispensing", "dispense", "dispense_wait", "waiting")
             is_running = raw_state in ("running", "open", "on", "flowing", "active") or (
                 flow_num > 0 and raw_state not in ("idle", "off", "closed", "stopped")
@@ -173,6 +202,7 @@ async def _handle_moen_hub_request(
                 "offline" if not online else ("dispensing" if is_dispensing else ("running" if is_running else "idle"))
             )
 
+            # Resolve battery percentage across shadow and cached device record fallbacks
             bat_raw = rep.get("batteryPercentage")
             if bat_raw is None:
                 bat_raw = rep.get("battery")
@@ -185,6 +215,7 @@ async def _handle_moen_hub_request(
             except (TypeError, ValueError):
                 bat_pct = None
 
+            # Normalize live, last, learned, warm setpoint, and safety-capped hot temperatures to °F
             temp_c_raw = rep.get("temperature")
             if temp_c_raw is None:
                 temp_c_raw = rep.get("waterTemperature")
@@ -223,6 +254,7 @@ async def _handle_moen_hub_request(
             # Effective hot ceiling is capped by the scald safety limit whenever safety mode is enabled
             hot_temp_f = safety_limit_f if (safety_on and safety_limit_f is not None) else learned_max_f
 
+            # Convert daily consumption from liters to US gallons for dashboard display
             daily_l = parse_moen_daily_usage_liters(usage_raw)
             daily_gal = round(daily_l * 0.264172, 2) if daily_l is not None else None
 
@@ -306,23 +338,62 @@ async def _handle_moen_hub_request(
 
 
 def _ensure_moen_watchdog(hass: HomeAssistant) -> None:
-    """Register Moen faucet HA services and start the background 60s status poller."""
+    """Register Moen faucet HA services and start the background 60s status poller.
+
+    Args:
+        hass: Active Home Assistant instance for registering services and scheduling
+            the background polling task under `hass.data[DOMAIN]["moen_watchdog_task"]`.
+
+    Returns:
+        None. Idempotently re-registers `home_hub.moen_faucet_start`,
+        `home_hub.moen_faucet_stop`, and `home_hub.moen_faucet_dispense` (safe on
+        `?reload=1`) and spawns `_poll_loop` only if no running watchdog task exists.
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
 
     async def _handle_moen_start_svc(call: Any) -> None:
+        """Handle the `home_hub.moen_faucet_start` HA service call.
+
+        Args:
+            call: Home Assistant ServiceCall containing optional `temperature`
+                (default `"coldest"`) and `flow_rate` (default `100`) keys.
+
+        Returns:
+            None.
+        """
         await _handle_moen_hub_request(hass, "start", {
             "temperature": str(call.data.get("temperature", "coldest")),
             "flow_rate": str(call.data.get("flow_rate", 100)),
         })
 
     async def _handle_moen_stop_svc(call: Any) -> None:
+        """Handle the `home_hub.moen_faucet_stop` HA service call.
+
+        Args:
+            call: Home Assistant ServiceCall (no payload fields required).
+
+        Returns:
+            None.
+        """
         await _handle_moen_hub_request(hass, "stop", {})
 
     async def _handle_moen_dispense_svc(call: Any) -> None:
+        """Handle the `home_hub.moen_faucet_dispense` HA service call.
+
+        Args:
+            call: Home Assistant ServiceCall containing optional `temperature`,
+                `flow_rate`, and volume in `volume_ml`, `cups`, or `oz` (defaults
+                to `240` mL when omitted).
+
+        Returns:
+            None. Converts US cups (`* 236.588`) or fluid ounces (`* 29.5735`) into
+            integer milliliters before forwarding to `_handle_moen_hub_request`.
+        """
         q: dict[str, str] = {
             "temperature": str(call.data.get("temperature", "coldest")),
             "flow_rate": str(call.data.get("flow_rate", 100)),
         }
+        # Resolve target volume with precedence: explicit mL -> cups -> fl oz -> 240 mL default
         if call.data.get("volume_ml") is not None:
             q["volume_ml"] = str(call.data["volume_ml"])
         elif call.data.get("cups") is not None:
@@ -337,11 +408,18 @@ def _ensure_moen_watchdog(hass: HomeAssistant) -> None:
     hass.services.async_register(DOMAIN, "moen_faucet_stop", _handle_moen_stop_svc)
     hass.services.async_register(DOMAIN, "moen_faucet_dispense", _handle_moen_dispense_svc)
 
+    # Avoid spawning duplicate background pollers across hot-reloads or repeated requests
     existing = domain_data.get("moen_watchdog_task")
     if existing is not None and not existing.done():
         return
 
     async def _poll_loop() -> None:
+        """Background task that polls Moen faucet status every 60 seconds.
+
+        Returns:
+            None. Runs indefinitely until cancelled on HA shutdown, updating
+            `sensor.kitchen_faucet` on each cycle and swallowing transient errors.
+        """
         # Defer first cloud poll so HA boot is not delayed while networking initializes
         await asyncio.sleep(10.0)
         while True:
@@ -360,7 +438,16 @@ def _ensure_moen_watchdog(hass: HomeAssistant) -> None:
 
 
 async def handle_moen_hub(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """HTTP router for `action=moen_hub` (`status`, `refresh`, `start`, `stop`, `dispense`)."""
+    """HTTP router for `action=moen_hub` (`status`, `refresh`, `start`, `stop`, `dispense`).
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp web request with optional `cmd` query parameter
+            (defaults to `"status"`) and faucet control query params.
+
+    Returns:
+        JSON `web.Response` containing the normalized faucet status/command dict.
+    """
     cmd = request.query.get("cmd", "status").strip().lower()
     res = await _handle_moen_hub_request(hass, cmd, request.query)
     return web.json_response(res)

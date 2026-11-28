@@ -29,8 +29,36 @@ async def poll_tailscale_telemetry(
     telemetry_url: str,
     peer_prev: dict[str, tuple[float, int, int]] | None = None,
 ) -> dict[str, Any]:
-    """Poll optional local read-only Tailscale telemetry JSON (`tailscale status --json`)."""
+    """Poll the local read-only Tailscale telemetry JSON endpoint and normalize peer stats.
+
+    Fetches ``tailscale status --json`` over HTTP/HTTPS (``ssl=False``, 1.8s timeout),
+    normalizes local node and peer metadata, decodes Apple hardware model slugs,
+    computes live per-peer B/s throughput rates from monotonic byte counter deltas,
+    and sorts peers by activity and cumulative traffic.
+
+    Args:
+        session: Shared ``aiohttp.ClientSession`` used for the GET request.
+        telemetry_url: Full URL of the local Tailscale telemetry endpoint; returns
+            an offline default payload when empty.
+        peer_prev: Optional mutable cache mapping peer key string to
+            ``(monotonic_ts, rx_bytes, tx_bytes)`` from the previous poll.
+            Updated in place on each successful poll to compute ``rx_bps``/``tx_bps``.
+
+    Returns:
+        Normalized telemetry dict with keys:
+        - ``telemetry_url``, ``telemetry_online``, ``telemetry_error``
+        - ``backend_state``, ``version``, ``tailnet``
+        - ``self``: Local node metadata dict (or ``None`` when offline).
+        - ``is_exit_node``, ``subnet_routes``
+        - ``peers``: Sorted list of normalized peer dicts (id, name, raw_name,
+          dns_name, owner, device_model, os, tailscale_ip, online, active,
+          rx_bytes, tx_bytes, rx_bps, tx_bps, conn_type, cur_addr, relay,
+          exit_node, last_seen, last_handshake, last_write, key_expiry, routes).
+        - ``peers_total``, ``peers_online``, ``peers_active``, ``peers_direct``,
+          ``peers_relayed``, ``total_peer_rx_bytes``, ``total_peer_tx_bytes``.
+    """
     url = str(telemetry_url or "").strip()
+    # Initialize a complete offline-safe structure so callers always see consistent keys.
     out: dict[str, Any] = {
         "telemetry_url": url,
         "telemetry_online": False,
@@ -62,6 +90,7 @@ async def poll_tailscale_telemetry(
             if resp.status != 200:
                 out["telemetry_error"] = f"HTTP {resp.status}"
                 return out
+            # Ignore Content-Type so minimal local HTTP servers serving plain text JSON still parse.
             data = await resp.json(content_type=None)
             if not isinstance(data, dict) or ("Self" not in data and "BackendState" not in data):
                 out["telemetry_error"] = "Invalid Tailscale JSON"
@@ -75,6 +104,7 @@ async def poll_tailscale_telemetry(
             ct = data.get("CurrentTailnet") if isinstance(data.get("CurrentTailnet"), dict) else {}
             out["tailnet"] = str(ct.get("Name") or data.get("MagicDNSSuffix") or "").strip() or None
 
+            # Normalize local ("Self") node metadata, advertised subnets, and exit-node capability.
             self_obj = data.get("Self") if isinstance(data.get("Self"), dict) else {}
             self_ips = [str(x) for x in (self_obj.get("TailscaleIPs") or []) if x]
             # Prefer IPv4 address when both IPv4 and IPv6 Tailscale IPs are present.
@@ -94,6 +124,7 @@ async def poll_tailscale_telemetry(
 
             users_raw = data.get("User") if isinstance(data.get("User"), dict) else {}
             peers_raw = data.get("Peer") if isinstance(data.get("Peer"), dict) else {}
+            # Snapshot one monotonic timestamp for consistent delta intervals across all peers.
             now_m = time.monotonic()
             peers_list: list[dict[str, Any]] = []
             tot_rx = 0
@@ -111,6 +142,7 @@ async def poll_tailscale_telemetry(
                 p_host = str(pobj.get("HostName") or "").strip()
                 p_dns = str(pobj.get("DNSName") or "").strip().rstrip(".")
                 p_dns_short = p_dns.split(".", 1)[0] if p_dns else ""
+                # Resolve display owner name from the top-level User directory keyed by UserID.
                 p_uid = str(pobj.get("UserID") or "")
                 u_obj = users_raw.get(p_uid) if isinstance(users_raw.get(p_uid), dict) else {}
                 p_owner = str(u_obj.get("DisplayName") or u_obj.get("LoginName") or "").strip()
@@ -122,6 +154,7 @@ async def poll_tailscale_telemetry(
                     if (not p_host or p_host.lower() in ("localhost", "localhost.localdomain")) and p_dns_short
                     else (p_host or p_dns_short or p_v4 or str(pkey)[:10])
                 )
+                # Replace raw Apple hardware slugs (e.g. "iPhone15,2") with friendly device names.
                 p_model = decode_apple_model(raw_slug)
                 if p_model:
                     p_name = f"{p_first_name}'s {p_model}" if p_first_name else p_model
@@ -160,6 +193,7 @@ async def poll_tailscale_telemetry(
                     for r in (pobj.get("PrimaryRoutes") or [])
                     if str(r).strip() and not str(r).strip().endswith(("/32", "/128"))
                 ]
+                # Roll up aggregate byte counters and active direct/relayed session counts.
                 tot_rx += p_rx
                 tot_tx += p_tx
                 if p_online:

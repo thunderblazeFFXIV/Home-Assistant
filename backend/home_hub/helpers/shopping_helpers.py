@@ -216,12 +216,20 @@ VALID_MEALIE_SLOTS: set[str] = set(MEALIE_SLOT_ORDER.keys())
 # ---------------------------------------------------------------------------
 
 def parse_float(val: Any) -> float | None:
-    """Parse a non-negative float (stripping '$' and ',') rounded to 2 decimal places."""
+    """Parse a non-negative float (stripping `$` and `,`) rounded to 2 decimal places.
+
+    Args:
+        val: Raw numeric or string value (booleans and `None` are rejected).
+
+    Returns:
+        Non-negative float rounded to 2 decimal places, or `None` if invalid/negative.
+    """
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
         f = float(val)
         return round(f, 2) if f >= 0 else None
+    # Strip currency symbols and thousands separators before float parsing
     s = str(val).strip().replace("$", "").replace(",", "")
     if not s:
         return None
@@ -238,7 +246,14 @@ parse_positive_float = parse_float
 
 
 def format_num(val: float) -> str:
-    """Format a float cleanly without trailing zeros (e.g. 4.0 -> '4', 2.50 -> '2.5')."""
+    """Format a float cleanly without trailing zeros (e.g. `4.0` -> `'4'`, `2.50` -> `'2.5'`).
+
+    Args:
+        val: Numeric value to format for display.
+
+    Returns:
+        Compact decimal string with up to 2 fractional digits and no redundant zeros.
+    """
     if abs(val - round(val)) < 1e-6:
         return str(int(round(val)))
     return f"{val:.2f}".rstrip("0").rstrip(".")
@@ -248,13 +263,22 @@ _format_num = format_num
 
 
 def parse_string_list_input(raw: Any) -> list[str]:
-    """Parse list, JSON array string, or comma/semicolon-separated string into trimmed tokens."""
+    """Parse a list, JSON array string, or delimiter-separated string into trimmed tokens.
+
+    Args:
+        raw: Input value as `list`/`tuple`/`set`, JSON array string, delimited string
+            (commas, semicolons, pipes, or newlines), or `None`.
+
+    Returns:
+        List of non-empty stripped strings, or `[]` if `raw` is empty/unsupported.
+    """
     if raw is None:
         return []
     if isinstance(raw, str):
         s = raw.strip()
         if not s:
             return []
+        # Attempt JSON array decode first when string looks like a serialized list
         if s.startswith("["):
             try:
                 parsed = json.loads(s)
@@ -269,8 +293,19 @@ def parse_string_list_input(raw: Any) -> list[str]:
 
 
 def normalize_department(department: Any = "", department_path: Any = None) -> tuple[str, list[str]]:
-    """Normalize department string and breadcrumb path list cleanly."""
+    """Normalize a department breadcrumb string and segment list cleanly.
+
+    Args:
+        department: Department string (optionally `>`-delimited) or sequence of segments.
+        department_path: Optional explicit breadcrumb sequence, JSON array string, or
+            `>`-delimited string; takes precedence over `department` when populated.
+
+    Returns:
+        Two-tuple `(dept_str, path)` where `dept_str` is joined by `" > "` (capped to
+        240 chars) and `path` is a consecutively deduplicated list of up to 10 segments.
+    """
     path: list[str] = []
+    # Parse explicit department_path string (JSON list or '>' breadcrumb) into a sequence
     if isinstance(department_path, str):
         dp_s = department_path.strip()
         if dp_s.startswith("["):
@@ -286,6 +321,7 @@ def normalize_department(department: Any = "", department_path: Any = None) -> t
             if s and (not path or path[-1].lower() != s.lower()):
                 path.append(s)
 
+    # Fall back to department argument when department_path produced no segments
     dept_str = ""
     if isinstance(department, (list, tuple)):
         if not path:
@@ -311,11 +347,20 @@ def normalize_department(department: Any = "", department_path: Any = None) -> t
 
 
 def normalize_us_item_id(raw: Any = "", fallback_url: Any = "") -> str:
-    """Extract clean Walmart usItemId from a raw ID or /ip/.../<id> URL."""
+    """Extract a clean Walmart `usItemId` from a raw ID or `/ip/.../<id>` product URL.
+
+    Args:
+        raw: Direct `usItemId` string or Walmart URL candidate.
+        fallback_url: Secondary URL candidate inspected if `raw` yields no valid ID.
+
+    Returns:
+        Sanitized `usItemId` string (up to 40 chars), or `""` if none could be extracted.
+    """
     for candidate in (raw, fallback_url):
         s = str(candidate or "").strip()
         if not s:
             continue
+        # Match Walmart product URL path pattern `/ip/<optional-slug>/<4-18 digit id>`
         m_ip = re.search(r"/ip/(?:[^/?#]+/)?(\d{4,18})\b", s)
         if m_ip:
             return m_ip.group(1)
@@ -326,7 +371,15 @@ def normalize_us_item_id(raw: Any = "", fallback_url: Any = "") -> str:
 
 
 def clean_product_url(raw_val: Any) -> str:
-    """Validate and normalize an https:// product URL capped to 400 chars."""
+    """Validate and normalize an `https://` product URL capped to 400 characters.
+
+    Args:
+        raw_val: Raw URL string from an external retailer or offer payload.
+
+    Returns:
+        Normalized `https://` URL string (max 400 chars), or `""` if invalid, non-HTTPS,
+        contains whitespace, or lacks a dotted hostname.
+    """
     s = str(raw_val or "").strip()
     if not s or any(ch in s for ch in (" ", "\r", "\n", "\t")):
         return ""
@@ -340,7 +393,14 @@ def clean_product_url(raw_val: Any) -> str:
 
 
 def clean_image_url(raw_val: Any) -> str:
-    """Validate and normalize a product image URL (http/https/protocol-relative or /local/)."""
+    """Validate and normalize a product image URL (`http`, `https`, protocol-relative, or `/local/`).
+
+    Args:
+        raw_val: Raw image URL candidate from catalog, OFF, or UPCitemdb metadata.
+
+    Returns:
+        Safe image URL string (upgrading `//...` to `https://...`), or `""` if invalid.
+    """
     s = str(raw_val or "").strip()
     if s.startswith(("http://", "https://", "/local/")):
         return s
@@ -354,11 +414,29 @@ def clean_image_url(raw_val: Any) -> str:
 # ---------------------------------------------------------------------------
 
 def extract_nutrient_claims(text: Any = "", existing: Any = None) -> list[str]:
-    """Extract & normalize canonical dietary/nutrient claims from text and existing claim list."""
+    """Extract and normalize canonical dietary/nutrient claims from text and existing claim list.
+
+    Args:
+        text: Free-form product title, labels, or ingredients text to scan against
+            `CLAIM_PATTERNS`.
+        existing: Optional pre-existing claims (list, JSON array string, or delimited string).
+
+    Returns:
+        Case-insensitively deduplicated list of canonical claim display strings (plus
+        sanitized custom tokens capped to 48 chars).
+    """
     out: list[str] = []
     seen: set[str] = set()
 
     def _add(val: str) -> None:
+        """Append a whitespace-normalized claim once (case-insensitive deduplication).
+
+        Args:
+            val: Candidate claim string to normalize and record.
+
+        Returns:
+            None.
+        """
         v = re.sub(r"\s+", " ", str(val or "").strip())
         if not v:
             return
@@ -367,6 +445,7 @@ def extract_nutrient_claims(text: Any = "", existing: Any = None) -> list[str]:
             seen.add(k)
             out.append(v)
 
+    # Normalize existing claims first (stripping OFF language prefixes like "en:")
     for raw_item in parse_string_list_input(existing):
         clean_tok = re.sub(r"^[a-z]{2}:", "", raw_item.strip(), flags=re.IGNORECASE).replace("_", " ").strip()
         if not clean_tok:
@@ -383,6 +462,7 @@ def extract_nutrient_claims(text: Any = "", existing: Any = None) -> list[str]:
         if not matched_any:
             _add(clean_tok[:48])
 
+    # Scan combined product text for any additional canonical dietary claims
     src_text = str(text or "").strip()
     if src_text:
         for canon, pat in CLAIM_PATTERNS:
@@ -392,7 +472,16 @@ def extract_nutrient_claims(text: Any = "", existing: Any = None) -> list[str]:
 
 
 def normalize_allergen_token(raw_tok: Any) -> str:
-    """Normalize a single allergen token into its canonical display name."""
+    """Normalize a single allergen token into its canonical display name.
+
+    Args:
+        raw_tok: Raw allergen string (e.g. `"en:soybeans"`, `"Tree Nuts (Almonds)"`).
+
+    Returns:
+        Canonical allergen name from `ALLERGEN_ALIASES` (e.g. `"Milk"`, `"Tree Nuts"`),
+        or `""` if the token does not match any known allergen alias.
+    """
+    # Strip OFF language prefix, punctuation, and parenthetical sub-details before matching
     tok = re.sub(r"^[a-z]{2}:", "", str(raw_tok or "").strip(), flags=re.IGNORECASE)
     tok = re.sub(r"[_-]+", " ", tok)
     tok = re.sub(r"\([^)]*\)", " ", tok)
@@ -402,6 +491,7 @@ def normalize_allergen_token(raw_tok: Any) -> str:
     low = tok.lower()
     if low in ALLERGEN_ALIASES:
         return ALLERGEN_ALIASES[low]
+    # Word-boundary scan catches phrases like "contains roasted peanuts"
     for alias, canon in ALLERGEN_ALIASES.items():
         if re.search(rf"\b{re.escape(alias)}\b", low):
             return canon
@@ -409,11 +499,28 @@ def normalize_allergen_token(raw_tok: Any) -> str:
 
 
 def extract_allergens(ingredients: Any = "", existing: Any = None) -> list[str]:
-    """Parse 'CONTAINS: MILK, SOY, WHEAT' from ingredients and merge with existing allergens."""
+    """Parse `CONTAINS: ...` allergen clauses from ingredients and merge with existing allergens.
+
+    Args:
+        ingredients: Full ingredient statement string to scan for FDA/label allergen clauses.
+        existing: Optional pre-existing allergen list/tags (e.g. Open Food Facts `allergens_tags`).
+
+    Returns:
+        Deduplicated list of canonical allergen names, excluding advisory `"May contain ..."`
+        disclaimers and FDA non-allergen boilerplate (such as `"contains less than 2%"`).
+    """
     out: list[str] = []
     seen: set[str] = set()
 
     def _add(val: str) -> None:
+        """Append a whitespace-normalized allergen once (case-insensitive deduplication).
+
+        Args:
+            val: Candidate allergen label to record.
+
+        Returns:
+            None.
+        """
         v = re.sub(r"\s+", " ", str(val or "").strip())
         if not v:
             return
@@ -422,6 +529,7 @@ def extract_allergens(ingredients: Any = "", existing: Any = None) -> list[str]:
             seen.add(k)
             out.append(v)
 
+    # Normalize existing allergen tags, preserving unrecognized short custom entries
     for raw_item in parse_string_list_input(existing):
         canon = normalize_allergen_token(raw_item)
         if canon:
@@ -431,6 +539,7 @@ def extract_allergens(ingredients: Any = "", existing: Any = None) -> list[str]:
             if cleaned and len(cleaned) <= 32:
                 _add(cleaned.title() if cleaned.islower() or cleaned.isupper() else cleaned)
 
+    # Scan ingredient statement for explicit "Contains:" / "Allergens:" declarations
     ing_text = str(ingredients or "").strip()
     if ing_text:
         ing_len = len(ing_text)
@@ -447,6 +556,7 @@ def extract_allergens(ingredients: Any = "", existing: Any = None) -> list[str]:
                 pos += 1
                 while pos < ing_len and ing_text[pos].isspace():
                     pos += 1
+            # Advance to the end of the current sentence/clause
             end_pos = pos
             while end_pos < ing_len and ing_text[end_pos] not in ".;\n":
                 end_pos += 1
@@ -468,7 +578,14 @@ def extract_allergens(ingredients: Any = "", existing: Any = None) -> list[str]:
 
 
 def upc_canonical_key(raw_upc: Any) -> str:
-    """Return canonical leading-zero-stripped barcode key for cross-store UPC/EAN/GTIN matching."""
+    """Return canonical leading-zero-stripped barcode key for cross-store UPC/EAN/GTIN matching.
+
+    Args:
+        raw_upc: Raw barcode value (8–14 digits with optional formatting characters).
+
+    Returns:
+        Digit-only string stripped of leading zeros (at least 6 digits), or `""` if invalid.
+    """
     digits = re.sub(r"\D+", "", str(raw_upc or ""))
     if not (8 <= len(digits) <= 14):
         return ""
@@ -479,7 +596,15 @@ def upc_canonical_key(raw_upc: Any) -> str:
 
 
 def extract_pure_upc(raw_name: str) -> str:
-    """Return 8-14 digit barcode if raw_name (after optional leading qty prefix) is a pure UPC/EAN."""
+    """Return an 8–14 digit barcode if `raw_name` (after optional leading qty prefix) is a pure UPC/EAN.
+
+    Args:
+        raw_name: Raw item entry text (e.g. `"012345678905"`, `"2x 012345678905"`,
+            `"2 012345678905"`, or `"0 12345 67890 5"`).
+
+    Returns:
+        Digit-only 8–14 character barcode string, or `""` if `raw_name` is a normal item name.
+    """
     s = re.sub(r"\s+", " ", str(raw_name or "").strip())
     if not s:
         return ""
@@ -517,13 +642,29 @@ def extract_pure_upc(raw_name: str) -> str:
 
 
 def upc_variants(upc: str) -> list[str]:
-    """Build deduplicated candidate barcode variants in priority order."""
+    """Build deduplicated candidate barcode variants in priority order for upstream lookups.
+
+    Args:
+        upc: Raw 8–14 digit barcode string (non-digits stripped automatically).
+
+    Returns:
+        Ordered list of candidate UPC-A / EAN-13 / GTIN-14 / zero-stripped variants
+        (including GS1 mod-10 check-digit completion for 11-digit scans), or `[]` if invalid.
+    """
     digits = re.sub(r"\D+", "", str(upc or ""))
     if not (8 <= len(digits) <= 14):
         return []
     out: list[str] = []
 
     def _add(code: str) -> None:
+        """Append a non-empty barcode variant while preserving priority order.
+
+        Args:
+            code: Candidate digit string to append if not already present.
+
+        Returns:
+            None.
+        """
         if code and code not in out:
             out.append(code)
 
@@ -544,17 +685,20 @@ def upc_variants(upc: str) -> list[str]:
         if len(stripped) >= 6:
             _add(stripped)
     elif n == 12:
+        # Try EAN-13 zero-padded and leading-zero-stripped forms
         _add("0" + digits)
         stripped = digits.lstrip("0")
         if len(stripped) >= 6:
             _add(stripped)
     elif n == 13:
+        # Strip leading zero to obtain UPC-A plus canonical stripped key
         if digits.startswith("0"):
             _add(digits[1:])
         stripped = digits.lstrip("0")
         if len(stripped) >= 6:
             _add(stripped)
     elif n == 14:
+        # Unwrap GTIN-14 padding down to EAN-13 / UPC-A
         if digits.startswith("0"):
             _add(digits[1:])
         if digits.startswith("00"):
@@ -566,7 +710,15 @@ def upc_variants(upc: str) -> list[str]:
 
 
 def match_merchant_store_id(merchant: Any, domain: Any = "") -> str:
-    """Map an external retailer merchant/domain string to one of our configured store IDs."""
+    """Map an external retailer merchant name or domain string to a configured store ID.
+
+    Args:
+        merchant: Retailer display name from an offer payload (e.g. `"Walmart"`).
+        domain: Optional offer domain string (e.g. `"walmart.com"`).
+
+    Returns:
+        Configured store slug from `MERCHANT_STORE_PATTERNS`, or `""` if unrecognized.
+    """
     text = f" {str(merchant or '').lower()} {str(domain or '').lower()} "
     for store_id, tokens in MERCHANT_STORE_PATTERNS:
         if any(tok in text for tok in tokens):
@@ -575,7 +727,15 @@ def match_merchant_store_id(merchant: Any, domain: Any = "") -> str:
 
 
 def save_image_bytes_sync(path: str, img_bytes: bytes) -> bool:
-    """Persist downloaded shopping asset bytes to disk synchronously (for executor use)."""
+    """Persist downloaded shopping asset bytes to disk synchronously (for executor use).
+
+    Args:
+        path: Target filesystem path for the image asset (parent directories auto-created).
+        img_bytes: Raw image bytes to write.
+
+    Returns:
+        `True` if written successfully, or `False` on any filesystem error.
+    """
     try:
         parent = os.path.dirname(path)
         if parent:
@@ -589,7 +749,16 @@ def save_image_bytes_sync(path: str, img_bytes: bytes) -> bool:
 
 
 def parse_off_product(prod: dict[str, Any]) -> dict[str, Any]:
-    """Extract normalized product metadata, ingredients, allergens, claims, and department from OFF."""
+    """Extract normalized product metadata, ingredients, allergens, claims, and department from Open Food Facts.
+
+    Args:
+        prod: Raw Open Food Facts product dict from barcode or search API responses.
+
+    Returns:
+        Normalized product dict with keys `name`, `brand`, `qty`, `upc`, `department`,
+        `department_path`, `ingredients`, `allergens`, `nutrient_claims`,
+        `nutriscore_grade`, `image_remote`, and `image_url` (empty until cached locally).
+    """
     name = str(prod.get("product_name_en") or prod.get("product_name") or "").strip()
     brand = str(prod.get("brands") or "").split(",")[0].strip()
     qty = str(prod.get("quantity") or "").strip()
@@ -598,6 +767,7 @@ def parse_off_product(prod: dict[str, Any]) -> dict[str, Any]:
         upc = ""
     ingredients = str(prod.get("ingredients_text_en") or prod.get("ingredients_text") or "").strip()
 
+    # Combine structured OFF allergen tags with ingredient-statement allergen extraction
     raw_allergen_tags: list[str] = []
     if isinstance(prod.get("allergens_tags"), list):
         raw_allergen_tags.extend(str(t) for t in prod["allergens_tags"] if t)
@@ -605,6 +775,7 @@ def parse_off_product(prod: dict[str, Any]) -> dict[str, Any]:
         raw_allergen_tags.extend(parse_string_list_input(prod.get("allergens_from_ingredients")))
     allergens = extract_allergens(ingredients, existing=raw_allergen_tags)
 
+    # Map OFF `labels_tags` through OFF_LABEL_MAP and regex fallback before merging with text claims
     mapped_labels: list[str] = []
     if isinstance(prod.get("labels_tags"), list):
         for tag in prod["labels_tags"]:
@@ -624,6 +795,7 @@ def parse_off_product(prod: dict[str, Any]) -> dict[str, Any]:
         existing=mapped_labels,
     )
 
+    # Build department breadcrumb from structured OFF hierarchy, else comma-separated categories
     dept_segments: list[str] = []
     if isinstance(prod.get("categories_hierarchy"), list) and prod["categories_hierarchy"]:
         for seg in prod["categories_hierarchy"]:
@@ -669,12 +841,20 @@ _parse_off_product = parse_off_product
 
 
 def pick_best_off_search_product(products: Any) -> dict[str, Any] | None:
-    """Select the richest Open Food Facts search candidate (preferring ingredients, labels, categories)."""
+    """Select the richest Open Food Facts search candidate (preferring ingredients, labels, categories).
+
+    Args:
+        products: Raw `products` list from an Open Food Facts search response.
+
+    Returns:
+        Highest-completeness product dict, or `None` if `products` has no valid dict entries.
+    """
     if not isinstance(products, list) or not products:
         return None
     valid_prods = [p for p in products if isinstance(p, dict)]
     if not valid_prods:
         return None
+    # Prefer candidates containing ingredients first, then label tags, then category hierarchy
     valid_prods.sort(
         key=lambda p: (
             bool(p.get("ingredients_text_en") or p.get("ingredients_text")),
@@ -690,7 +870,16 @@ def best_offer_price(
     store_prices: dict[str, dict[str, Any]],
     stores: list[str],
 ) -> tuple[float | None, str]:
-    """Return the lowest positive price and source tag across preferred stores (or all offers)."""
+    """Return the lowest positive price and source tag across preferred stores (or all offers).
+
+    Args:
+        store_prices: Mapping of store ID to offer dicts (`{"price": float, "source": str}`).
+        stores: Ordered list of preferred store IDs to check before falling back to all offers.
+
+    Returns:
+        Two-tuple `(best_price, best_source)` where `best_price` is the lowest positive
+        float (or `None`) and `best_source` is `"exact"` or `"est"`.
+    """
     if not store_prices:
         return None, "est"
     preferred = [store_prices[s] for s in stores if s in store_prices and parse_float(store_prices[s].get("price"))]
@@ -711,7 +900,17 @@ _best_offer_price = best_offer_price
 
 
 def parse_upcitemdb_item(item0: dict[str, Any], fallback_code: str = "") -> dict[str, Any] | None:
-    """Normalize a single UPCitemdb item payload (including offers, prices, URLs, and claims)."""
+    """Normalize a single UPCitemdb item payload (including offers, prices, URLs, and claims).
+
+    Args:
+        item0: First matching item dict from a UPCitemdb API response.
+        fallback_code: Queried barcode string used when `item0` omits `upc`/`ean`.
+
+    Returns:
+        Normalized item dict (`name`, `brand`, `stores`, `price`, `price_source`,
+        `store_prices`, `store_urls`, `image_remote`, `upc`, `us_item_id`, `department`,
+        `department_path`, `nutrient_claims`), or `None` if `title` is missing.
+    """
     title = str(item0.get("title") or "").strip()
     if not title:
         return None
@@ -719,6 +918,7 @@ def parse_upcitemdb_item(item0: dict[str, Any], fallback_code: str = "") -> dict
     raw_cat = str(item0.get("category") or "").strip()
     department, department_path = normalize_department(raw_cat)
 
+    # Pick the first valid product image URL from the UPCitemdb images list
     img_remote = ""
     raw_images = item0.get("images")
     if isinstance(raw_images, list):
@@ -728,6 +928,7 @@ def parse_upcitemdb_item(item0: dict[str, Any], fallback_code: str = "") -> dict
                 img_remote = cleaned_img
                 break
 
+    # Extract lowest offer price, product URL, and Walmart usItemId across known merchants
     store_prices: dict[str, dict[str, Any]] = {}
     store_urls: dict[str, str] = {}
     stores: list[str] = []
@@ -756,6 +957,7 @@ def parse_upcitemdb_item(item0: dict[str, Any], fallback_code: str = "") -> dict
             if offer_link and sid not in store_urls:
                 store_urls[sid] = offer_link
 
+    # Fall back to UPCitemdb's lowest_recorded_price when no matched store offer had a price
     lowest_price = parse_float(item0.get("lowest_recorded_price"))
     if lowest_price is not None and lowest_price <= 0:
         lowest_price = None
@@ -789,7 +991,14 @@ def parse_upcitemdb_item(item0: dict[str, Any], fallback_code: str = "") -> dict
 # ---------------------------------------------------------------------------
 
 def normalize_mealie_host(raw_host: Any) -> str:
-    """Ensure a Mealie host string has a scheme and no trailing slash."""
+    """Ensure a Mealie host string has an HTTP(S) scheme and no trailing slash.
+
+    Args:
+        raw_host: Raw host or URL value (e.g. `"mealie.local:9925"` or `"http://host/"`).
+
+    Returns:
+        Normalized base URL string, or `""` when `raw_host` is blank.
+    """
     h = str(raw_host or "").strip().rstrip("/")
     if not h:
         return ""
@@ -799,9 +1008,18 @@ def normalize_mealie_host(raw_host: Any) -> str:
 
 
 def extract_mealie_error(status: int, body_text: str) -> str:
-    """Format an HTTP error message from a Mealie API response body."""
+    """Format a concise HTTP error message from a Mealie API error response body.
+
+    Args:
+        status: HTTP status code returned by Mealie.
+        body_text: Raw response body text (plain text or FastAPI/Mealie JSON error object).
+
+    Returns:
+        Formatted error string (`"Mealie HTTP <status>: <detail>"`, detail capped to 220 chars).
+    """
     txt = str(body_text or "").strip()
     if txt:
+        # Unwrap common FastAPI/Mealie JSON error shapes (`detail` str/dict/list, `message`, `error`)
         try:
             parsed = json.loads(txt)
             if isinstance(parsed, dict):
@@ -824,7 +1042,16 @@ def extract_mealie_error(status: int, body_text: str) -> str:
 
 
 def mealie_image_url(recipe_id: Any, image_field: Any) -> str:
-    """Build Home Hub proxy URL for a Mealie recipe thumbnail when an image is present."""
+    """Build a Home Hub proxy URL for a Mealie recipe thumbnail when an image is present.
+
+    Args:
+        recipe_id: Mealie recipe UUID string.
+        image_field: Raw `image` field from the Mealie recipe object.
+
+    Returns:
+        Relative `/api/home_hub/status?action=shopping_hub&cmd=mealie_image&recipe_id=...`
+        URL, or `""` if the recipe has no image.
+    """
     rid = str(recipe_id or "").strip()
     if not rid:
         return ""
@@ -835,7 +1062,14 @@ def mealie_image_url(recipe_id: Any, image_field: Any) -> str:
 
 
 def mealie_names_list(raw: Any) -> list[str]:
-    """Extract deduplicated tag/category names from a Mealie list field."""
+    """Extract deduplicated tag/category names from a Mealie list field.
+
+    Args:
+        raw: List of Mealie tag/category dicts (`{"name", "slug"}`) or plain strings.
+
+    Returns:
+        Order-preserving deduplicated list of non-empty names.
+    """
     if not isinstance(raw, list):
         return []
     out: list[str] = []
@@ -850,7 +1084,14 @@ def mealie_names_list(raw: Any) -> list[str]:
 
 
 def extract_mealie_total(payload: Any) -> int:
-    """Extract total count from a paginated Mealie API response."""
+    """Extract the total record count from a paginated or flat Mealie API response.
+
+    Args:
+        payload: Parsed Mealie API JSON response (`{"total": int, "items": list}` or `list`).
+
+    Returns:
+        Non-negative integer count of total matching records (or `0` if unrecognized).
+    """
     if isinstance(payload, dict):
         t = payload.get("total")
         if isinstance(t, int):
@@ -864,7 +1105,14 @@ def extract_mealie_total(payload: Any) -> int:
 
 
 def extract_mealie_items(payload: Any) -> list[dict[str, Any]]:
-    """Extract dict item records from a Mealie API list or paginated envelope."""
+    """Extract dict item records from a Mealie API list or paginated envelope.
+
+    Args:
+        payload: Parsed Mealie API JSON response (`{"items": [...]}` or `[...]`).
+
+    Returns:
+        List containing only `dict` elements from the payload, or `[]`.
+    """
     if isinstance(payload, dict) and isinstance(payload.get("items"), list):
         return [x for x in payload["items"] if isinstance(x, dict)]
     if isinstance(payload, list):
@@ -873,7 +1121,14 @@ def extract_mealie_items(payload: Any) -> list[dict[str, Any]]:
 
 
 def extract_mealie_slug(payload: Any) -> str:
-    """Extract a recipe slug from a Mealie create/import API response."""
+    """Extract a recipe slug from a Mealie create/import API response.
+
+    Args:
+        payload: Parsed response from Mealie (either a quoted slug string or a recipe dict).
+
+    Returns:
+        Stripped recipe slug string, or `""` if missing.
+    """
     if isinstance(payload, str):
         return payload.strip().strip('"')
     if isinstance(payload, dict):
@@ -882,7 +1137,14 @@ def extract_mealie_slug(payload: Any) -> str:
 
 
 def parse_iso_date_str(val: Any) -> date | None:
-    """Parse a leading YYYY-MM-DD prefix into a date object, or None if invalid."""
+    """Parse a leading `YYYY-MM-DD` prefix into a `datetime.date` object, or `None` if invalid.
+
+    Args:
+        val: ISO date/datetime string or arbitrary value.
+
+    Returns:
+        Parsed `date` object, or `None` if blank or malformed.
+    """
     s = str(val or "").strip()[:10]
     if not s:
         return None
@@ -893,9 +1155,19 @@ def parse_iso_date_str(val: Any) -> date | None:
 
 
 def normalize_recipe_summary(r: dict[str, Any]) -> dict[str, Any]:
-    """Normalize a Mealie recipe summary object for Shopping Hub UI consumption."""
+    """Normalize a Mealie recipe summary object for Shopping Hub UI consumption.
+
+    Args:
+        r: Raw Mealie recipe summary dict.
+
+    Returns:
+        Normalized recipe dict with keys `id`, `slug`, `name`, `description`, `rating`,
+        `totalTime`, `prepTime`, `cookTime`, `recipeServings`, `tags`, `categories`,
+        and `image_url`.
+    """
     rid = str(r.get("id") or "").strip()
     slug = str(r.get("slug") or "").strip()
+    # Prefer numeric recipeServings, falling back to the first number found in recipeYield text
     servings = r.get("recipeServings")
     if isinstance(servings, (int, float)) and servings > 0:
         servings_out: int | float | None = (
@@ -912,7 +1184,17 @@ def normalize_recipe_summary(r: dict[str, Any]) -> dict[str, Any]:
                     servings_out = int(v) if v.is_integer() else round(v, 1)
             except ValueError:
                 pass
+
     def _fmt_time(str_val: Any, secs_val: Any) -> str:
+        """Format a Mealie duration preferring positive seconds over raw display text.
+
+        Args:
+            str_val: Fallback pre-formatted duration string (e.g. `"30 min"`).
+            secs_val: Optional duration in seconds (booleans ignored).
+
+        Returns:
+            Human-readable duration string (`"45 min"`, `"1h 30m"`, `"2h"`, or fallback text).
+        """
         if secs_val is not None and not isinstance(secs_val, bool):
             try:
                 secs = float(secs_val)
@@ -946,7 +1228,15 @@ def normalize_recipe_summary(r: dict[str, Any]) -> dict[str, Any]:
 
 
 def format_mealie_recipe_ingredients(ingredients: Any) -> list[dict[str, Any]]:
-    """Convert raw ingredient strings/dicts into Mealie v3 recipeIngredient payloads."""
+    """Convert raw ingredient strings/dicts into Mealie v3 `recipeIngredient` payloads.
+
+    Args:
+        ingredients: List of ingredient strings/dicts (`{"qty", "name"|"display"|"note"}`),
+            JSON array string, or newline-delimited text.
+
+    Returns:
+        List of Mealie v3 ingredient payload dicts with fresh UUID `referenceId` values.
+    """
     ing_raw = ingredients
     if isinstance(ing_raw, str):
         s_ing = ing_raw.strip()
@@ -967,6 +1257,7 @@ def format_mealie_recipe_ingredients(ingredients: Any) -> list[dict[str, Any]]:
             iname = str(item.get("name") or item.get("display") or item.get("note") or "").strip()
             if not iname:
                 continue
+            # Avoid duplicating qty prefix if the display name already starts with it
             if iqty and not iname.lower().startswith(iqty.lower()):
                 line = f"{iqty} {iname}".strip()
             else:
@@ -989,7 +1280,15 @@ def format_mealie_recipe_ingredients(ingredients: Any) -> list[dict[str, Any]]:
 
 
 def format_mealie_recipe_instructions(instructions: Any) -> list[dict[str, Any]]:
-    """Convert raw instruction strings/dicts into Mealie v3 recipeInstructions payloads."""
+    """Convert raw instruction strings/dicts into Mealie v3 `recipeInstructions` payloads.
+
+    Args:
+        instructions: List of step strings/dicts (`{"text"}`), JSON array string, or
+            newline-delimited text.
+
+    Returns:
+        List of Mealie v3 instruction step dicts with fresh UUID `id` values.
+    """
     inst_raw = instructions
     if isinstance(inst_raw, str):
         s_inst = inst_raw.strip()
@@ -1022,12 +1321,25 @@ def group_mealplan_days(
     end_d: date,
     today: date,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Normalize raw Mealie mealplan entries and group them into ordered daily buckets."""
+    """Normalize raw Mealie mealplan entries and group them into ordered daily buckets.
+
+    Args:
+        raw_entries: Raw Mealie mealplan entry dicts.
+        start_d: Inclusive start date of the returned calendar window.
+        end_d: Inclusive end date of the returned calendar window.
+        today: Current local date used to flag `is_today` on each day bucket.
+
+    Returns:
+        Two-tuple `(days, total_entries)` where `days` is an inclusive date-ordered list
+        of day buckets (`date`, `weekday`, `label`, `is_today`, `entries` sorted by
+        `MEALIE_SLOT_ORDER`) and `total_entries` is the count of entries within `[start_d, end_d]`.
+    """
     by_date: dict[str, list[dict[str, Any]]] = {}
     for e in raw_entries:
         e_date = str(e.get("date") or "").strip()[:10]
         if not e_date:
             continue
+        # Extract lightweight recipe summary if the mealplan entry links to a Mealie recipe
         rec_raw = e.get("recipe")
         rec_obj: dict[str, Any] | None = None
         if isinstance(rec_raw, dict) and (rec_raw.get("id") or rec_raw.get("slug")):
@@ -1052,6 +1364,7 @@ def group_mealplan_days(
         }
         by_date.setdefault(e_date, []).append(norm_entry)
 
+    # Emit one day bucket per calendar day in [start_d, end_d], even for empty days
     days: list[dict[str, Any]] = []
     total_entries = 0
     cur = start_d
@@ -1078,7 +1391,14 @@ def group_mealplan_days(
 # ---------------------------------------------------------------------------
 
 def strip_json_fences(text: str) -> str:
-    """Strip surrounding Markdown code fences (```json ... ```) from model text."""
+    """Strip surrounding Markdown code fences (`` ```json ... ``` ``) from model text.
+
+    Args:
+        text: Raw response string returned by a language model.
+
+    Returns:
+        Trimmed string with any leading/trailing triple-backtick fence removed.
+    """
     s = str(text or "").strip()
     if s.startswith("```"):
         s = re.sub(r"^```[a-zA-Z0-9_-]*\s*", "", s)
@@ -1088,7 +1408,15 @@ def strip_json_fences(text: str) -> str:
 
 
 def extract_gemini_json(text: str) -> Any:
-    """Extract and parse a JSON object or array from Gemini response text."""
+    """Extract and parse a JSON object or array from Gemini response text.
+
+    Args:
+        text: Raw model output, optionally wrapped in Markdown fences or surrounding prose.
+
+    Returns:
+        Parsed JSON value (`dict`, `list`, etc.). Raises `ValueError` on empty text or
+        `json.JSONDecodeError` if no valid JSON container can be recovered.
+    """
     cleaned = strip_json_fences(text)
     if not cleaned:
         raise ValueError("Gemini returned empty text")
@@ -1121,7 +1449,18 @@ def build_gemini_content_parts(
     mime_type: str = "image/jpeg",
     extra_parts: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Build Gemini API ``contents[0].parts`` list from text, optional base64 image, and extra parts."""
+    """Build Gemini API `contents[0].parts` list from text, optional base64 image, and extra parts.
+
+    Args:
+        prompt: Text prompt string (omitted if empty).
+        image_b64: Optional raw base64 image or `data:image/...;base64,...` data URI.
+        mime_type: Fallback MIME type when `image_b64` has no data URI header
+            (`"image/jpg"` is normalized to `"image/jpeg"`).
+        extra_parts: Optional additional pre-formatted Gemini part dicts to append.
+
+    Returns:
+        Ordered list of Gemini `Part` dicts (`{"text": ...}`, `{"inline_data": ...}`, etc.).
+    """
     parts: list[dict[str, Any]] = []
     if prompt:
         parts.append({"text": str(prompt)})
@@ -1157,9 +1496,16 @@ _build_content_parts = build_gemini_content_parts
 def _catalog_row_price(row: dict[str, Any], store: str = "") -> float | None:
     """Resolve effective numeric unit price for sorting/filtering a catalog entry.
 
-    Precedence: active store filter price -> item's base price -> lowest positive offer across stores.
+    Args:
+        row: Catalog history item dict containing optional `store_prices` and `price`.
+        store: Optional active store filter slug (ignored when empty, `"all"`, or `"any"`).
+
+    Returns:
+        Positive float rounded to 2 decimal places following precedence: active store
+        price -> item's base price -> lowest positive offer across all stores, or `None`.
     """
     sp = row.get("store_prices")
+    # 1. Prefer exact offer for the actively filtered store
     if store and store not in ("all", "any") and isinstance(sp, dict):
         entry = sp.get(store)
         raw = entry.get("price") if isinstance(entry, dict) else entry
@@ -1169,12 +1515,14 @@ def _catalog_row_price(row: dict[str, Any], store: str = "") -> float | None:
                 return round(p, 2)
         except (TypeError, ValueError):
             pass
+    # 2. Fall back to the item's top-level base price
     try:
         base = float(row.get("price"))
         if base > 0:
             return round(base, 2)
     except (TypeError, ValueError):
         pass
+    # 3. Finally scan all store offers for the lowest positive price
     if isinstance(sp, dict):
         best: float | None = None
         for val in sp.values():
@@ -1202,7 +1550,24 @@ def filter_and_sort_catalog(
     sort: str = "popular",
     store_names: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], int]:
-    """Build, filter, and sort the full uncapped product catalog from history storage."""
+    """Build, filter, and sort the full uncapped product catalog from history storage.
+
+    Args:
+        history_map: Mapping of normalized item keys to catalog/history item dicts.
+        q: Optional whitespace-tokenized search query matched across name, brand, UPC,
+            Walmart ID, aisle, department, claims, stores, ingredients, and allergens.
+        aisle: Optional aisle slug filter (`""` or `"all"` disables filtering).
+        store: Optional store slug filter (`"any"` matches unassigned items with no stores).
+        claim: Optional exact case-insensitive dietary claim filter.
+        staples_only: When `True`, keep only rows marked `is_staple`.
+        priced_only: When `True`, keep only rows with a positive effective price.
+        sort: Ordering mode (`"popular"`, `"recent"`, `"name"`, `"price_asc"`, `"price_desc"`).
+        store_names: Optional store ID -> display label map included in search haystacks.
+
+    Returns:
+        Two-tuple `(filtered_rows, total_count)` where `filtered_rows` are shallow copies
+        with `"key"` injected and `total_count` is the total valid catalog size pre-filter.
+    """
     if not isinstance(history_map, dict):
         return [], 0
 
@@ -1228,6 +1593,7 @@ def filter_and_sort_catalog(
     filtered: list[tuple[int, dict[str, Any]]] = []
     q_full = " ".join(q_tokens)
     for row in all_rows:
+        # Apply structural facet filters (staple, aisle, store, claim, priced)
         if staples_only and not row.get("is_staple"):
             continue
         row_aisle = str(row.get("aisle") or "other").strip().lower() or "other"
@@ -1252,6 +1618,7 @@ def filter_and_sort_catalog(
         if priced_only and (eff_price is None or eff_price <= 0):
             continue
 
+        # Multi-tier full-text search across progressively broader metadata haystacks
         match_tier = 0
         if q_tokens:
             name_low = str(row.get("name") or "").lower()
@@ -1295,6 +1662,7 @@ def filter_and_sort_catalog(
 
         filtered.append((match_tier, row))
 
+    # Apply requested sort ordering (preserving search relevance tier on popular/recent sorts)
     sort_key = str(sort or "popular").strip().lower()
     if sort_key == "recent":
         filtered.sort(
@@ -1347,7 +1715,15 @@ KID_REQUEST_ACTION_DISMISS_PREFIX = "SHOP_DISMISS_KID:"
 
 
 def kid_request_notification_tag(req_id: Any) -> str:
-    """Return a deterministic iOS/Android notification tag for a kid shopping request."""
+    """Return a deterministic iOS/Android notification tag for a kid shopping request.
+
+    Args:
+        req_id: Kid request identifier (non-alphanumeric characters stripped).
+
+    Returns:
+        Tag string `"shopping-kid-req-<clean_id>"` (or `"shopping-kid-req"` if empty),
+        used to update or clear the exact mobile notification when acted upon.
+    """
     clean_id = re.sub(r"[^a-zA-Z0-9_-]+", "", str(req_id or "").strip())
     return f"shopping-kid-req-{clean_id}" if clean_id else "shopping-kid-req"
 
@@ -1357,7 +1733,17 @@ def build_kid_request_notification(
     *,
     pending_count: int = 1,
 ) -> dict[str, Any]:
-    """Build the Home Assistant mobile_app notification payload for a kid shopping request."""
+    """Build the Home Assistant `mobile_app` actionable notification payload for a kid shopping request.
+
+    Args:
+        req: Kid request dict with keys `id`, `name`, optional `qty`, `note`, and `requested_by`.
+        pending_count: Total pending kid requests (appended to message when `> 1`).
+
+    Returns:
+        Notification service payload dict with keys `title`, `message`, and `data`
+        (including deep-link URL, group/tag, push sound, and Approve/Dismiss action buttons
+        when `req["id"]` is present).
+    """
     req_id = str(req.get("id") or "").strip()
     name = re.sub(r"\s+", " ", str(req.get("name") or "").strip()) or "an item"
     qty = str(req.get("qty") or "1").strip()
@@ -1378,6 +1764,7 @@ def build_kid_request_notification(
         "tag": kid_request_notification_tag(req_id),
         "push": {"sound": "default"},
     }
+    # Attach inline Approve / Dismiss mobile notification buttons when request ID is known
     if req_id:
         data["actions"] = [
             {
@@ -1400,7 +1787,15 @@ def build_kid_request_notification(
 
 
 def parse_kid_request_notification_action(raw_action: Any) -> tuple[str, str] | None:
-    """Parse an iOS/Android actionable notification action ID into ('approve_kid'|'dismiss_kid', req_id)."""
+    """Parse an iOS/Android actionable notification action ID into `('approve_kid'|'dismiss_kid', req_id)`.
+
+    Args:
+        raw_action: Action identifier string from a `mobile_app_notification_action` event.
+
+    Returns:
+        Two-tuple `(command, req_id)` when `raw_action` matches one of the kid-request
+        prefixes and carries a non-empty ID, or `None` otherwise.
+    """
     act = str(raw_action or "").strip()
     if not act:
         return None
@@ -1568,7 +1963,14 @@ _PACK_TAIL_RE = re.compile(
 
 
 def _decode_html_entities_basic(text: str) -> str:
-    """Decode the common HTML entities found in scraped retailer product titles."""
+    """Decode the common HTML entities found in scraped retailer product titles.
+
+    Args:
+        text: Raw retailer product title string.
+
+    Returns:
+        String with `&nbsp;`, `&amp;`, `&apos;`, `&#39;`, and `&quot;` decoded.
+    """
     return (
         text.replace("&nbsp;", " ")
         .replace("&amp;", "&")
@@ -1579,7 +1981,17 @@ def _decode_html_entities_basic(text: str) -> str:
 
 
 def format_kid_quick_label(raw_name: Any, brand: Any = "") -> str:
-    """Turn a long store product title into a short, readable kid-friendly chip label."""
+    """Turn a long store product title into a short, readable kid-friendly chip label.
+
+    Args:
+        raw_name: Full catalog product name (potentially containing store prefixes,
+            trademark symbols, pack sizes, and marketing tails).
+        brand: Optional product brand string (reserved for signature compatibility).
+
+    Returns:
+        Clean short label capped to 34 characters (with trailing `…` if truncated),
+        or `""` if `raw_name` is blank.
+    """
     s = _decode_html_entities_basic(str(raw_name or "").strip())
     s = re.sub(r"[®™]", "", s)
     s = re.sub(r"\s+", " ", s).strip()
@@ -1621,7 +2033,16 @@ def format_kid_quick_label(raw_name: Any, brand: Any = "") -> str:
 
 
 def pick_kid_quick_emoji(name: str, category: str) -> str:
-    """Choose a playful emoji matching a kid quick-request item or its category."""
+    """Choose a playful emoji matching a kid quick-request item or its category.
+
+    Args:
+        name: Product name to test against `_KID_EMOJI_RULES`.
+        category: Assigned kid quick-pick category slug (`snacks`, `fruit`, `treats`,
+            `breakfast`, or `drinks`).
+
+    Returns:
+        Single emoji string matching the item name, its category default, or `"✨"`.
+    """
     for emoji, pat in _KID_EMOJI_RULES:
         if pat.search(name):
             return emoji
@@ -1642,7 +2063,18 @@ def classify_kid_quick_item(
     brand: Any = "",
     department: Any = "",
 ) -> str | None:
-    """Return kid quick-pick category ('snacks'|'fruit'|'treats'|'breakfast'|'drinks') or None if excluded."""
+    """Classify a catalog item into a kid quick-pick category, or `None` if excluded.
+
+    Args:
+        name: Product title string.
+        aisle: Normalized aisle slug (rows in `_KID_EXCLUDED_AISLES` are rejected).
+        brand: Optional brand string appended to text matching.
+        department: Optional department string (reserved for caller flexibility).
+
+    Returns:
+        Category slug (`"snacks"`, `"fruit"`, `"treats"`, `"breakfast"`, or `"drinks"`),
+        or `None` for adult/cooking/household/excluded items.
+    """
     clean_name = _decode_html_entities_basic(str(name or "").strip())
     if not clean_name:
         return None
@@ -1651,6 +2083,7 @@ def classify_kid_quick_item(
         return None
 
     full_text = f"{clean_name} {brand or ''}".strip()
+    # Filter out adult drinks, raw cooking ingredients, spicy foods, and non-food items
     if _KID_EXCLUDE_RE.search(full_text):
         return None
 
@@ -1659,6 +2092,7 @@ def classify_kid_quick_item(
         if pat.search(full_text):
             return cat_id
 
+    # Default remaining snacks-aisle items into the snacks bucket
     if aisle_low == "snacks":
         return "snacks"
     return None
@@ -1670,7 +2104,19 @@ def build_kid_quick_picks(
     *,
     max_items: int = 36,
 ) -> list[dict[str, Any]]:
-    """Derive balanced, kid-friendly 1-tap quick-request items from the live shopping catalog."""
+    """Derive balanced, kid-friendly 1-tap quick-request items from the live shopping catalog.
+
+    Args:
+        history_map: Catalog history mapping of item keys to product dicts.
+        kids_requests: Optional historical kid request list used to boost previously
+            requested/approved items.
+        max_items: Maximum number of quick-pick chips to return (default `36`).
+
+    Returns:
+        Popularity-ordered list of kid quick-pick dicts (`key`, `name`, `label`, `brand`,
+        `category`, `aisle`, `emoji`, `image_url`, `count`, `is_staple`) deduplicated by
+        short label and balanced to reserve up to 3 top picks per category.
+    """
     if not isinstance(history_map, dict) or not history_map:
         return []
 
@@ -1684,6 +2130,7 @@ def build_kid_quick_picks(
             if rk:
                 kid_req_boost[rk] = kid_req_boost.get(rk, 0) + 1
 
+    # Classify, format, and score every eligible kid-friendly catalog entry
     candidates: list[tuple[tuple[int, int, int, int, int, str], dict[str, Any]]] = []
     for key, row in history_map.items():
         if not isinstance(row, dict):
@@ -1698,6 +2145,7 @@ def build_kid_quick_picks(
 
         cat = classify_kid_quick_item(raw_name, aisle, brand=brand, department=dept)
         boost = kid_req_boost.get(norm_k, 0)
+        # Allow previously kid-requested food items that missed regex rules to surface under snacks
         if cat is None and boost > 0 and aisle not in _KID_EXCLUDED_AISLES and not _KID_EXCLUDE_RE.search(raw_name):
             cat = "snacks"
         if cat is None:

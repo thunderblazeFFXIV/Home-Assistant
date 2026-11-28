@@ -13,11 +13,19 @@ import re
 from typing import Any
 
 # --- Constants & Validation Patterns ---
+# Allowed lifecycle actions, transport protocols, and 1-click provision strategies.
 VALID_GAME_ACTIONS: tuple[str, ...] = ("start", "stop", "restart", "update", "backup")
 VALID_PROTOCOLS: tuple[str, ...] = ("UDP", "TCP", "TCP/UDP")
 VALID_PROVISION_METHODS: tuple[str, ...] = ("steamcmd_linux", "paper_mc", "factorio_headless", "terraria_dedicated", "docker")
 
-# Strict identifier & safety regexes enforced before forwarding configs to the host agent.
+# Strict identifier & safety regexes enforced before forwarding configs to the host agent:
+#   - _GAME_ID_RE: Lowercase slug (1-48 chars) starting with alnum.
+#   - _SERVICE_RE: Systemd unit filename ending with ".service".
+#   - _USER_RE: POSIX Linux login username (1-32 chars).
+#   - _APP_ID_RE: Numeric SteamCMD App ID (1-12 digits).
+#   - _JOB_ID_RE: Agent background job ID token (3-96 safe chars).
+#   - _SAFE_URL_RE: HTTP(S) URL with no whitespace.
+#   - _DOCKER_IMG_RE: Lowercase OCI image repository with optional ":tag".
 _GAME_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _SERVICE_RE = re.compile(r"^[A-Za-z0-9@_.-]{1,128}\.service$")
 _USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
@@ -56,34 +64,83 @@ __all__ = [
 
 
 def sanitize_game_id(raw: Any) -> str:
-    """Convert a display name or raw ID into a safe lowercase slug."""
+    """Convert a display name or raw ID into a safe lowercase slug.
+
+    Replaces disallowed character runs with ``-``, trims leading/trailing ``-``
+    and ``_``, and caps length at 48 characters.
+
+    Args:
+        raw: Candidate game display name or identifier.
+
+    Returns:
+        Sanitized lowercase slug (possibly ``""`` if no valid characters remain).
+    """
     text = str(raw or "").strip().lower()
     text = re.sub(r"[^a-z0-9_-]+", "-", text).strip("-_")
     return text[:48]
 
 
 def is_valid_game_id(raw: Any) -> bool:
-    """Return True if ``raw`` matches the canonical lowercase game ID slug pattern."""
+    """Return True if ``raw`` matches the canonical lowercase game ID slug pattern.
+
+    Args:
+        raw: Candidate game identifier.
+
+    Returns:
+        True when trimmed lowercase ``raw`` matches ``^[a-z0-9][a-z0-9_-]{0,47}$``.
+    """
     return bool(_GAME_ID_RE.match(str(raw or "").strip().lower()))
 
 
 def is_valid_game_action(raw: Any) -> bool:
-    """Return True if ``raw`` is an allowed lifecycle action (start/stop/restart/update/backup)."""
+    """Return True if ``raw`` is an allowed lifecycle action.
+
+    Args:
+        raw: Candidate action name (case-insensitive).
+
+    Returns:
+        True when ``raw`` is one of ``VALID_GAME_ACTIONS``
+        (``start``, ``stop``, ``restart``, ``update``, ``backup``).
+    """
     return str(raw or "").strip().lower() in VALID_GAME_ACTIONS
 
 
 def is_valid_job_id(raw: Any) -> bool:
-    """Return True if ``raw`` matches the agent's safe background job identifier format."""
+    """Return True if ``raw`` matches the agent's safe background job identifier format.
+
+    Args:
+        raw: Candidate job ID string.
+
+    Returns:
+        True when trimmed ``raw`` matches ``^[A-Za-z0-9._:-]{3,96}$``.
+    """
     return bool(_JOB_ID_RE.match(str(raw or "").strip()))
 
 
 def is_valid_world_id(raw: Any) -> bool:
-    """Return True if ``raw`` is a safe lowercase world preset identifier."""
+    """Return True if ``raw`` is a safe lowercase world preset identifier.
+
+    Args:
+        raw: Candidate world identifier.
+
+    Returns:
+        True when trimmed lowercase ``raw`` matches ``_GAME_ID_RE``.
+    """
     return bool(_GAME_ID_RE.match(str(raw or "").strip().lower()))
 
 
 def sanitize_agent_url(raw: Any) -> tuple[bool, str, str]:
-    """Validate and normalize a local LAN game-server agent URL."""
+    """Validate and normalize a local LAN game-server agent URL.
+
+    Strips whitespace and trailing slashes, then enforces ``http://`` or
+    ``https://`` with no embedded whitespace.
+
+    Args:
+        raw: Candidate agent base URL.
+
+    Returns:
+        3-tuple ``(ok, normalized_url, error_message)``.
+    """
     url = str(raw or "").strip().rstrip("/")
     if not url:
         return False, "", "Agent URL is required"
@@ -93,7 +150,15 @@ def sanitize_agent_url(raw: Any) -> tuple[bool, str, str]:
 
 
 def _is_clean_abs_path(val: str) -> bool:
-    """Return True for empty optional paths or absolute POSIX paths without NUL or '..' traversal."""
+    """Return True for empty optional paths or absolute POSIX paths without NUL or ``..`` traversal.
+
+    Args:
+        val: Candidate filesystem path string.
+
+    Returns:
+        True if empty, or starts with ``/``, contains no NUL byte, and has no
+        ``".."`` path component.
+    """
     if not val:
         return True
     if not val.startswith("/") or "\x00" in val:
@@ -106,10 +171,24 @@ def _is_clean_abs_path(val: str) -> bool:
 
 
 def validate_game_payload(raw: Any) -> tuple[bool, dict[str, Any] | None, str]:
-    """Validate and normalize a create/update game server payload."""
+    """Validate and normalize a create/update game server payload.
+
+    Derives ``id`` from ``name`` when omitted, auto-appends ``.service`` to
+    systemd unit names, verifies POSIX paths, Linux user, Steam App ID, TCP/UDP
+    port bounds (``0..65535``), and clamps backup freshness hours to ``[0.5, 168.0]``.
+
+    Args:
+        raw: Candidate JSON object describing a managed game server.
+
+    Returns:
+        3-tuple ``(ok, cleaned_dict, error_message)``. When ``ok`` is True,
+        ``cleaned_dict`` contains the normalized agent configuration keys and
+        ``error_message`` is ``""``.
+    """
     if not isinstance(raw, dict):
         return False, None, "Game configuration must be a JSON object"
 
+    # Fall back to slugified display name when caller omits an explicit ID.
     raw_id = str(raw.get("id") or "").strip().lower()
     name = str(raw.get("name") or "").strip()[:80]
     gid = raw_id or sanitize_game_id(name)
@@ -119,6 +198,7 @@ def validate_game_payload(raw: Any) -> tuple[bool, dict[str, Any] | None, str]:
         name = gid
 
     icon = str(raw.get("icon") or "🎮").strip()[:8] or "🎮"
+    # Normalize short unit names (e.g. "valheim") by appending ".service".
     service = str(raw.get("service") or "").strip()
     if service and not service.endswith(".service"):
         service = f"{service}.service"
@@ -203,7 +283,18 @@ def validate_game_payload(raw: Any) -> tuple[bool, dict[str, Any] | None, str]:
 
 
 def extract_agent_error(status_code: int, body_text: str) -> str:
-    """Extract a clean human-readable error message from an agent HTTP failure."""
+    """Extract a clean human-readable error message from an agent HTTP failure.
+
+    Attempts to parse ``body_text`` as JSON and read ``error``, ``detail``, or
+    ``message`` before falling back to a truncated plain-text or status-only string.
+
+    Args:
+        status_code: HTTP response status code returned by the host agent.
+        body_text: Raw HTTP response body text.
+
+    Returns:
+        Concise error message string capped to safe UI length.
+    """
     raw = str(body_text or "").strip()
     if raw:
         try:
@@ -219,7 +310,16 @@ def extract_agent_error(status_code: int, body_text: str) -> str:
 
 
 def format_connect_address(host: str, port: int | str | None) -> str:
-    """Format a player-facing ``host:port`` string (or bare host when port <= 0)."""
+    """Format a player-facing ``host:port`` string (or bare host when ``port <= 0``).
+
+    Args:
+        host: Hostname or IP address string of the game server host.
+        port: Optional numeric port (int, numeric string, or None).
+
+    Returns:
+        Formatted ``"<host>:<port>"`` string, bare ``"<host>"`` if port is non-positive
+        or unparseable, or ``""`` if ``host`` is empty.
+    """
     clean_host = str(host or "").strip()
     try:
         p = int(port or 0)
@@ -231,7 +331,15 @@ def format_connect_address(host: str, port: int | str | None) -> str:
 
 
 def _safe_float(val: Any, default: float | None = None) -> float | None:
-    """Convert ``val`` to float, returning ``default`` for empty or unparseable values."""
+    """Convert ``val`` to float, returning ``default`` for empty or unparseable values.
+
+    Args:
+        val: Raw value to parse.
+        default: Fallback returned when ``val`` is None, ``""``, or non-numeric.
+
+    Returns:
+        Parsed float or ``default``.
+    """
     if val is None or val == "":
         return default
     try:
@@ -241,7 +349,15 @@ def _safe_float(val: Any, default: float | None = None) -> float | None:
 
 
 def _safe_int(val: Any, default: int = 0) -> int:
-    """Convert ``val`` to int, returning ``default`` for empty or unparseable values."""
+    """Convert ``val`` to int, returning ``default`` for empty or unparseable values.
+
+    Args:
+        val: Raw value to parse.
+        default: Fallback returned when ``val`` is None, ``""``, or non-integer.
+
+    Returns:
+        Parsed int or ``default``.
+    """
     if val is None or val == "":
         return default
     try:
@@ -254,7 +370,16 @@ def _safe_int(val: Any, default: int = 0) -> int:
 
 
 def normalize_job_item(raw: Any) -> dict[str, Any]:
-    """Normalize an asynchronous agent job record (update/backup/provision) into a stable schema."""
+    """Normalize an asynchronous agent job record (update/backup/provision) into a stable schema.
+
+    Args:
+        raw: Raw job dictionary from the host agent (non-dicts yield ``{}``).
+
+    Returns:
+        Normalized job dict with keys ``job_id``, ``game_id``, ``game_name``,
+        ``action``, ``status``, ``created_at``, ``started_at``, ``completed_at``,
+        ``duration_sec``, ``exit_code``, ``error``, and ``log_tail``.
+    """
     if not isinstance(raw, dict):
         return {}
     return {
@@ -274,7 +399,17 @@ def normalize_job_item(raw: Any) -> dict[str, Any]:
 
 
 def normalize_backup_status(raw: Any) -> dict[str, Any]:
-    """Normalize a game's backup mount, freshness, cron, and recent-archive metadata."""
+    """Normalize a game's backup mount, freshness, cron, and recent-archive metadata.
+
+    Args:
+        raw: Raw ``backup`` status dict from the host agent. Non-dicts return a
+            safe unconfigured default dictionary.
+
+    Returns:
+        Normalized backup dict including mount health (``mount_ok``, ``mount_warning``),
+        freshness (``stale``, ``newest_age_hours``, ``max_age_hours``), cron info,
+        and sanitized ``recent_files`` entries.
+    """
     if not isinstance(raw, dict):
         return {
             "configured": False,
@@ -330,7 +465,17 @@ def normalize_backup_status(raw: Any) -> dict[str, Any]:
 
 
 def normalize_game_item(raw: Any, default_host: str = "") -> dict[str, Any]:
-    """Normalize a single game server entry including systemd unit state, backups, and active job."""
+    """Normalize a single game server entry including systemd unit state, backups, worlds, and active job.
+
+    Args:
+        raw: Raw game dict from the host agent ``/status`` response (non-dicts yield ``{}``).
+        default_host: Hostname or LAN IP used to build ``connect_address``.
+
+    Returns:
+        Normalized game dict with config fields, ``connect_address``, ``can_update``
+        capability flag, nested ``systemd``, ``backup``, ``worlds``, and optional
+        ``active_job``.
+    """
     if not isinstance(raw, dict):
         return {}
     sd_raw = raw.get("systemd") if isinstance(raw.get("systemd"), dict) else {}
@@ -338,9 +483,11 @@ def normalize_game_item(raw: Any, default_host: str = "") -> dict[str, Any]:
     active_job = normalize_job_item(active_job_raw) if isinstance(active_job_raw, dict) and active_job_raw.get("job_id") else None
     port = _safe_int(raw.get("port"), 0)
     gid = str(raw.get("id") or "").strip().lower()
+    # Lobby-joined titles default to hiding the copyable IP:port badge unless overridden.
     default_show_connect = (gid != "dragonwilds") and (port > 0)
     show_connect = bool(raw.get("show_connect")) if "show_connect" in raw else default_show_connect
     backup = normalize_backup_status(raw.get("backup"))
+    # Normalize optional multi-world preset list (e.g. Terraria / Necesse worlds).
     worlds_raw = raw.get("worlds") if isinstance(raw.get("worlds"), dict) else {}
     world_items_in = worlds_raw.get("items") if isinstance(worlds_raw.get("items"), list) else []
     world_items: list[dict[str, str]] = []
@@ -405,7 +552,17 @@ def normalize_game_item(raw: Any, default_host: str = "") -> dict[str, Any]:
 
 
 def normalize_host_metrics(raw: Any) -> dict[str, Any]:
-    """Normalize host CPU load, memory, disk mounts, and agent capabilities."""
+    """Normalize host CPU load, memory, disk mounts, and agent capabilities.
+
+    Args:
+        raw: Raw ``host`` telemetry dict from the game-server agent. Non-dicts
+            return a zeroed default metrics dictionary.
+
+    Returns:
+        Normalized host dict with ``hostname``, ``uptime_sec``, ``cpu_count``,
+        ``load_1m``/``load_5m``/``load_15m``, ``mem_total_mb``/``mem_used_mb``/``mem_pct``,
+        sanitized ``disks`` list, and ``capabilities`` dict (when ``raw`` is a dict).
+    """
     if not isinstance(raw, dict):
         return {
             "hostname": "",
@@ -460,7 +617,17 @@ def detect_port_conflict(
     *,
     exclude_id: str = "",
 ) -> dict[str, Any] | None:
-    """Return the first existing game already using ``port`` (excluding ``exclude_id``)."""
+    """Return the first existing game already using ``port`` (excluding ``exclude_id``).
+
+    Args:
+        port: Candidate TCP/UDP port number (non-positive values never conflict).
+        existing_games: List of existing game dicts to scan.
+        exclude_id: Optional game ID to ignore (used when editing an existing game).
+
+    Returns:
+        Conflict descriptor ``{"id": str, "name": str, "port": int}`` if another
+        game claims ``port``, or ``None`` if free.
+    """
     p = _safe_int(port, 0)
     if p <= 0:
         return None
@@ -482,7 +649,17 @@ def find_next_free_port(
     *,
     exclude_id: str = "",
 ) -> int:
-    """Return ``preferred_port`` if unused, otherwise the next available port upward."""
+    """Return ``preferred_port`` if unused, otherwise the next available port upward.
+
+    Args:
+        preferred_port: Starting port number (non-positive values return ``0``).
+        existing_games: List of existing game dicts whose ports are reserved.
+        exclude_id: Optional game ID whose own port should not be treated as occupied.
+
+    Returns:
+        First free port integer ``>= preferred_port`` (capped at ``65535``), or ``0``
+        when ``preferred_port <= 0``.
+    """
     p = _safe_int(preferred_port, 0)
     if p <= 0:
         return 0
@@ -497,6 +674,7 @@ def find_next_free_port(
         gp = _safe_int(g.get("port"), 0)
         if gp > 0:
             used.add(gp)
+    # Increment linearly until an unused port is found or 65535 is reached.
     candidate = p
     while candidate in used and candidate < 65535:
         candidate += 1
@@ -504,7 +682,23 @@ def find_next_free_port(
 
 
 def validate_provision_payload(raw: Any) -> tuple[bool, dict[str, Any] | None, str]:
-    """Validate a 1-click game server auto-provisioning payload."""
+    """Validate a 1-click game server auto-provisioning payload.
+
+    Validates the nested (or flat) game definition via :func:`validate_game_payload`,
+    blocks accidental overwrite of the protected primary ``dragonwilds.service``,
+    verifies provision strategy/Docker image/single-line ``exec_start``/safe
+    ``save_subdir``, and strips shell metacharacters from free-text parameters.
+
+    Args:
+        raw: Candidate provisioning request dict from the Game Servers Hub UI.
+
+    Returns:
+        3-tuple ``(ok, cleaned_payload, error_message)``. When ``ok`` is True,
+        ``cleaned_payload`` contains ``game``, ``method``, ``exec_start``,
+        ``save_subdir``, ``docker_image``, ``server_name``, ``world_name``,
+        ``password``, ``max_players`` (1–100), ``ram_gb`` (1–12),
+        ``setup_backup_cron``, ``auto_start``, and ``boot_autostart``.
+    """
     if not isinstance(raw, dict):
         return False, None, "Provision payload must be an object"
     game_raw = raw.get("game") if isinstance(raw.get("game"), dict) else raw
@@ -518,6 +712,7 @@ def validate_provision_payload(raw: Any) -> tuple[bool, dict[str, Any] | None, s
     if not clean_g["install_dir"]:
         clean_g["install_dir"] = f"/opt/{clean_g['id']}"
 
+    # Infer steamcmd_linux when method is omitted and a Steam App ID is present.
     method = str(raw.get("method") or "").strip().lower()
     if not method:
         if clean_g["steam_app_id"]:
@@ -534,6 +729,7 @@ def validate_provision_payload(raw: Any) -> tuple[bool, dict[str, Any] | None, s
         if not docker_image or not _DOCKER_IMG_RE.match(docker_image):
             return False, None, "Valid Docker image name is required for docker provisioning"
 
+    # Reject multi-line or NUL-injected ExecStart directives to protect generated unit files.
     exec_start = str(raw.get("exec_start") or "").strip()[:512]
     if "\n" in exec_start or "\r" in exec_start or "\x00" in exec_start:
         return False, None, "exec_start must be a single line"
@@ -542,8 +738,17 @@ def validate_provision_payload(raw: Any) -> tuple[bool, dict[str, Any] | None, s
     if ".." in save_subdir.split("/") or "\x00" in save_subdir:
         return False, None, "save_subdir contains invalid path segments"
 
-    # Strip shell metacharacters from free-text values interpolated into systemd ExecStart lines.
     def _clean_text(val: Any, default: str, max_len: int = 64) -> str:
+        """Strip shell metacharacters and control chars from a free-text ExecStart field.
+
+        Args:
+            val: Raw input string or value.
+            default: Fallback string used when sanitized output is empty.
+            max_len: Maximum returned character length.
+
+        Returns:
+            Sanitized single-line string safe for systemd ``ExecStart`` interpolation.
+        """
         s = re.sub(r'[\r\n\x00"`$<>|;&]', "", str(val or "")).strip()
         return (s or default)[:max_len]
 
@@ -571,7 +776,20 @@ def validate_provision_payload(raw: Any) -> tuple[bool, dict[str, Any] | None, s
 
 
 def validate_create_world_payload(raw: Any) -> tuple[bool, dict[str, Any] | None, str]:
-    """Validate a new custom seeded world payload for Terraria or Necesse."""
+    """Validate a new custom seeded world payload for multi-world games (e.g. Terraria or Necesse).
+
+    Sanitizes ``world_name`` to safe filesystem slug chars, strips shell metacharacters
+    from ``world_seed``, and clamps ``world_size`` (``1..3``) and ``world_difficulty``
+    (``0..3``).
+
+    Args:
+        raw: Candidate world creation JSON dict.
+
+    Returns:
+        3-tuple ``(ok, cleaned_payload, error_message)`` with keys ``game_id``,
+        ``world_name``, ``world_seed``, ``world_size``, ``world_difficulty``,
+        and ``activate``.
+    """
     if not isinstance(raw, dict):
         return False, None, "World payload must be an object"
     gid = str(raw.get("game_id") or raw.get("id") or "").strip().lower()
@@ -580,6 +798,7 @@ def validate_create_world_payload(raw: Any) -> tuple[bool, dict[str, Any] | None
     world_name = re.sub(r"[^A-Za-z0-9_-]+", "_", str(raw.get("world_name") or "").strip()).strip("_")[:40]
     if not world_name:
         return False, None, "World name is required (letters, numbers, -, _)"
+    # Strip shell metacharacters so custom seeds cannot inject commands in wrapper scripts.
     world_seed = re.sub(r'[\r\n\x00"`$<>|;&]', "", str(raw.get("world_seed") or "")).strip()[:64]
     world_size = max(1, min(3, _safe_int(raw.get("world_size"), 2)))
     world_difficulty = max(0, min(3, _safe_int(raw.get("world_difficulty"), 0)))
@@ -597,7 +816,18 @@ def validate_create_world_payload(raw: Any) -> tuple[bool, dict[str, Any] | None
 
 
 def summarize_fleet_kpis(games: list[dict[str, Any]], jobs: list[dict[str, Any]]) -> dict[str, Any]:
-    """Compute top-bar KPI counts and warning messages for the Game Servers Hub."""
+    """Compute top-bar KPI counts and warning messages for the Game Servers Hub.
+
+    Args:
+        games: List of normalized game dicts from :func:`normalize_game_item`.
+        jobs: List of normalized job dicts from :func:`normalize_job_item`.
+
+    Returns:
+        Summary dictionary with keys ``total_games``, ``running_games``,
+        ``stopped_games``, ``stale_backups``, ``mount_warnings`` (deduplicated list),
+        ``warning_count``, ``active_jobs`` (``queued`` or ``running``), and
+        ``games_mem_mb`` (summed RSS across running game units).
+    """
     total_games = len(games)
     running_games = sum(1 for g in games if (g.get("systemd") or {}).get("running"))
     stopped_games = total_games - running_games
@@ -606,6 +836,7 @@ def summarize_fleet_kpis(games: list[dict[str, Any]], jobs: list[dict[str, Any]]
         for g in games
         if (g.get("backup") or {}).get("configured") and (g.get("backup") or {}).get("stale")
     )
+    # Deduplicate mount warnings so multiple games sharing one unmounted backup volume show once.
     mount_warnings: list[str] = []
     for g in games:
         bk = g.get("backup") or {}
@@ -635,7 +866,19 @@ def summarize_fleet_kpis(games: list[dict[str, Any]], jobs: list[dict[str, Any]]
 
 
 def normalize_games_status(raw: Any, default_host: str = "") -> dict[str, Any]:
-    """Normalize a full /status response from the game-server agent."""
+    """Normalize a full ``/status`` response from the game-server agent.
+
+    Drops malformed game records missing an ``id`` and job records missing a
+    ``job_id``, then computes aggregate fleet KPIs.
+
+    Args:
+        raw: Decoded JSON payload from the host agent ``/status`` endpoint.
+        default_host: Hostname or LAN IP used to build each game's ``connect_address``.
+
+    Returns:
+        Normalized status envelope with keys ``host``, ``games``, ``jobs``,
+        ``kpis``, and ``timestamp``.
+    """
     data = raw if isinstance(raw, dict) else {}
     host = normalize_host_metrics(data.get("host"))
     raw_games = data.get("games") if isinstance(data.get("games"), list) else []

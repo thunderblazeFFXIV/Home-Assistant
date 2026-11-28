@@ -52,12 +52,32 @@ _poll_asus_appget = asus.poll_asus_appget
 
 
 def _is_active_owner(user: Any) -> bool:
-    """Return True if a Home Assistant User object is an active owner."""
+    """Return whether a Home Assistant User object is an active owner account.
+
+    Args:
+        user: Home Assistant ``User`` object (or mock) from ``hass.auth.async_get_users()``.
+
+    Returns:
+        ``True`` if both ``is_owner`` and ``is_active`` evaluate truthy, else ``False``.
+    """
     return bool(getattr(user, "is_owner", False)) and bool(getattr(user, "is_active", False))
 
 
 def _ensure_network_watchdog(hass: HomeAssistant) -> None:
-    """Start (or replace on reload) a 60s background watchdog that sends iOS push alerts on sustained outages."""
+    """Start (or replace on hot-reload) the 60s background infrastructure outage watchdog.
+
+    Monitors the AiMesh node, Netgear switch, and configured Pi-hole hosts via TCP
+    probes with a 2-minute outage debounce before sending push alerts (plus recovery
+    notifications once reachable again), and alerts when dual Pi-hole gravity counts
+    diverge for more than 15 minutes. Uses ``WATCHDOG_VER`` under ``hass.data[DOMAIN]``
+    to replace stale tasks cleanly on ``?reload=1``.
+
+    Args:
+        hass: Active Home Assistant core instance.
+
+    Returns:
+        ``None``.
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
     # Bump WATCHDOG_VER when changing loop logic so ?reload=1 replaces the running task cleanly
     WATCHDOG_VER = 1
@@ -68,19 +88,36 @@ def _ensure_network_watchdog(hass: HomeAssistant) -> None:
         old_task.cancel()
 
     async def _watchdog_loop() -> None:
+        """Continuously probe critical LAN hosts and dual Pi-hole gravity parity.
+
+        Waits 25 seconds after startup before the first check, then runs every 60
+        seconds. Persists per-host outage/debounce state in
+        ``hass.data[DOMAIN]["network_watchdog_state"]`` so ``handle_network_hub``
+        can surface active outages in the UI.
+
+        Returns:
+            ``None`` (runs indefinitely until cancelled).
+        """
         state_track: dict[str, dict[str, Any]] = domain_data.setdefault("network_watchdog_state", {})
+        # Allow HA networking and integrations to settle before the first probe cycle
         await asyncio.sleep(25.0)
         while True:
             try:
                 cfg_path = hub_storage_path(hass, "network_hub_config.json")
 
                 def _read_cfg() -> dict[str, Any]:
+                    """Synchronously read ``network_hub_config.json`` inside the executor pool.
+
+                    Returns:
+                        Parsed configuration dictionary, or ``{}`` if missing or invalid.
+                    """
                     d = load_storage_json_sync(cfg_path, dict)
                     return d if isinstance(d, dict) else {}
 
                 cfg = await hass.async_add_executor_job(_read_cfg)
                 alerts_on = bool(cfg.get("alerts_enabled", True))
                 if alerts_on:
+                    # Build TCP probe targets: AiMesh node, Netgear switch, and all configured Pi-holes
                     piholes = cfg.get("piholes") or [
                         {"id": "pihole1", "name": "pihole1", "url": env_config.PIHOLE_PRIMARY_URL},
                         {"id": "pihole2", "name": "pihole2", "url": env_config.PIHOLE_SECONDARY_URL},
@@ -123,6 +160,7 @@ def _ensure_network_watchdog(hass: HomeAssistant) -> None:
                                 except Exception:
                                     pass
                         else:
+                            # Send a recovery push only if an outage alert had already fired for this host
                             if st.get("alerted"):
                                 try:
                                     from .shared import _normalize_notify_services
@@ -186,12 +224,40 @@ async def _handle_guest_wifi_request(
     cmd: str,
     query: Any,
 ) -> dict[str, Any]:
-    """Zero-drop Temporary Guest Wi-Fi controller with local offline QR SVG."""
+    """Execute zero-drop Temporary Guest Wi-Fi operations with offline QR generation.
+
+    Controls the Guest BSS across both ASUS router nodes via SSH without restarting
+    primary radios. Supports ``start`` / ``extend`` (with ``minutes``/``duration_min``
+    or ``"midnight"`` rolling over to 4 hours if enabled within 5 minutes of midnight),
+    ``stop``, and ``status`` (which self-heals expired timers or re-enforces BSS down
+    if a router reboot re-enabled the guest interface). Side effects: persists state
+    in ``.storage/home_hub.guest_wifi_state.json``, schedules/cancels
+    ``guest_wifi_timer_task``, and updates ``binary_sensor.guest_wifi_active``.
+
+    Args:
+        hass: Active Home Assistant core instance.
+        cmd: Operation name (``"start"``, ``"extend"``, ``"stop"``, or ``"status"``).
+        query: Mapping or request query params carrying optional ``minutes`` or
+            ``duration_min``.
+
+    Returns:
+        Status dictionary with keys ``ok``, ``active``, ``desired_enabled``, ``ssid``,
+        ``hidden``, ``password`` (empty when inactive), ``qr_data_uri`` (empty when
+        inactive), ``guest_clients``, ``started_at``, ``expires_at``,
+        ``remaining_sec``, ``duration_min``, and ``nodes`` (``basement``/``office``),
+        or ``{"ok": False, "error": ...}`` when ASUS SSH is unconfigured.
+    """
     state_path = hub_storage_path(hass, "guest_wifi_state.json")
     domain_data = hass.data.setdefault(DOMAIN, {})
     target_ssid = env_config.GUEST_WIFI_SSID or asus.GUEST_WIFI_SSID or "GuestWiFi"
 
     def _load_gw_state() -> dict[str, Any]:
+        """Synchronously load persisted Guest Wi-Fi timer state merged with defaults.
+
+        Returns:
+            Dictionary containing ``enabled``, ``started_at``, ``expires_at``,
+            ``duration_min``, and ``ssid``.
+        """
         default_st = {
             "enabled": False,
             "started_at": None,
@@ -205,6 +271,14 @@ async def _handle_guest_wifi_request(
         return default_st
 
     def _save_gw_state(st_obj: dict[str, Any]) -> None:
+        """Atomically persist Guest Wi-Fi state to ``.storage/home_hub.guest_wifi_state.json``.
+
+        Args:
+            st_obj: Guest Wi-Fi state dictionary to write.
+
+        Returns:
+            ``None``.
+        """
         save_storage_json_sync(state_path, st_obj)
 
     ssh_cfg = asus.get_asus_ssh_config(hass)
@@ -212,6 +286,15 @@ async def _handle_guest_wifi_request(
         return {"ok": False, "error": "ASUS router integration (asuswrt) is not configured"}
 
     def _schedule_auto_off(expires_ts: float | None) -> None:
+        """Cancel any existing auto-off task and schedule a new one for ``expires_ts``.
+
+        Args:
+            expires_ts: Unix timestamp when Guest Wi-Fi should automatically turn off,
+                or ``None`` to only cancel the existing timer.
+
+        Returns:
+            ``None``.
+        """
         old_t = domain_data.get("guest_wifi_timer_task")
         if old_t is not None and not old_t.done():
             old_t.cancel()
@@ -219,6 +302,11 @@ async def _handle_guest_wifi_request(
             return
 
         async def _wait_and_stop() -> None:
+            """Sleep until ``expires_ts`` and invoke the ``stop`` command to tear down Guest BSS.
+
+            Returns:
+                ``None``.
+            """
             try:
                 delay = max(1.0, float(expires_ts) - time.time())
                 await asyncio.sleep(delay)
@@ -250,6 +338,7 @@ async def _handle_guest_wifi_request(
                 exp_ts = now_ts + (4 * 3600)
             dur_min = max(1, round((exp_ts - now_ts) / 60.0))
         else:
+            # Clamp manual durations to [0, 1440] minutes (0 = indefinite, no auto-off timer)
             try:
                 dur_min = max(0, min(1440, int(float(raw_min))))
             except ValueError:
@@ -259,6 +348,7 @@ async def _handle_guest_wifi_request(
             else:
                 exp_ts = (now_ts + (dur_min * 60.0)) if dur_min > 0 else None
 
+        # Bring Guest BSS interfaces up on both router nodes and arm auto-off timer
         ssh_res = await asus.ssh_guest_wifi_op(ssh_cfg, "up", target_ssid=target_ssid)
         gw_st.update({
             "enabled": True,
@@ -297,6 +387,7 @@ async def _handle_guest_wifi_request(
                 # Router rebooted and brought APG1 back up while Guest should be OFF -> enforce bss down
                 ssh_res = await asus.ssh_guest_wifi_op(ssh_cfg, "down", target_ssid=target_ssid)
 
+    # Aggregate live interface state, connected guest count, credentials, and QR code across both nodes
     b_node = ssh_res["basement"]
     o_node = ssh_res["office"]
     all_ifaces = (b_node.get("interfaces") or []) + (o_node.get("interfaces") or [])
@@ -310,6 +401,7 @@ async def _handle_guest_wifi_request(
     exp_val = gw_st.get("expires_at")
     rem_sec = max(0, int(float(exp_val) - time.time())) if (is_active and exp_val) else None
 
+    # Mirror live Guest Wi-Fi state into a Home Assistant binary_sensor for dashboards and automations
     try:
         hass.states.async_set(
             "binary_sensor.guest_wifi_active",
@@ -353,10 +445,30 @@ async def _handle_guest_wifi_request(
 
 
 def _ensure_guest_wifi_watchdog(hass: HomeAssistant) -> None:
-    """Register home_hub.guest_wifi service and restore any active Guest Wi-Fi expiry timer on startup."""
+    """Register ``home_hub.guest_wifi`` service and run a one-shot boot reconciliation sync.
+
+    Always re-registers the ``home_hub.guest_wifi`` service handler on hot-reload,
+    while guarding the delayed boot-time reconciliation task with
+    ``guest_wifi_boot_synced`` in ``hass.data[DOMAIN]``.
+
+    Args:
+        hass: Active Home Assistant core instance.
+
+    Returns:
+        ``None``.
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
 
     async def _handle_guest_wifi_svc(call: Any) -> None:
+        """Handle ``home_hub.guest_wifi`` HA service calls by delegating to the controller.
+
+        Args:
+            call: Home Assistant ``ServiceCall`` with optional ``cmd``/``command``
+                (default ``"status"``) and ``duration_min`` (default ``120``).
+
+        Returns:
+            ``None``.
+        """
         g_cmd = str(call.data.get("cmd") or call.data.get("command") or "status").strip().lower()
         g_dur = call.data.get("duration_min", 120)
         await _handle_guest_wifi_request(hass, g_cmd, {"duration_min": str(g_dur)})
@@ -368,6 +480,11 @@ def _ensure_guest_wifi_watchdog(hass: HomeAssistant) -> None:
     domain_data["guest_wifi_boot_synced"] = True
 
     async def _boot_sync() -> None:
+        """Reconcile router Guest BSS state against persisted state 8s after startup.
+
+        Returns:
+            ``None``.
+        """
         try:
             await asyncio.sleep(8.0)
             await _handle_guest_wifi_request(hass, "status", {})
@@ -381,14 +498,32 @@ def _ensure_guest_wifi_watchdog(hass: HomeAssistant) -> None:
 
 
 async def handle_guest_wifi(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Handle HTTP requests for temporary Guest Wi-Fi start, extend, stop, and status."""
+    """Handle HTTP requests for temporary Guest Wi-Fi start, extend, stop, and status.
+
+    Args:
+        hass: Active Home Assistant core instance.
+        request: Incoming aiohttp GET request with ``cmd`` and optional ``minutes`` /
+            ``duration_min`` query parameters.
+
+    Returns:
+        JSON ``web.Response`` containing the dict returned by ``_handle_guest_wifi_request``.
+    """
     cmd = request.query.get("cmd", "status").strip().lower()
     res = await _handle_guest_wifi_request(hass, cmd, request.query)
     return web.json_response(res)
 
 
 async def handle_asus_radio_info(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Handle HTTP requests for ASUS router radio diagnostics and optional BSS-down probes."""
+    """Handle HTTP requests for ASUS router radio diagnostics and optional BSS-down probes.
+
+    Args:
+        hass: Active Home Assistant core instance.
+        request: Incoming aiohttp GET request with ``cmd`` (default ``"radios"``) and
+            optional ``down=1`` flag.
+
+    Returns:
+        JSON ``web.Response`` from ``asus.query_asus_radio_diagnostics``.
+    """
     sub_cmd = request.query.get("cmd", "radios").strip().lower()
     do_down = request.query.get("down", "0").strip() == "1"
     res = await asus.query_asus_radio_diagnostics(hass, sub_cmd=sub_cmd, do_down=do_down)
@@ -396,12 +531,36 @@ async def handle_asus_radio_info(hass: HomeAssistant, request: web.Request) -> w
 
 
 async def handle_network_hub(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Handle Network Hub API commands (save_auth, domain, alerts, sync_lan, forget_client, blocking, status)."""
+    """Handle Network Hub API commands and parallel multi-source telemetry fan-out.
+
+    Supports ``save_auth`` (base64 ``X-Network-Config`` header, writing secrets solely
+    to ``/config/secrets.yaml``), ``domain`` (dual Pi-hole allow/deny with optional
+    auto-expiry TTL timer), ``alerts`` (toggle or send test push), ``sync_lan``
+    (reload ``asuswrt`` entries and drop LAN caches), ``forget_client`` (hide offline
+    MAC/IP and prune ``asuswrt`` tracker/device), ``blocking`` (enable/pause Pi-hole
+    blocking), and default ``status`` (parallel fan-out across dual Pi-hole v6,
+    infra TCP probes, Netgear SNMP, Proxmox VE, Tailscale telemetry, ASUS ``appGet.cgi``
+    / ``asuswrt`` client tables, and HA registries).
+
+    Args:
+        hass: Active Home Assistant core instance.
+        request: Incoming aiohttp GET request with ``cmd`` and command-specific query
+            parameters or headers.
+
+    Returns:
+        JSON ``web.Response`` for the requested Network Hub command.
+    """
     cmd = request.query.get("cmd", "status").strip().lower()
     cfg_path = hub_storage_path(hass, "network_hub_config.json")
     sec_path = hass.config.path("secrets.yaml")
 
     def _default_net_cfg() -> dict[str, Any]:
+        """Build the default non-secret Network Hub configuration from ``env_config``.
+
+        Returns:
+            Dictionary with keys ``piholes``, ``infra``, ``switch_snmp``, ``proxmox``,
+            ``tailscale``, ``alerts_enabled``, and ``hidden_offline``.
+        """
         return {
             "piholes": [
                 {"id": "pihole1", "name": "pihole1", "url": env_config.PIHOLE_PRIMARY_URL, "password": ""},
@@ -421,6 +580,15 @@ async def handle_network_hub(hass: HomeAssistant, request: web.Request) -> web.R
         }
 
     def _load_net_cfg() -> dict[str, Any]:
+        """Load persisted Network Hub config and hydrate secrets from ``/config/secrets.yaml``.
+
+        Merges saved ``network_hub_config.json`` fields over ``_default_net_cfg()``
+        and overlays Pi-hole passwords, Netgear SNMP community string, and Proxmox
+        API token credentials strictly from ``secrets.yaml``.
+
+        Returns:
+            Hydrated configuration dictionary ready for connector polling.
+        """
         base = _default_net_cfg()
         loaded = load_storage_json_sync(cfg_path, dict)
         if isinstance(loaded, dict):
@@ -464,6 +632,18 @@ async def handle_network_hub(hass: HomeAssistant, request: web.Request) -> web.R
         return base
 
     def _save_net_cfg(data: dict[str, Any], secret_updates: dict[str, str | None] | None = None) -> None:
+        """Persist secret updates to ``secrets.yaml`` and sanitized config to domain storage.
+
+        Strips all password, SNMP community, and API token fields before writing
+        ``.storage/home_hub.network_hub_config.json`` atomically with ``0o600`` mode.
+
+        Args:
+            data: Full Network Hub configuration dictionary.
+            secret_updates: Optional mapping of ``secrets.yaml`` keys to upsert.
+
+        Returns:
+            ``None``.
+        """
         # Persist secrets exclusively to /config/secrets.yaml
         if secret_updates:
             secrets_config.upsert_secrets_sync(
@@ -594,6 +774,7 @@ async def handle_network_hub(hass: HomeAssistant, request: web.Request) -> web.R
 
         await hass.async_add_executor_job(_save_net_cfg, net_cfg, sec_updates)
 
+        # Immediately probe saved Pi-hole, Proxmox, and Tailscale endpoints to validate credentials
         session = async_get_clientsession(hass)
         test_results = await asyncio.gather(
             *[pihole.poll_pihole(session, ph, sessions_cache) for ph in net_cfg["piholes"]]
@@ -623,6 +804,7 @@ async def handle_network_hub(hass: HomeAssistant, request: web.Request) -> web.R
         return web.json_response(res)
 
     if cmd == "alerts":
+        # Send a live test notification when ?test=1 is passed; otherwise toggle persisted alerts_enabled flag
         if request.query.get("test") == "1":
             try:
                 from .shared import _normalize_notify_services
@@ -650,6 +832,7 @@ async def handle_network_hub(hass: HomeAssistant, request: web.Request) -> web.R
         return web.json_response({"ok": True, "alerts_enabled": bool(net_cfg.get("alerts_enabled", True))})
 
     if cmd == "sync_lan":
+        # Reload all asuswrt config entries and flush LAN/Pi-hole caches to force a clean client refresh
         reloaded_ids: list[str] = []
         for ce in hass.config_entries.async_entries("asuswrt"):
             try:
@@ -701,6 +884,7 @@ async def handle_network_hub(hass: HomeAssistant, request: web.Request) -> web.R
         return web.json_response({"ok": True, "mac": f_mac, "ip": f_ip, "removed_entities": removed_eids})
 
     if cmd == "blocking":
+        # Fan out Pi-hole v6 blocking toggle (or timed pause) to one or both Pi-hole instances
         target = request.query.get("target", "both").strip().lower()
         enable_blk = request.query.get("blocking", "1").strip().lower() in ("1", "true", "yes", "on")
         timer_raw = request.query.get("timer", "").strip()
@@ -798,6 +982,15 @@ async def handle_network_hub(hass: HomeAssistant, request: web.Request) -> web.R
         mac_re = re.compile(r"^[0-9a-f]{2}([:-][0-9a-f]{2}){5}$", re.I)
 
         def _lookup_vendor(mac_val: str = "", ip_val: str = "") -> str:
+            """Resolve a device's hardware vendor from MAC/IP tables or OUI prefix lookup.
+
+            Args:
+                mac_val: Device MAC address string (case-insensitive).
+                ip_val: Device IPv4/IPv6 address string.
+
+            Returns:
+                Resolved manufacturer/vendor string, or ``""`` if unknown.
+            """
             mv = str(mac_val or "").lower().strip()
             iv = str(ip_val or "").strip()
             if mv and mv in mac_to_vendor:
@@ -807,10 +1000,24 @@ async def handle_network_hub(hass: HomeAssistant, request: web.Request) -> web.R
             return network_helpers.lookup_oui_vendor(mv)
 
         def _record_last_seen(mac_val: str, ip_val: str, ts_val: Any) -> None:
+            """Record the latest valid Unix timestamp observed for a MAC and/or IP.
+
+            Ignores unparseable values and timestamps at or before ``1600000000``
+            (pre-2020 sentinel/zero epochs) and keeps only the maximum timestamp seen.
+
+            Args:
+                mac_val: Device MAC address string.
+                ip_val: Device IP address string.
+                ts_val: Candidate Unix epoch timestamp (int, float, or numeric string).
+
+            Returns:
+                ``None``.
+            """
             try:
                 t_int = int(ts_val)
             except Exception:
                 return
+            # Reject zero/pre-2020 sentinel epochs from uninitialized device records
             if t_int <= 1600000000:
                 return
             mv = str(mac_val or "").lower().strip()
@@ -821,6 +1028,17 @@ async def handle_network_hub(hass: HomeAssistant, request: web.Request) -> web.R
                 ip_to_last_seen[iv] = t_int
 
         def _is_good_name(nm: str | None) -> bool:
+            """Return whether ``nm`` is a meaningful human-readable device name.
+
+            Filters out blank strings, placeholder tokens (``unknown``, ``none``, ``*``),
+            raw MAC addresses, and bare IPv4 literals.
+
+            Args:
+                nm: Candidate display name string or ``None``.
+
+            Returns:
+                ``True`` if ``nm`` is usable as a friendly device label, else ``False``.
+            """
             if not nm:
                 return False
             s = nm.strip()
@@ -1083,6 +1301,18 @@ async def handle_network_hub(hass: HomeAssistant, request: web.Request) -> web.R
                         ip_to_name.setdefault(ia, resolved_nm)
 
         def _format_client_display(raw_name: str, raw_ip: str) -> str:
+            """Format a Pi-hole client label as ``Name (IP)`` with compact IPv6 ellipsis.
+
+            Prefers the resolved friendly name from ``ip_to_name`` over ``raw_name``
+            and shortens long IPv6 addresses (>18 chars) for compact dashboard pills.
+
+            Args:
+                raw_name: Client hostname reported by Pi-hole.
+                raw_ip: Client IPv4 or IPv6 address string.
+
+            Returns:
+                Formatted display string (e.g. ``"Apple TV (10.0.0.5)"`` or raw IP).
+            """
             ip_s = str(raw_ip or "").strip()
             nm_s = str(raw_name or "").strip()
             best = ip_to_name.get(ip_s) or (nm_s if _is_good_name(nm_s) else "")
@@ -1113,6 +1343,7 @@ async def handle_network_hub(hass: HomeAssistant, request: web.Request) -> web.R
             "latency_ms": pr.get("latency_ms"),
         })
 
+    # Aggregate combined query/block totals, 10-min 24h history buckets, gravity parity, and recent blocked feed
     total_q = 0
     total_b = 0
     max_clients = 0
@@ -1151,6 +1382,7 @@ async def handle_network_hub(hass: HomeAssistant, request: web.Request) -> web.R
             merged_blocked.append(row)
         ph_r.pop("recent_blocked", None)
 
+    # Save gravity counts for the background watchdog's 15-minute drift detector
     domain_data["last_gravity_counts"] = gravity_counts
     history_24h = [hist_buckets[k] for k in sorted(hist_buckets.keys())][-144:]
     merged_blocked.sort(key=lambda r: float(r.get("ts") or 0), reverse=True)
@@ -1336,6 +1568,17 @@ async def handle_network_hub(hass: HomeAssistant, request: web.Request) -> web.R
 
     # Sort online clients alphabetically first, then offline clients by most-recently-seen descending
     def _lan_sort_key(x: dict[str, Any]) -> tuple[Any, ...]:
+        """Compute deterministic sort key placing online clients alphabetically before offline ones.
+
+        Offline clients are ordered by descending ``last_seen`` timestamp, breaking
+        ties by lowercased display name and numeric IPv4 octet tuple.
+
+        Args:
+            x: Normalized LAN client dictionary from ``lan_map``.
+
+        Returns:
+            Sort tuple ``(status_rank, neg_last_seen, name_lower, ipv4_octets)``.
+        """
         ip_s = str(x.get("ip") or "")
         ip_t = tuple(int(p) for p in ip_s.split(".")) if re.match(r"^\d{1,3}(\.\d{1,3}){3}$", ip_s) else (999, 999, 999, 999)
         if x.get("connected"):
@@ -1374,7 +1617,24 @@ async def handle_network_hub(hass: HomeAssistant, request: web.Request) -> web.R
 
 
 async def handle_riddix_matter_hub(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """Provision, authenticate, configure, and pair the Matter Hub add-on via HA Supervisor and Ingress APIs."""
+    """Provision, authenticate, configure, and pair the Matter Hub add-on via HA Supervisor.
+
+    Supports ``cmd`` values: ``status``, ``install``, ``switch_to_stable``, ``set_auth``,
+    ``setup_entities`` (creates ``google_home`` label and floor/fan template switches),
+    ``logs``, ``configure_bridge`` (PUT/POST Matter bridge filter via Ingress session),
+    and ``open_pairing`` (opens commissioning window with add-on restart fallback).
+    Requires ``SUPERVISOR_TOKEN`` in the process environment.
+
+    Args:
+        hass: Active Home Assistant core instance.
+        request: Incoming aiohttp GET request with ``cmd`` and optional ``password``
+            query parameters.
+
+    Returns:
+        JSON ``web.Response`` with keys ``ok``, ``cmd``, ``matches``, ``target_slug``,
+        ``steps``, ``addon_info``, ``api_probe``, and ``logs_tail`` (or error JSON if
+        ``SUPERVISOR_TOKEN`` is absent).
+    """
     cmd = str(request.query.get("cmd") or "status").strip().lower()
     sup_tok = os.environ.get("SUPERVISOR_TOKEN") or ""
     if not sup_tok:
@@ -1383,6 +1643,17 @@ async def handle_riddix_matter_hub(hass: HomeAssistant, request: web.Request) ->
     repo_url = "https://github.com/RiDDiX/home-assistant-addons"
 
     async def _sup_req(method: str, path: str, payload: dict[str, Any] | None = None, timeout_s: float = 60.0) -> tuple[int, Any]:
+        """Issue an authenticated JSON request to the local HA Supervisor API.
+
+        Args:
+            method: HTTP method (e.g. ``"GET"``, ``"POST"``).
+            path: Supervisor endpoint path starting with ``"/"``.
+            payload: Optional JSON request body dictionary.
+            timeout_s: Total request timeout in seconds.
+
+        Returns:
+            Tuple of ``(http_status_code, parsed_json_or_raw_text)``.
+        """
         url = f"http://supervisor{path}"
         async with _pooled_session(hass) as sess:
             async with sess.request(method, url, headers=sup_hdr, json=payload, timeout=aiohttp.ClientTimeout(total=timeout_s)) as r:
@@ -1754,6 +2025,7 @@ async def handle_riddix_matter_hub(hass: HomeAssistant, request: web.Request) ->
                     api_probe["ingress_err"] = str(perr)
 
     if cmd == "open_pairing" and api_probe.get("base_url") and api_probe.get("status") == 200:
+        # Try known Matter Hub commissioning/restart API endpoints in order, falling back to Supervisor add-on restart
         base_u = api_probe["base_url"]
         try:
             existing_b = json.loads(api_probe.get("bridges_raw") or "[]")
@@ -1791,6 +2063,7 @@ async def handle_riddix_matter_hub(hass: HomeAssistant, request: web.Request) ->
                     api_probe["bridges_after"] = await r2.text()
 
     if cmd == "configure_bridge" and api_probe.get("base_url") and api_probe.get("status") == 200:
+        # Upsert the primary Matter bridge filtered strictly to entities carrying the `google_home` label
         base_u = api_probe["base_url"]
         try:
             existing_b = json.loads(api_probe.get("bridges_raw") or "[]")

@@ -19,7 +19,7 @@ from typing import Any
 
 # --- Room Display Metadata & Formatting ---
 
-# Canonical room metadata fallback for both floors (matched by segment ID or name)
+# Lowercase room-name -> emoji icon lookup used by ``icon_for_room_name``.
 ROBOT_ROOM_ICONS: dict[str, str] = {
     "kitchen": "🍳",
     "family room": "🛋️",
@@ -42,6 +42,7 @@ ROBOT_ROOM_ICONS: dict[str, str] = {
     "guest room": "🛌",
 }
 
+# Deterministic accent hex palette cycled across floorplan room overlays.
 ROOM_ACCENT_COLORS: tuple[str, ...] = (
     "#38bdf8",
     "#34d399",
@@ -55,13 +56,26 @@ ROOM_ACCENT_COLORS: tuple[str, ...] = (
 
 
 def icon_for_room_name(name: str) -> str:
-    """Return a clean emoji icon for a Roborock room name."""
+    """Return a clean emoji icon for a Roborock room name.
+
+    Resolution order: exact lowercase match in ``ROBOT_ROOM_ICONS``, bidirectional
+    substring match against catalog keys, generic room keyword heuristics, then
+    fallback ``"🏠"``.
+
+    Args:
+        name: Raw room name string from Roborock map metadata.
+
+    Returns:
+        Single emoji icon string representing the room type.
+    """
     low = str(name or "").strip().lower()
     if low in ROBOT_ROOM_ICONS:
         return ROBOT_ROOM_ICONS[low]
+    # Substring pass catches prefixed/suffixed variants (e.g. "Main Kitchen").
     for key, icon in ROBOT_ROOM_ICONS.items():
         if key in low or low in key:
             return icon
+    # Broad keyword fallbacks for custom user-named rooms.
     if "bath" in low or "toilet" in low:
         return "🚿"
     if "bed" in low:
@@ -83,7 +97,16 @@ def icon_for_room_name(name: str) -> str:
 
 
 def _solve_3x3(mat: list[list[float]], rhs: list[float]) -> list[float] | None:
-    """Solve a 3x3 linear system using partial pivoting Gaussian elimination."""
+    """Solve a 3x3 linear system ``mat * x = rhs`` via partial-pivoting Gauss-Jordan elimination.
+
+    Args:
+        mat: 3x3 coefficient matrix (not mutated).
+        rhs: 3-element right-hand side vector.
+
+    Returns:
+        3-element solution vector ``[x0, x1, x2]``, or ``None`` if the system is
+        singular or ill-conditioned (pivot magnitude ``< 1e-12``).
+    """
     # Build augmented [mat | rhs] matrix and reduce to identity via Gauss-Jordan elimination.
     a = [row[:] + [rhs[i]] for i, row in enumerate(mat)]
     for col in range(3):
@@ -94,8 +117,10 @@ def _solve_3x3(mat: list[list[float]], rhs: list[float]) -> list[float] | None:
         if pivot_row != col:
             a[col], a[pivot_row] = a[pivot_row], a[col]
         piv = a[col][col]
+        # Scale pivot row so the diagonal entry equals 1.
         for j in range(col, 4):
             a[col][j] /= piv
+        # Eliminate the current column from both rows above and below the pivot.
         for r in range(3):
             if r == col:
                 continue
@@ -110,7 +135,19 @@ def _fit_affine_pairs(
     src_pts: list[tuple[float, float]],
     dst_pts: list[tuple[float, float]],
 ) -> tuple[float, float, float, float, float, float] | None:
-    """Least-squares fit of x' = a*x + b*y + c, y' = d*x + e*y + f."""
+    """Fit a 2D affine transform ``x' = a*x + b*y + c``, ``y' = d*x + e*y + f`` via ordinary least squares.
+
+    Solves the 3x3 normal equations ``(A^T A) c = A^T b`` independently for the
+    output X and Y coordinates using :func:`_solve_3x3`.
+
+    Args:
+        src_pts: Source 2D points ``[(x, y), ...]`` (requires at least 3 non-collinear points).
+        dst_pts: Corresponding target 2D points ``[(u, v), ...]``.
+
+    Returns:
+        6-tuple ``(a, b, c, d, e, f)`` mapping source -> target, or ``None`` if fewer
+        than 3 pairs are provided or the points are collinear/degenerate.
+    """
     # An affine transform in 2D has 6 unknowns (3 per output axis), requiring >= 3 point pairs.
     n = min(len(src_pts), len(dst_pts))
     if n < 3:
@@ -150,8 +187,18 @@ def solve_affine_calibration(
 ) -> dict[str, Any] | None:
     """Compute exact bidirectional affine matrices from Roborock calibration points.
 
-    Each calibration point has the form:
-      {"map": {"x": mx, "y": my}, "vacuum": {"x": vx, "y": vy}}
+    Fits both ``img_to_vac`` (map PNG pixels -> vacuum millimeters) and
+    ``vac_to_img`` (vacuum millimeters -> map PNG pixels), plus an average
+    physical scale ``mm_per_px``.
+
+    Args:
+        cal_points: List of calibration point dicts, each shaped as
+            ``{"map": {"x": mx, "y": my}, "vacuum": {"x": vx, "y": vy}}``.
+
+    Returns:
+        Dict with keys ``img_to_vac`` (6 floats), ``vac_to_img`` (6 floats), and
+        ``mm_per_px`` (float), or ``None`` if fewer than 3 valid non-collinear
+        points are supplied.
     """
     if not isinstance(cal_points, list) or len(cal_points) < 3:
         return None
@@ -193,7 +240,16 @@ def apply_affine(
     x: float,
     y: float,
 ) -> tuple[float, float]:
-    """Apply a 6-element affine transform [a, b, c, d, e, f] to (x, y)."""
+    """Apply a 6-element 2D affine transform ``[a, b, c, d, e, f]`` to ``(x, y)``.
+
+    Args:
+        mat: 6-element sequence representing ``[[a, b, c], [d, e, f]]``.
+        x: Input X coordinate.
+        y: Input Y coordinate.
+
+    Returns:
+        Transformed 2-tuple ``(a*x + b*y + c, d*x + e*y + f)``.
+    """
     a, b, c, d, e, f = mat[0], mat[1], mat[2], mat[3], mat[4], mat[5]
     return (a * x + b * y + c, d * x + e * y + f)
 
@@ -206,7 +262,23 @@ def img_rect_to_roborock_zone(
     affine: dict[str, Any],
     passes: int = 1,
 ) -> list[int] | None:
-    """Convert an image-pixel rectangle to Roborock [vx1, vy1, vx2, vy2, passes] mm."""
+    """Convert an image-pixel rectangle to a Roborock ``app_zoned_clean`` zone in vacuum mm.
+
+    Transforms all four corners so maps with arbitrary rotation or Y-axis flip still
+    produce a valid axis-aligned bounding box ``vx1 < vx2``, ``vy1 < vy2``.
+
+    Args:
+        x0: First corner X in map image pixels.
+        y0: First corner Y in map image pixels.
+        x1: Opposite corner X in map image pixels.
+        y1: Opposite corner Y in map image pixels.
+        affine: Calibration dict containing ``img_to_vac`` (6 floats).
+        passes: Desired cleaning passes, clamped to ``[1, 3]``.
+
+    Returns:
+        5-element integer list ``[vx1, vy1, vx2, vy2, passes]`` in vacuum millimeters,
+        or ``None`` if calibration is missing or either box edge is ``< 100`` mm.
+    """
     mat = affine.get("img_to_vac") if isinstance(affine, dict) else None
     if not mat or len(mat) < 6:
         return None
@@ -237,10 +309,23 @@ def roborock_zone_to_img_rect(
     vy2: float,
     affine: dict[str, Any],
 ) -> list[float] | None:
-    """Convert Roborock vacuum mm box to image-pixel [x0, y0, x1, y1]."""
+    """Convert a Roborock vacuum-millimeter zone box back to image-pixel coordinates.
+
+    Args:
+        vx1: First corner X in vacuum mm.
+        vy1: First corner Y in vacuum mm.
+        vx2: Opposite corner X in vacuum mm.
+        vy2: Opposite corner Y in vacuum mm.
+        affine: Calibration dict containing ``vac_to_img`` (6 floats).
+
+    Returns:
+        4-element float list ``[x0, y0, x1, y1]`` rounded to 2 decimal places in
+        map image pixels, or ``None`` if ``vac_to_img`` calibration is unavailable.
+    """
     mat = affine.get("vac_to_img") if isinstance(affine, dict) else None
     if not mat or len(mat) < 6:
         return None
+    # Transform all 4 corners to handle rotated or Y-flipped vacuum-to-image mappings.
     corners = [
         apply_affine(mat, float(vx1), float(vy1)),
         apply_affine(mat, float(vx2), float(vy1)),
@@ -261,10 +346,19 @@ def roborock_zone_to_img_rect(
 
 
 def parse_rr_image_block(raw_bytes: bytes) -> dict[str, Any] | None:
-    """Parse the IMAGE block from a Roborock binary .rr map payload.
+    """Parse the IMAGE block (TLV type ``2``) from a Roborock binary ``.rr`` map payload.
 
-    Returns dict with keys: top, left, width, height, pixels (bytes),
-    or None if the payload cannot be parsed.
+    Transparently handles raw ``"RR"`` payloads as well as gzip (``\\x1f\\x8b``)
+    and zlib-compressed streams. Supports both 24-byte and 28-byte IMAGE block
+    headers (the 28-byte variant prepends a 4-byte extra field before ``top``).
+
+    Args:
+        raw_bytes: Raw or compressed Roborock ``.rr`` map bytes.
+
+    Returns:
+        Dict with keys ``top`` (int), ``left`` (int), ``width`` (int),
+        ``height`` (int), and ``pixels`` (raw ``width * height`` bytes), or
+        ``None`` if decompression or header validation fails.
     """
     if not raw_bytes or len(raw_bytes) < 20:
         return None
@@ -283,6 +377,7 @@ def parse_rr_image_block(raw_bytes: bytes) -> dict[str, Any] | None:
     if len(buf) < 20 or buf[:2] != b"RR":
         return None
 
+    # Bytes 2..3 hold the little-endian file header length preceding the first TLV block.
     header_len = struct.unpack_from("<H", buf, 2)[0]
     offset = header_len
     buf_len = len(buf)
@@ -320,13 +415,23 @@ def _compute_visual_center(
     grid_w: int,
     grid_h: int,
 ) -> tuple[float, float]:
-    """Find the deepest interior cell (pole of inaccessibility) via Manhattan DT.
+    """Find the deepest interior cell (pole of inaccessibility) via two-pass Manhattan DT.
 
-    Guarantees that room labels always land cleanly inside L-shaped / U-shaped rooms.
+    Guarantees that room labels always land cleanly inside concave L-shaped or
+    U-shaped rooms rather than falling outside the polygon like a naive centroid.
+
+    Args:
+        mask: 2D binary grid (``grid_h`` rows of length ``grid_w``, 1=inside, 0=outside).
+        grid_w: Number of columns in ``mask``.
+        grid_h: Number of rows in ``mask``.
+
+    Returns:
+        Sub-cell center coordinates ``(cx, cy)`` in local grid units (``cell + 0.5``),
+        or ``(grid_w / 2.0, grid_h / 2.0)`` when ``mask`` is empty.
     """
     inf = grid_w + grid_h + 1
     dist = [[0 if mask[y][x] == 0 else inf for x in range(grid_w)] for y in range(grid_h)]
-    # Forward pass
+    # Forward pass (top-left -> bottom-right): propagate L1 distances from north/west edges.
     for y in range(grid_h):
         row = dist[y]
         prev_row = dist[y - 1] if y > 0 else None
@@ -334,6 +439,7 @@ def _compute_visual_center(
             if row[x] == 0:
                 continue
             best = row[x]
+            # Grid perimeter cells touch the exterior, so their boundary distance is 1.
             if y == 0 or x == 0 or y == grid_h - 1 or x == grid_w - 1:
                 best = 1
             if prev_row is not None and prev_row[x] + 1 < best:
@@ -341,7 +447,7 @@ def _compute_visual_center(
             if x > 0 and row[x - 1] + 1 < best:
                 best = row[x - 1] + 1
             row[x] = best
-    # Backward pass
+    # Backward pass (bottom-right -> top-left): incorporate south/east edges and track maxima.
     best_d = -1
     best_cells: list[tuple[int, int]] = []
     for y in range(grid_h - 1, -1, -1):
@@ -364,7 +470,7 @@ def _compute_visual_center(
 
     if not best_cells:
         return (grid_w / 2.0, grid_h / 2.0)
-    # Pick the peak cell closest to the average of all peak cells
+    # Tie-break plateau ridges by picking the peak cell closest to the peak centroid.
     avg_x = sum(c[0] for c in best_cells) / len(best_cells)
     avg_y = sum(c[1] for c in best_cells) / len(best_cells)
     chosen = min(best_cells, key=lambda c: (c[0] - avg_x) ** 2 + (c[1] - avg_y) ** 2)
@@ -380,10 +486,23 @@ def _trace_mask_svg_paths(
     cell_w: float,
     cell_h: float,
 ) -> list[str]:
-    """Trace exact orthogonal boundary loops around a binary 2D mask into SVG paths.
+    """Trace exact orthogonal boundary loops around a binary 2D mask into SVG path strings.
 
-    Produces simplified collinear-merged closed SVG path strings (`M...L...Z`)
-    in image pixel coordinates.
+    Collects directed unit edges with the room interior on the right, stitches closed
+    loops (choosing right turns at diagonal saddle vertices to avoid self-crossing),
+    merges collinear consecutive vertices, and projects vertices into image pixel space.
+
+    Args:
+        mask: 2D binary grid (``grid_h`` rows of length ``grid_w``).
+        grid_w: Width of ``mask`` in cells.
+        grid_h: Height of ``mask`` in cells.
+        ox: Image-pixel X origin corresponding to grid column ``0``.
+        oy: Image-pixel Y origin corresponding to grid row ``0``.
+        cell_w: Horizontal pixel size per grid cell.
+        cell_h: Vertical pixel size per grid cell.
+
+    Returns:
+        List of closed SVG path ``d`` strings (``M...L...Z``) in image pixels.
     """
     # Collect directed boundary unit edges with interior on the right
     outgoing: dict[tuple[int, int], list[tuple[int, int]]] = {}
@@ -409,7 +528,7 @@ def _trace_mask_svg_paths(
         return []
 
     paths: list[str] = []
-    # Walk all directed loops
+    # Walk all directed loops until every boundary edge has been consumed.
     while outgoing:
         start = next(iter(outgoing))
         nxt = outgoing[start].pop()
@@ -430,7 +549,7 @@ def _trace_mask_svg_paths(
             else:
                 # Prefer right-turn at figure-8 saddle vertices to keep loops simple
                 dx, dy = curr[0] - prev[0], curr[1] - prev[1]
-                # Right turn vector is (-dy, dx)
+                # Right turn vector in screen coordinates (Y-down) is (-dy, dx).
                 rx, ry = -dy, dx
                 pick_idx = 0
                 for idx, cand in enumerate(cands):
@@ -447,7 +566,7 @@ def _trace_mask_svg_paths(
         if len(loop) < 4:
             continue
 
-        # Merge collinear consecutive points
+        # Merge collinear consecutive points using 2D cross-product != 0 check.
         simplified: list[tuple[int, int]] = []
         m_len = len(loop)
         for i in range(m_len):
@@ -460,7 +579,7 @@ def _trace_mask_svg_paths(
         if len(simplified) < 3:
             continue
 
-        # Ignore tiny 1-cell speckles when larger loops exist (keep all if >= 2 cells area)
+        # Project simplified grid vertices into image-pixel coordinates and emit SVG path.
         parts: list[str] = []
         for idx, (gx, gy) in enumerate(simplified):
             px = round(ox + gx * cell_w, 1)
@@ -473,7 +592,18 @@ def _trace_mask_svg_paths(
 
 
 def format_room_name(name: str) -> str:
-    """Cleanly format Roborock room names (preserving apostrophes like Girl's Room)."""
+    """Cleanly format Roborock room names (preserving apostrophes like Girl's Room).
+
+    Normalizes typographic apostrophes, capitalizes standard words without breaking
+    apostrophe suffixes (unlike ``str.title()``), and preserves words containing
+    intentional internal capitalization (e.g. acronyms or camelCase).
+
+    Args:
+        name: Raw room name string.
+
+    Returns:
+        Formatted room display name, or ``"Room"`` when blank.
+    """
     raw = str(name or "").strip().replace("’", "'")
     if not raw:
         return "Room"
@@ -493,9 +623,23 @@ def _keep_main_components(
     loc_h: int,
     min_ratio: float = 0.08,
 ) -> tuple[list[bytearray], list[bytearray]]:
-    """Remove tiny speckle islands and return (cleaned_mask, largest_component_mask)."""
+    """Remove tiny speckle islands via 4-connected DFS and return cleaned & largest masks.
+
+    Args:
+        mask: Local binary room mask (``loc_h`` x ``loc_w``).
+        loc_w: Mask width in cells.
+        loc_h: Mask height in cells.
+        min_ratio: Minimum component area fraction relative to the largest component
+            to retain in ``cleaned_mask`` (floored at 3 cells).
+
+    Returns:
+        2-tuple ``(cleaned_mask, largest_mask)`` where ``cleaned_mask`` keeps all
+        significant room islands and ``largest_mask`` isolates only the single largest
+        component (used for stable visual-center label placement).
+    """
     visited = [bytearray(loc_w) for _ in range(loc_h)]
     components: list[list[tuple[int, int]]] = []
+    # Iterative 4-connected flood fill to discover every disjoint pixel island.
     for y in range(loc_h):
         for x in range(loc_w):
             if not mask[y][x] or visited[y][x]:
@@ -534,7 +678,20 @@ def deoverlap_room_labels(
     rooms: list[dict[str, Any]],
     min_dist_px: float = 115.0,
 ) -> list[dict[str, Any]]:
-    """Ensure room labels never sit directly on top of one another."""
+    """Iteratively repel nearby room label positions so SVG labels never overlap.
+
+    Runs up to 4 pairwise repulsion passes, pushing any pair closer than
+    ``min_dist_px`` symmetrically apart while clamping each label back inside an
+    inset portion of its own room ``bbox``. Mutates ``label_x``/``label_y`` in place.
+
+    Args:
+        rooms: List of room dicts with numeric ``label_x``, ``label_y``, and optional
+            4-element ``bbox`` ``[x0, y0, x1, y1]``.
+        min_dist_px: Minimum desired Euclidean spacing between label centers in pixels.
+
+    Returns:
+        The same ``rooms`` list with adjusted ``label_x`` and ``label_y`` values.
+    """
     positioned = [
         r for r in rooms
         if isinstance(r.get("label_x"), (int, float)) and isinstance(r.get("label_y"), (int, float))
@@ -548,6 +705,7 @@ def deoverlap_room_labels(
                 dy = float(r2["label_y"]) - float(r1["label_y"])
                 dist = math.hypot(dx, dy)
                 if dist < min_dist_px:
+                    # Break exact-coincident ties along a deterministic diagonal unit vector.
                     if dist < 1e-3:
                         dx, dy, dist = 1.0, 0.5, math.hypot(1.0, 0.5)
                     push = (min_dist_px - dist) / 2.0 + 4.0
@@ -557,6 +715,7 @@ def deoverlap_room_labels(
                         ny = float(room["label_y"]) + sign * uy * push
                         bbox = room.get("bbox")
                         if isinstance(bbox, list) and len(bbox) == 4:
+                            # Keep shifted label inside an inset margin of the room's bbox.
                             pad_x = min(28.0, (bbox[2] - bbox[0]) * 0.25)
                             pad_y = min(24.0, (bbox[3] - bbox[1]) * 0.25)
                             nx = max(bbox[0] + pad_x, min(bbox[2] - pad_x, nx))
@@ -577,7 +736,23 @@ def compute_content_bounds(
     vacuum: dict[str, Any] | None = None,
     pad: float = 52.0,
 ) -> list[float]:
-    """Compute tight auto-crop viewBox [x, y, w, h] around the actual floorplan."""
+    """Compute a tight auto-crop SVG ``viewBox`` ``[x, y, w, h]`` around the floorplan.
+
+    Unions all room bounding boxes with optional charger and vacuum marker positions,
+    expands by ``pad`` pixels, and clamps to ``[0, img_width] x [0, img_height]``.
+
+    Args:
+        rooms: List of room dicts with optional 4-element ``bbox`` lists.
+        img_width: Full map image width in pixels.
+        img_height: Full map image height in pixels.
+        charger: Optional dict ``{"x": float, "y": float}`` for the dock marker.
+        vacuum: Optional dict ``{"x": float, "y": float}`` for the robot marker.
+        pad: Margin in pixels added around the content extents.
+
+    Returns:
+        4-element SVG viewBox list ``[x, y, width, height]`` rounded to 1 decimal
+        place (with minimum width/height of ``100.0`` px).
+    """
     if img_width <= 0 or img_height <= 0:
         return [0.0, 0.0, 1000.0, 1000.0]
     xs: list[float] = []
@@ -608,10 +783,24 @@ def extract_room_shapes_from_rr(
     target_room_ids: set[int] | None = None,
     max_grid: int = 110,
 ) -> dict[int, dict[str, Any]]:
-    """Extract exact SVG room polygons, bboxes & interior label points from an RR IMAGE block.
+    """Extract exact SVG room polygons, bboxes, and interior label points from an RR IMAGE block.
 
-    Uses majority-vote per downsampled image cell so adjacent room polygons never
-    overlap, plus connected-component speckle cleanup for crisp room outlines.
+    Projects every 50 mm raw ``.rr`` room cell through ``vac_to_img`` onto a
+    downsampled grid with per-cell majority voting (so adjacent room polygons never
+    overlap), fills 1-cell furniture holes, prunes speckle islands, and traces crisp
+    orthogonal SVG outlines.
+
+    Args:
+        rr_block: Parsed IMAGE block dict from :func:`parse_rr_image_block`.
+        affine: Calibration dict containing ``vac_to_img`` and ``mm_per_px``.
+        img_width: Target rendered map image width in pixels.
+        img_height: Target rendered map image height in pixels.
+        target_room_ids: Optional allowlist of Roborock segment IDs (16–47) to extract.
+        max_grid: Upper bound on grid cells along the longer image dimension.
+
+    Returns:
+        Mapping ``segment_id -> {"label_x": float, "label_y": float, "bbox": [x0, y0, x1, y1],
+        "paths": list[str], "area_cells": int}``, or ``{}`` if inputs are invalid.
     """
     vac_to_img = affine.get("vac_to_img") if isinstance(affine, dict) else None
     if not vac_to_img or len(vac_to_img) < 6 or img_width <= 0 or img_height <= 0:
@@ -635,6 +824,7 @@ def extract_room_shapes_from_rr(
     a, b, c, d, e, f = vac_to_img
     # Majority-vote dictionary: (gx, gy) -> {seg_id: vote_count}
     cell_votes: dict[tuple[int, int], dict[int, int]] = {}
+    # Subsample stride 2 on very large maps (>160k cells) to keep CPU time bounded.
     step = 1 if (raw_w * raw_h <= 160_000) else 2
 
     for ry in range(0, raw_h, step):
@@ -749,8 +939,21 @@ def extract_room_shapes_from_rgb_grid(
 ) -> dict[int, dict[str, Any]]:
     """Fallback room polygon extractor using the rendered PNG's distinct room RGB colors.
 
-    Works whenever MapData provides room bounding boxes and a rendered RGB image
-    even if the raw .rr binary bytes are unavailable.
+    Works whenever ``MapData`` provides per-room bounding boxes and a rendered RGB
+    image even if raw ``.rr`` binary bytes are unavailable. Quantizes cell-center
+    RGB samples inside each room's bbox to find its dominant room fill color, builds
+    a tolerance-matched mask (``+-22`` per channel), and traces SVG polygons.
+
+    Args:
+        rgb_bytes: Tightly packed 24-bit RGB buffer of length ``>= img_width * img_height * 3``.
+        img_width: Rendered image width in pixels.
+        img_height: Rendered image height in pixels.
+        room_boxes: Mapping ``segment_id -> [x0, y0, x1, y1]`` in image pixels.
+        max_grid: Upper bound on downsampled grid cells along the longer image axis.
+
+    Returns:
+        Mapping ``segment_id -> {"label_x": float, "label_y": float, "bbox": list[float],
+        "paths": list[str], "area_cells": int}``, or ``{}`` when inputs are invalid.
     """
     if not rgb_bytes or img_width <= 0 or img_height <= 0 or not room_boxes:
         return {}
@@ -761,14 +964,33 @@ def extract_room_shapes_from_rgb_grid(
     grid_w = max(1, int(math.ceil(img_width / cell_size)))
     grid_h = max(1, int(math.ceil(img_height / cell_size)))
 
-    # Sample the center color of each cell (skip dark/near-white background & walls)
     def _sample_rgb(gx: int, gy: int) -> tuple[int, int, int]:
+        """Sample the 24-bit RGB triple at the pixel center of downsampled cell ``(gx, gy)``.
+
+        Args:
+            gx: Downsampled grid column index.
+            gy: Downsampled grid row index.
+
+        Returns:
+            ``(r, g, b)`` integer tuple with channel values in ``0..255``.
+        """
         px = min(img_width - 1, max(0, int((gx + 0.5) * cell_size)))
         py = min(img_height - 1, max(0, int((gy + 0.5) * cell_size)))
         idx = (py * img_width + px) * 3
         return (rgb_bytes[idx], rgb_bytes[idx + 1], rgb_bytes[idx + 2])
 
     def _is_room_color(rgb: tuple[int, int, int]) -> bool:
+        """Return True if an RGB triple looks like a colored room fill rather than background or walls.
+
+        Excludes dark/black background (``max < 45``), near-white highlights
+        (``min > 235``), and low-saturation neutral grays (chroma ``< 18``).
+
+        Args:
+            rgb: ``(r, g, b)`` tuple in ``0..255``.
+
+        Returns:
+            True when the color is chromatic enough to represent a rendered room fill.
+        """
         r, g, b = rgb
         # Exclude pure black/near-black background, pure white, and low-saturation neutral gray walls
         mx, mn = max(r, g, b), min(r, g, b)
@@ -802,6 +1024,7 @@ def extract_room_shapes_from_rgb_grid(
         if counts:
             room_dominant[seg_id] = max(counts.items(), key=lambda kv: kv[1])[0]
 
+    # Build a per-room binary mask by matching cells within +-22 RGB units of the dominant color.
     results: dict[int, dict[str, Any]] = {}
     for seg_id, bbox in room_boxes.items():
         dom = room_dominant.get(seg_id)
@@ -851,7 +1074,21 @@ def extract_room_shapes_from_rgb_grid(
 
 
 def normalize_saved_zones(raw: Any) -> dict[str, list[dict[str, Any]]]:
-    """Sanitize persisted saved zones dictionary keyed by robot ('downstairs'|'upstairs')."""
+    """Sanitize persisted saved zones dictionary keyed by robot (``'downstairs'`` / ``'upstairs'``).
+
+    Caps each floor at 24 zones, canonicalizes ``rect`` corner ordering so
+    ``vx1 < vx2`` and ``vy1 < vy2``, rejects boxes narrower than 100 mm on either
+    axis, deduplicates zone IDs, and clamps cleaning passes to ``[1, 3]``.
+
+    Args:
+        raw: Persisted JSON mapping from ``home_hub.cleaning_zones`` (non-dicts
+            yield empty floor lists).
+
+    Returns:
+        Dict ``{"downstairs": list[dict], "upstairs": list[dict]}`` where each
+        zone entry has ``id``, ``name``, ``rect`` (``[vx1, vy1, vx2, vy2]`` mm),
+        and ``passes``.
+    """
     out: dict[str, list[dict[str, Any]]] = {"downstairs": [], "upstairs": []}
     if not isinstance(raw, dict):
         return out
@@ -874,6 +1111,7 @@ def normalize_saved_zones(raw: Any) -> dict[str, list[dict[str, Any]]]:
                 vy2 = int(round(float(rect[3])))
             except (TypeError, ValueError):
                 continue
+            # Ensure canonical lower-left to upper-right corner order in vacuum mm.
             if vx1 > vx2:
                 vx1, vx2 = vx2, vx1
             if vy1 > vy2:
@@ -897,7 +1135,7 @@ def normalize_saved_zones(raw: Any) -> dict[str, list[dict[str, Any]]]:
     return out
 
 
-# Roborock firmware carpet-handling enum codes and mop-wash interval presets (seconds).
+# Roborock firmware carpet-handling enum codes (code <-> label) and mop-wash interval presets (seconds).
 CARPET_CLEAN_MODE_LABELS: dict[int, str] = {
     0: "avoid",
     1: "rise",
@@ -914,7 +1152,15 @@ WASH_INTERVAL_OPTIONS: tuple[int, ...] = (600, 900, 1200, 1500)
 
 
 def parse_hhmm(raw: Any, default: str = "09:00") -> str:
-    """Validate and normalize an HH:MM 24-hour time string."""
+    """Validate and normalize an ``HH:MM`` 24-hour time string.
+
+    Args:
+        raw: Candidate time value (e.g. ``"9:5"`` or ``"14:30"``).
+        default: Fallback string returned when ``raw`` is malformed or out of range.
+
+    Returns:
+        Zero-padded 24-hour time string ``"HH:MM"`` (``00:00``–``23:59``) or ``default``.
+    """
     text = str(raw or "").strip()
     parts = text.split(":")
     if len(parts) < 2:
@@ -930,7 +1176,20 @@ def parse_hhmm(raw: Any, default: str = "09:00") -> str:
 
 
 def normalize_schedules(raw: Any) -> dict[str, list[dict[str, Any]]]:
-    """Sanitize persisted per-robot cleaning schedules."""
+    """Sanitize persisted per-robot Home Hub cleaning schedules.
+
+    Caps each floor at 24 schedules, deduplicates schedule IDs, validates 24-hour
+    ``time``, sorts/deduplicates weekdays (``0=Sun..6=Sat``, defaulting to Mon–Fri),
+    constrains ``target_type``, ``passes`` (1–3), and ``cleaning_mode``, and cleans
+    target ``room_ids`` / ``zone_ids``.
+
+    Args:
+        raw: Persisted JSON mapping from ``home_hub.cleaning_schedules``.
+
+    Returns:
+        Dict ``{"downstairs": list[dict], "upstairs": list[dict]}`` of normalized
+        schedule entries.
+    """
     out: dict[str, list[dict[str, Any]]] = {"downstairs": [], "upstairs": []}
     if not isinstance(raw, dict):
         return out
@@ -948,6 +1207,7 @@ def normalize_schedules(raw: Any) -> dict[str, list[dict[str, Any]]]:
             seen.add(sid)
             name = str(item.get("name") or f"Schedule {idx + 1}").strip()[:48]
             time_str = parse_hhmm(item.get("time"), "09:00")
+            # Normalize day-of-week indices (0=Sun..6=Sat); fall back to Mon-Fri if empty.
             raw_days = item.get("days")
             days: list[int] = []
             if isinstance(raw_days, list):
@@ -1012,7 +1272,21 @@ def schedule_matches_moment(
     hhmm: str,
     ymd: str,
 ) -> bool:
-    """Return True if an enabled schedule is due at (weekday_sun0, hhmm) and hasn't run on ymd."""
+    """Return True if an enabled schedule is due at ``(weekday_sun0, hhmm)`` and has not yet run on ``ymd``.
+
+    Also verifies that the schedule specifies at least one target room or zone
+    corresponding to its ``target_type``.
+
+    Args:
+        sched: Normalized schedule dict from :func:`normalize_schedules`.
+        weekday_sun0: Current weekday index using Sunday-first numbering (``0=Sun..6=Sat``).
+        hhmm: Current local time string formatted as ``"HH:MM"``.
+        ymd: Current local calendar date string (``"YYYY-MM-DD"``) used to prevent
+            duplicate firings on the same day.
+
+    Returns:
+        True when the schedule should be dispatched right now.
+    """
     if not isinstance(sched, dict) or not sched.get("enabled"):
         return False
     if str(sched.get("last_run_date") or "") == ymd:
@@ -1060,6 +1334,7 @@ MOP_MODE_LABELS: dict[int, str] = {
     304: "Fast",
 }
 
+# Named weekday tokens supported in Roborock 5-field cron day-of-week specs (0=Sun..6=Sat).
 _CRON_DOW_NAMES: dict[str, int] = {
     "SUN": 0,
     "MON": 1,
@@ -1072,7 +1347,19 @@ _CRON_DOW_NAMES: dict[str, int] = {
 
 
 def parse_roborock_cron(cron_str: Any) -> dict[str, Any]:
-    """Parse Roborock 5-field cron ('MM HH * * <dow>') into {'time': 'HH:MM', 'days': [0..6]}."""
+    """Parse a Roborock 5-field cron expression (``'MM HH * * <dow>'``) into time and weekday list.
+
+    Supports wildcard days (``*``, ``?``), comma-separated values, inclusive ranges
+    (e.g. ``MON-FRI`` or ``1-5``), and normalizes both Sunday conventions (``0`` and ``7``)
+    into ``0..6`` via ``% 7``.
+
+    Args:
+        cron_str: Raw 5-field cron string from Roborock timer/schedule payloads.
+
+    Returns:
+        Dict ``{"time": "HH:MM" | "", "days": list[int]}`` with sorted Sunday-first
+        weekday indices (``0=Sun..6=Sat``).
+    """
     parts = str(cron_str or "").strip().split()
     if len(parts) < 5:
         return {"time": "", "days": [0, 1, 2, 3, 4, 5, 6]}
@@ -1110,13 +1397,27 @@ def parse_roborock_cron(cron_str: Any) -> dict[str, Any]:
 
 
 def _decode_cloud_schedule_params(sched: dict[str, Any]) -> dict[str, Any]:
-    """Extract clean rooms, passes, and mode metadata from a Roborock HomeDataSchedule dict."""
+    """Extract target rooms, passes, and mode metadata from a Roborock cloud schedule dict.
+
+    Decodes nested ``param.params[0]`` fields, maps ``segments`` (where empty or ``"0"``
+    denotes whole-floor cleaning), and infers high-level ``cleaning_mode`` from
+    Roborock's numeric ``fan_power`` and ``water_box_mode`` codes.
+
+    Args:
+        sched: Raw ``HomeDataSchedule`` dictionary from the Roborock cloud API.
+
+    Returns:
+        Normalized schedule dict with keys ``cloud_id``, ``timer_name``, ``cron``,
+        ``time``, ``days``, ``repeated``, ``enabled``, ``room_ids``, ``is_all_rooms``,
+        ``passes``, ``cleaning_mode``, ``fan_label``, ``water_label``, and ``mop_label``.
+    """
     cron_str = str(sched.get("cron") or "")
     parsed_cron = parse_roborock_cron(cron_str)
     param_obj = sched.get("param") if isinstance(sched.get("param"), dict) else {}
     params_list = param_obj.get("params") if isinstance(param_obj.get("params"), list) else []
     p0 = params_list[0] if params_list and isinstance(params_list[0], dict) else {}
 
+    # Roborock uses "0" or an empty segments string to mean "clean all rooms".
     seg_raw = str(p0.get("segments") or "").strip()
     room_ids: list[int] = []
     if seg_raw and seg_raw != "0":
@@ -1174,7 +1475,24 @@ def parse_roborock_timers(
     server_timers: Any,
     cloud_schedules: Any = None,
 ) -> list[dict[str, Any]]:
-    """Normalize local `get_timer`, cloud `get_server_timer`, and `get_schedules` details."""
+    """Normalize and merge local ``get_timer``, cloud ``get_server_timer``, and ``get_schedules`` data.
+
+    Enriches opaque ``get_server_timer`` entries with decoded room/mode/cron details
+    from ``cloud_schedules`` matched by timer name, appends any cloud-only schedules
+    absent from ``server_timers``, and sorts deterministically by ``(time, id)``.
+
+    Args:
+        local_timers: Raw list returned by Roborock ``get_timer`` RPC.
+        server_timers: Raw list returned by Roborock ``get_server_timer`` RPC.
+        cloud_schedules: Optional list of cloud schedule dicts from Roborock HomeData.
+
+    Returns:
+        Sorted list of uniform timer dicts (``id``, ``kind``, ``enabled``, ``cron``,
+        ``time``, ``days``, ``room_ids``, ``is_all_rooms``, ``passes``,
+        ``cleaning_mode``, ``fan_label``, ``water_label``, ``mop_label``, ``label``,
+        plus ``cloud_id`` when matched to a cloud schedule).
+    """
+    # Index decoded cloud schedules by timer_name to enrich get_server_timer rows.
     cloud_by_name: dict[str, dict[str, Any]] = {}
     if isinstance(cloud_schedules, list):
         for cs in cloud_schedules:
@@ -1185,6 +1503,7 @@ def parse_roborock_timers(
                 cloud_by_name[dec["timer_name"]] = dec
 
     out: list[dict[str, Any]] = []
+    # 1. Local on-device timers: [timer_id, "on"|"off", [cron_str, ...]].
     if isinstance(local_timers, list):
         for entry in local_timers:
             if not isinstance(entry, list) or len(entry) < 3:
@@ -1213,6 +1532,7 @@ def parse_roborock_timers(
                 }
             )
 
+    # 2. Server-side timers enriched with decoded cloud schedule metadata when available.
     seen_server: set[str] = set()
     if isinstance(server_timers, list):
         for idx, entry in enumerate(server_timers):
@@ -1262,7 +1582,7 @@ def parse_roborock_timers(
                     }
                 )
 
-    # Include any cloud schedules not listed in get_server_timer
+    # 3. Include any cloud schedules not listed in get_server_timer.
     for tname, dec in cloud_by_name.items():
         if tname not in seen_server:
             out.append(
@@ -1285,12 +1605,14 @@ def parse_roborock_timers(
                 }
             )
 
+    # Place schedules without a decoded HH:MM time at the end using "99:99" sentinel.
     out.sort(key=lambda item: (item.get("time") or "99:99", item.get("id") or ""))
     return out
 
 
 # --- Live Tracking State & Lightweight Pose / Path Extraction ---
 
+# Lowercase vacuum/status states indicating active motion or navigation on the floorplan.
 ACTIVE_VACUUM_STATES: frozenset[str] = frozenset(
     {
         "cleaning",
@@ -1325,7 +1647,16 @@ def is_robot_actively_moving(
     status_state: str | None = None,
     cleaning_binary: str | None = None,
 ) -> bool:
-    """Return True when a Roborock is actively moving/cleaning on the floorplan."""
+    """Return True when a Roborock is actively moving or cleaning on the floorplan.
+
+    Args:
+        vacuum_state: Primary ``vacuum.*`` entity state (e.g. ``"cleaning"``, ``"docked"``).
+        status_state: Detailed Roborock status sensor value (e.g. ``"segment_cleaning"``).
+        cleaning_binary: Optional ``binary_sensor.*_cleaning`` state (``"on"`` forces True).
+
+    Returns:
+        True if the robot is actively navigating, cleaning, mopping, or returning to dock.
+    """
     if str(cleaning_binary or "").strip().lower() == "on":
         return True
     vac = str(vacuum_state or "").strip().lower()
@@ -1337,15 +1668,30 @@ def compute_svg_heading_deg(
     vac_angle_deg: float,
     affine: dict[str, Any] | None,
 ) -> float:
-    """Project a Roborock heading angle (degrees in vacuum space) into SVG image degrees."""
+    """Project a Roborock heading angle (degrees in vacuum space) into SVG image degrees.
+
+    Applies the 2x2 linear submatrix of ``affine["vac_to_img"]`` to the unit heading
+    vector ``(cos(theta), sin(theta))`` so map rotations and Y-flips are respected;
+    falls back to a simple Y-axis flip when calibration is unavailable.
+
+    Args:
+        vac_angle_deg: Robot orientation angle in degrees (vacuum coordinate frame).
+        affine: Optional calibration dict containing ``vac_to_img``.
+
+    Returns:
+        Heading angle in SVG degrees (``-180.0..180.0``, 0 = +X right, 90 = +Y down)
+        rounded to 1 decimal place.
+    """
     rad = math.radians(float(vac_angle_deg or 0.0))
     dx_v = math.cos(rad)
     dy_v = math.sin(rad)
     mat = affine.get("vac_to_img") if isinstance(affine, dict) else None
     if isinstance(mat, (list, tuple)) and len(mat) >= 6:
+        # Multiply by the 2x2 linear part [[a, b], [d, e]] (translation does not affect direction).
         dx_i = float(mat[0]) * dx_v + float(mat[1]) * dy_v
         dy_i = float(mat[3]) * dx_v + float(mat[4]) * dy_v
     else:
+        # Default screen fallback: invert Y because SVG Y grows downward.
         dx_i = dx_v
         dy_i = -dy_v
     if abs(dx_i) < 1e-9 and abs(dy_i) < 1e-9:
@@ -1359,10 +1705,25 @@ def extract_live_pose_from_map_data(
     min_path_step_px: float = 2.5,
     max_path_points: int = 450,
 ) -> dict[str, Any]:
-    """Extract lightweight live vacuum pose, charger, and cleaning path from MapData.
+    """Extract lightweight live vacuum pose, charger, and cleaning path from ``MapData``.
 
     Avoids PIL image decoding and room polygon tracing so it runs in sub-millisecond
-    time on every live poll tick.
+    time on every live polling tick. Downsamples trail points using a squared-pixel
+    distance threshold and caps total vertices at ``max_path_points``.
+
+    Args:
+        map_data: Roborock ``MapData`` object (or ``None`` if unavailable).
+        affine: Precomputed calibration dict; computed lazily from
+            ``map_data.calibration()`` if omitted.
+        min_path_step_px: Minimum Euclidean pixel spacing between consecutive kept
+            trail vertices.
+        max_path_points: Global cap on emitted trail points across all path segments.
+
+    Returns:
+        Dict with keys ``available`` (bool), ``width`` (int), ``height`` (int),
+        ``calibration`` (dict | None), ``vacuum`` (``{"x", "y", "a", "heading_svg"}`` | None),
+        ``charger`` (``{"x", "y"}`` | None), and ``path`` (list of polylines
+        ``[[[x, y], ...], ...]``).
     """
     if map_data is None:
         return {
@@ -1375,6 +1736,7 @@ def extract_live_pose_from_map_data(
             "path": [],
         }
 
+    # Read map dimensions from PIL image size if rendered, else fall back to MapData.image.size.
     img_obj = getattr(map_data, "image", None)
     pil_img = getattr(img_obj, "data", None) if img_obj is not None else None
     img_w = 0
@@ -1386,6 +1748,7 @@ def extract_live_pose_from_map_data(
         img_w = int(getattr(sz, "x", 0) or 0)
         img_h = int(getattr(sz, "y", 0) or 0)
 
+    # Lazily solve affine calibration when caller did not supply a cached matrix.
     resolved_affine = affine
     if resolved_affine is None and hasattr(map_data, "calibration") and callable(map_data.calibration):
         try:
@@ -1437,6 +1800,7 @@ def extract_live_pose_from_map_data(
                     if px_raw is None or py_raw is None:
                         continue
                     ix, iy = apply_affine(v2i, float(px_raw), float(py_raw))
+                    # Skip sub-threshold jitter points to keep SVG polyline payloads compact.
                     if last_x is not None and last_y is not None:
                         if (ix - last_x) ** 2 + (iy - last_y) ** 2 < step_sq:
                             continue
@@ -1460,6 +1824,7 @@ def extract_live_pose_from_map_data(
 
 # --- Silent Auto-Redock (Dock Disconnect Glitch Guard) Helpers ---
 
+# Non-cleaning statuses where Silent Auto-Redock must never interrupt the robot.
 DOCK_GUARD_BUSY_STATUSES: frozenset[str] = frozenset(
     {
         "paused",
@@ -1476,6 +1841,7 @@ DOCK_GUARD_BUSY_STATUSES: frozenset[str] = frozenset(
     }
 )
 
+# Error states safe to recover from via return_to_base (excludes mechanical/trapped faults).
 DOCK_GUARD_RECOVERABLE_ERRORS: frozenset[str] = frozenset(
     {
         "",
@@ -1492,7 +1858,19 @@ DOCK_GUARD_RECOVERABLE_ERRORS: frozenset[str] = frozenset(
 
 
 def normalize_dock_guard(raw: Any) -> dict[str, dict[str, Any]]:
-    """Normalize persisted per-robot Silent Auto-Redock watchdog configuration."""
+    """Normalize persisted per-robot Silent Auto-Redock watchdog configuration.
+
+    Clamps ``saved_volume`` to ``[0, 100]`` (defaulting to ``90``) and ensures
+    ``redock_count`` and ``last_redock_at`` are non-negative integers.
+
+    Args:
+        raw: Persisted JSON dict from ``home_hub.cleaning_dock_guard``.
+
+    Returns:
+        Dict keyed by ``"downstairs"`` and ``"upstairs"``, each holding
+        ``enabled`` (bool), ``saved_volume`` (int), ``redock_count`` (int),
+        and ``last_redock_at`` (int Unix epoch seconds).
+    """
     out: dict[str, dict[str, Any]] = {}
     src = raw if isinstance(raw, dict) else {}
     for rk in ("downstairs", "upstairs"):
@@ -1525,11 +1903,22 @@ def should_dock_guard_redock(
     cleaning_binary: str | None = None,
     vacuum_error: str | None = None,
 ) -> tuple[bool, str]:
-    """Decide whether Silent Auto-Redock should dispatch `return_to_base` now.
+    """Decide whether Silent Auto-Redock should dispatch ``return_to_base`` now.
 
-    Returns ``(should_redock, reason)``. Never interrupts active cleaning,
-    intentional pauses, dock washing/emptying, or an in-progress return trip,
-    and avoids driving into mechanical/trapped hardware faults.
+    Evaluates safety veto gates first (active cleaning, returning, intentional
+    pause, dock wash/empty cycles, or mechanical/trapped hardware faults), then
+    short-circuits when securely docked and charging, and finally triggers on
+    dock-disconnect, charging-error, or idle-off-dock conditions.
+
+    Args:
+        vacuum_state: Primary ``vacuum.*`` entity state.
+        status_state: Detailed Roborock status sensor string.
+        charging_binary: ``binary_sensor.*_charging`` state (``"on"`` / ``"off"``).
+        cleaning_binary: ``binary_sensor.*_cleaning`` state (``"on"`` / ``"off"``).
+        vacuum_error: Current ``sensor.*_vacuum_error`` code string.
+
+    Returns:
+        2-tuple ``(should_redock, reason)`` describing the decision and trigger/veto code.
     """
     vac = str(vacuum_state or "").strip().lower()
     st = str(status_state or "").strip().lower()
@@ -1537,6 +1926,7 @@ def should_dock_guard_redock(
     cln = str(cleaning_binary or "").strip().lower()
     err = str(vacuum_error or "").strip().lower()
 
+    # Safety vetoes: never interrupt active runs, pauses, dock maintenance, or hard faults.
     if cln == "on":
         return False, "cleaning"
     if st in ACTIVE_VACUUM_STATES:
@@ -1554,6 +1944,7 @@ def should_dock_guard_redock(
     if st == "charging" and vac == "docked" and chg != "off" and err in ("", "none", "unknown", "unavailable"):
         return False, "charging"
 
+    # Trigger silent redock when charger contacts slip or robot sits idle off-dock.
     if st in ("charger_disconnected", "charging_problem"):
         return True, st
     if err in ("charging_error", "return_to_dock_fail", "dock_locator_error"):

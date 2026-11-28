@@ -272,24 +272,56 @@ _UNIT_WORDS: set[str] = {
 # ---------------------------------------------------------------------------
 
 def _now_ts() -> int:
+    """Return the current local Unix timestamp in whole seconds.
+
+    Returns:
+        int: Epoch timestamp derived from ``shared.now_ny()``.
+    """
     return int(now_ny().timestamp())
 
 
 def _norm_key(name: Any) -> str:
+    """Normalize a product or ingredient name into a canonical lookup key.
+
+    Args:
+        name: Raw name value (any type; coerced to string).
+
+    Returns:
+        str: Lowercased, whitespace-collapsed string suitable as a dict key in
+        ``data["history"]`` and deduplication maps.
+    """
     return re.sub(r"\s+", " ", str(name or "").strip().lower())
 
 
 def _new_id(prefix: str) -> str:
+    """Generate a short random identifier with a domain prefix.
+
+    Args:
+        prefix: Entity prefix such as ``"itm"``, ``"req"``, ``"bsk"``, or ``"trp"``.
+
+    Returns:
+        str: Identifier formatted as ``"<prefix>_<10-hex-chars>"``.
+    """
     return f"{prefix}_{uuid.uuid4().hex[:10]}"
 
 
 def _parse_float(val: Any) -> float | None:
-    """Parse a non-negative currency/float value rounded to 2 decimals, or return None."""
+    """Parse a non-negative currency/float value rounded to 2 decimals.
+
+    Args:
+        val: Numeric value or formatted currency string (e.g. ``"$3.49"``, ``"1,200.5"``).
+            Booleans and negative numbers are rejected.
+
+    Returns:
+        float | None: Non-negative float rounded to 2 decimal places, or ``None`` if
+        the input is missing, invalid, boolean, or negative.
+    """
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
         f = float(val)
         return round(f, 2) if f >= 0 else None
+    # Strip currency formatting before float conversion.
     s = str(val).strip().replace("$", "").replace(",", "")
     if not s:
         return None
@@ -301,7 +333,16 @@ def _parse_float(val: Any) -> float | None:
 
 
 def _parse_bool(val: Any, default: bool = False) -> bool:
-    """Coerce boolean or query-string truthy/falsy flags with a fallback default."""
+    """Coerce a boolean or query-string truthy/falsy flag with a fallback default.
+
+    Args:
+        val: Raw flag value (bool, int, string such as ``"true"``/``"1"``/``"yes"``/``"on"``
+            or ``"false"``/``"0"``/``"no"``/``"off"``, or ``None``).
+        default: Fallback returned when ``val`` is ``None`` or unrecognized.
+
+    Returns:
+        bool: Parsed boolean value or ``default``.
+    """
     if isinstance(val, bool):
         return val
     if val is None:
@@ -332,7 +373,15 @@ _PACKAGE_SIZE_RE = re.compile(
 
 
 def _is_package_size_str(s: str) -> bool:
-    """Return True when s contains a package/weight/volume unit like '8 oz', '10 lb', '12 pack'."""
+    """Check whether a string represents a package/weight/volume measurement.
+
+    Args:
+        s: Candidate quantity or product-prefix string (e.g. ``"8 oz"``, ``"10 lb"``,
+            ``"12 pack"``).
+
+    Returns:
+        bool: ``True`` if ``s`` matches ``_PACKAGE_SIZE_RE``, ``False`` otherwise.
+    """
     text = str(s or "").strip()
     if not text:
         return False
@@ -340,16 +389,27 @@ def _is_package_size_str(s: str) -> bool:
 
 
 def _extract_qty_num(qty: Any) -> int:
-    """Extract a simple integer purchase count (1..99); return 1 for empty or package-size strings."""
+    """Extract a clamped integer purchase count (1..99) from a quantity value.
+
+    Args:
+        qty: Raw quantity value (int or string such as ``"2x"``, ``"x3"``, or ``"4"``).
+            Booleans, empty strings, and package-size strings (e.g. ``"16 oz"``)
+            are treated as a single package.
+
+    Returns:
+        int: Integer purchase count clamped to ``1..99`` (defaults to ``1``).
+    """
     if isinstance(qty, bool):
         return 1
     if isinstance(qty, int):
         return max(1, min(99, qty))
     s = str(qty or "").strip()
+    # Package sizes describe weight/volume per unit, not how many units to buy.
     if not s or _is_package_size_str(s):
         return 1
     m = re.match(r"^(?:[x×]\s*)?(\d+)(?:\s*[x×])?$", s, re.IGNORECASE)
     if not m:
+        # Fall back to a leading integer token (ignoring decimals like "1.5").
         m = re.match(r"^(\d+)(?!\s*\.\d)(?:\s*[x×])?(?=$|\s)", s, re.IGNORECASE)
     if not m:
         return 1
@@ -363,7 +423,17 @@ def _extract_qty_num(qty: Any) -> int:
 
 
 def _normalize_qty(raw_qty: Any = None, raw_qty_num: Any = None) -> tuple[str, int]:
-    """Normalize any quantity input into a clean integer purchase count ('1'..'99', 1..99)."""
+    """Normalize quantity inputs into a canonical ``(qty_str, qty_num)`` pair.
+
+    Args:
+        raw_qty: Primary quantity input (int or string). Package-size strings
+            always reset to ``("1", 1)`` so weight/volume is never multiplied as a count.
+        raw_qty_num: Secondary numeric fallback (int, whole-number float, or digit string)
+            consulted only when ``raw_qty`` did not yield a valid count.
+
+    Returns:
+        tuple[str, int]: Pair ``(str(n), n)`` with ``n`` clamped to ``1..99``.
+    """
     if isinstance(raw_qty, bool):
         s = ""
     elif isinstance(raw_qty, int):
@@ -373,6 +443,7 @@ def _normalize_qty(raw_qty: Any = None, raw_qty_num: Any = None) -> tuple[str, i
         s = str(raw_qty or "").strip()
 
     if s:
+        # Reject package sizes early so raw_qty_num cannot override them into a fake count.
         if _is_package_size_str(s):
             return "1", 1
         m_pure = re.match(r"^(?:[x×]\s*)?(\d+)(?:\s*[x×])?$", s, re.IGNORECASE)
@@ -397,9 +468,18 @@ def _normalize_qty(raw_qty: Any = None, raw_qty_num: Any = None) -> tuple[str, i
 
 
 def _parse_name_and_qty(raw_text: str) -> tuple[str, str, int]:
-    """Parse explicit leading integer count prefixes ('2x Milk', 'x2 Milk', '3 Milk', '2 × Eggs').
+    """Parse explicit leading integer count prefixes from a raw item string.
 
-    Never extracts package sizes like '8 oz' or '3 lbs' as qty.
+    Supports ``"2x Milk"``, ``"x2 Milk"``, ``"3 Milk"``, and ``"2 × Eggs"`` while
+    never misinterpreting percentages (``"2% Milk"``) or package-size prefixes
+    (``"8 oz Lettuce"``, ``"3 lbs Chicken"``, ``"2 fl oz Vanilla"``) as purchase counts.
+
+    Args:
+        raw_text: Freeform item text entered by a user or synced from voice/todo.
+
+    Returns:
+        tuple[str, str, int]: ``(clean_name, qty_str, qty_num)`` with default
+        ``("", "1", 1)`` for blank input.
     """
     name = re.sub(r"\s+", " ", str(raw_text or "").strip())
     if not name:
@@ -431,6 +511,7 @@ def _parse_name_and_qty(raw_text: str) -> tuple[str, str, int]:
             words = rest.split()
             first_tok = words[0] if words else ""
             first_low = first_tok.rstrip(".,").lower()
+            # Probe two tokens for compound units like "fl oz" or "sq ft".
             if first_low in ("fl", "fluid", "sq") and len(words) >= 2:
                 probe = f"{raw_num} {words[0]} {words[1]}"
             else:
@@ -443,7 +524,16 @@ def _parse_name_and_qty(raw_text: str) -> tuple[str, str, int]:
 
 
 def _parse_qty_from_name(raw_name: str, explicit_qty: str = "") -> tuple[str, str, int]:
-    """Extract explicit leading integer counts when explicit_qty is empty, always returning clean integer qty."""
+    """Extract a leading integer count from ``raw_name`` unless ``explicit_qty`` is given.
+
+    Args:
+        raw_name: Raw item name, optionally prefixed with a count (e.g. ``"2x Milk"``).
+        explicit_qty: Optional explicit quantity field that takes precedence over
+            any count embedded in ``raw_name``.
+
+    Returns:
+        tuple[str, str, int]: ``(clean_name, qty_str, qty_num)``.
+    """
     name = re.sub(r"\s+", " ", str(raw_name or "").strip())
     qty = str(explicit_qty or "").strip()
     if qty:
@@ -461,10 +551,20 @@ _extract_allergens = barcodes_conn.extract_allergens
 
 
 def _map_department_to_aisle(department: Any, department_path: Any = None) -> str | None:
-    """Map Walmart / Open Food Facts department taxonomy to a valid Shopping Hub aisle ID."""
+    """Map retailer or Open Food Facts department taxonomy to a Shopping Hub aisle ID.
+
+    Args:
+        department: Raw department string or taxonomy tag (e.g. ``"en:beverages"``,
+            ``"Food > Dairy & Eggs"``).
+        department_path: Optional list of taxonomy hierarchy segments.
+
+    Returns:
+        str | None: Valid aisle ID from ``VALID_AISLE_IDS``, or ``None`` if no rule matches.
+    """
     dept_str, path = _normalize_department(department, department_path)
     if not dept_str and not path:
         return None
+    # Strip Open Food Facts language prefixes (e.g. "en:") and normalize separators.
     cleaned = re.sub(r"\b[a-z]{2}:", "", dept_str, flags=re.IGNORECASE)
     cleaned = re.sub(r"[_-]+", " ", cleaned)
     for aisle_id, pat in _DEPARTMENT_AISLE_RULES:
@@ -479,7 +579,15 @@ def _map_department_to_aisle(department: Any, department_path: Any = None) -> st
 
 
 def _classify_aisle_by_name(name: str, brand: str = "") -> str:
-    """Classify an item into an aisle by keyword lookup against product name and brand."""
+    """Classify an item into an aisle via ordered keyword lookup on name and brand.
+
+    Args:
+        name: Product name string.
+        brand: Optional product brand string.
+
+    Returns:
+        str: Matched aisle ID from ``VALID_AISLE_IDS``, defaulting to ``"other"``.
+    """
     text = f" {name} {brand} ".lower()
     text = re.sub(r"[^a-z0-9&\-]+", " ", text)
     for aisle_id, keywords in _AISLE_KEYWORDS:
@@ -496,7 +604,16 @@ def _classify_aisle_by_name(name: str, brand: str = "") -> str:
 
 
 def _guess_aisle(name: str, department: Any = "", brand: str = "") -> str:
-    """Map department taxonomy FIRST when provided, then fall back to keyword matching on name."""
+    """Infer an aisle ID, preferring department taxonomy over name keyword matching.
+
+    Args:
+        name: Product name string.
+        department: Optional retailer or Open Food Facts department taxonomy value.
+        brand: Optional product brand string.
+
+    Returns:
+        str: Valid aisle ID from ``VALID_AISLE_IDS``.
+    """
     if department:
         mapped = _map_department_to_aisle(department)
         if mapped in VALID_AISLE_IDS:
@@ -505,14 +622,35 @@ def _guess_aisle(name: str, department: Any = "", brand: str = "") -> str:
 
 
 def _classify_aisle(name: str, brand: str = "", department: Any = "") -> str:
+    """Backward-compatible wrapper around ``_guess_aisle`` with ``(name, brand, department)`` order.
+
+    Args:
+        name: Product name string.
+        brand: Optional product brand string.
+        department: Optional retailer or Open Food Facts department value.
+
+    Returns:
+        str: Valid aisle ID from ``VALID_AISLE_IDS``.
+    """
     return _guess_aisle(name, department, brand=brand)
 
 
 def _normalize_aisle(raw_aisle: Any, name: str = "", brand: str = "", department: Any = "") -> str:
-    """Validate an aisle ID, resolve common aliases, or infer an aisle from product metadata."""
+    """Validate an aisle ID, resolve common aliases, or infer one from product metadata.
+
+    Args:
+        raw_aisle: Candidate aisle ID or alias (e.g. ``"beverages"``, ``"veggies"``).
+        name: Product name fallback used when ``raw_aisle`` is empty or unknown.
+        brand: Optional product brand fallback.
+        department: Optional department taxonomy fallback.
+
+    Returns:
+        str: Valid aisle ID from ``VALID_AISLE_IDS``.
+    """
     s = str(raw_aisle or "").strip().lower()
     if s in VALID_AISLE_IDS:
         return s
+    # Map common LLM/external-API synonyms onto canonical Shopping Hub aisle IDs.
     aliases = {
         "fruits": "produce",
         "vegetables": "produce",
@@ -541,7 +679,16 @@ def _normalize_aisle(raw_aisle: Any, name: str = "", brand: str = "", department
 
 
 def _normalize_store_list(raw: Any, valid_ids: set[str] | None = None) -> list[str]:
-    """Normalize CSV or iterable store IDs, dropping filter sentinels ('all'/'any'/'none') and duplicates."""
+    """Normalize CSV or iterable store IDs into a deduplicated, validated list.
+
+    Args:
+        raw: Comma-separated store string or iterable of store IDs.
+        valid_ids: Optional whitelist of configured store IDs; unknown IDs are dropped.
+
+    Returns:
+        list[str]: Ordered, deduplicated store IDs excluding filter sentinels
+        (``"all"``, ``"any"``, ``"none"``).
+    """
     if isinstance(raw, str):
         parts = [p.strip().lower() for p in raw.split(",") if p.strip()]
     elif isinstance(raw, (list, tuple, set)):
@@ -564,7 +711,18 @@ def _normalize_store_prices(
     default_source: str = "est",
     valid_ids: set[str] | None = None,
 ) -> dict[str, dict[str, Any]]:
-    """Parse a per-store price map (dict or JSON string) into validated {store_id: {price, source}} entries."""
+    """Parse a per-store price map into validated ``{store_id: {price, source}}`` entries.
+
+    Args:
+        raw: Dict or JSON-encoded string mapping store IDs to either a float/string
+            price or a ``{"price": ..., "source": "exact"|"est"}`` dict.
+        default_source: Fallback source tag (``"est"`` or ``"exact"``) when an entry
+            does not explicitly specify ``"exact"``.
+        valid_ids: Optional whitelist of configured store IDs.
+
+    Returns:
+        dict[str, dict[str, Any]]: Validated mapping containing only positive prices.
+    """
     if isinstance(raw, str):
         raw_s = raw.strip()
         if not raw_s:
@@ -599,7 +757,15 @@ def _normalize_store_urls(
     raw: Any,
     valid_ids: set[str] | None = None,
 ) -> dict[str, str]:
-    """Parse and sanitize a per-store product URL map (dict or JSON string)."""
+    """Parse and sanitize a per-store product URL map.
+
+    Args:
+        raw: Dict or JSON-encoded string mapping store IDs to product URLs.
+        valid_ids: Optional whitelist of configured store IDs.
+
+    Returns:
+        dict[str, str]: Mapping of normalized ``store_id`` to sanitized HTTP(S) URL.
+    """
     if isinstance(raw, str):
         raw_s = raw.strip()
         if not raw_s:
@@ -632,7 +798,23 @@ def _derive_item_price(
     store_prices: dict[str, dict[str, Any]],
     stores: list[str],
 ) -> tuple[float | None, str]:
-    """Resolve display unit price and source: explicit price, else lowest assigned-store price, else lowest known price."""
+    """Resolve an item's effective display unit price and source tag.
+
+    Precedence:
+    1. Explicit positive ``price`` argument.
+    2. Lowest positive price among the item's assigned ``stores``.
+    3. Lowest positive price across all known entries in ``store_prices``.
+
+    Args:
+        price: Explicit unit price, or ``None`` to derive from ``store_prices``.
+        price_source: Source tag (``"exact"`` or ``"est"``) for ``price``.
+        store_prices: Per-store price map ``{store_id: {"price": float, "source": str}}``.
+        stores: List of store IDs assigned to the item.
+
+    Returns:
+        tuple[float | None, str]: ``(effective_price, effective_source)`` where
+        ``effective_source`` is ``"exact"`` or ``"est"``.
+    """
     src = "exact" if price_source == "exact" else "est"
     if price is not None and price > 0:
         return round(price, 2), src
@@ -657,7 +839,12 @@ def _derive_item_price(
 # ---------------------------------------------------------------------------
 
 def _seed_history() -> dict[str, dict[str, Any]]:
-    """Build the initial staple product catalog used when initializing a fresh storage file."""
+    """Build the initial staple product catalog used when creating a fresh storage file.
+
+    Returns:
+        dict[str, dict[str, Any]]: Mapping of normalized product key to full
+        history-schema dict seeded with common grocery staples marked ``is_staple=True``.
+    """
     now = _now_ts()
     seeds: list[dict[str, Any]] = [
         {
@@ -873,7 +1060,12 @@ def _seed_history() -> dict[str, dict[str, Any]]:
 
 
 def _default_storage_payload() -> dict[str, Any]:
-    """Return a fresh default Shopping Hub storage document seeded with common staples."""
+    """Build a fresh default Shopping Hub storage document seeded with common staples.
+
+    Returns:
+        dict[str, Any]: Storage root dict with keys ``settings``, ``items``,
+        ``kids_requests``, ``history``, ``baskets``, and ``trip_history``.
+    """
     return {
         "settings": {
             "store_mode": True,
@@ -889,7 +1081,16 @@ def _default_storage_payload() -> dict[str, Any]:
 
 
 def _get_lock(hass: HomeAssistant) -> asyncio.Lock:
-    """Return the per-HA-instance lock serializing shopping_hub.json read-modify-write cycles."""
+    """Return the per-HA-instance lock serializing ``shopping_hub.json`` RMW cycles.
+
+    Args:
+        hass: Active Home Assistant instance; lock is cached under
+            ``hass.data[DOMAIN]["shopping_lock"]``.
+
+    Returns:
+        asyncio.Lock: Shared lock guarding storage reads/writes. Callers must
+        release it before performing external HTTP/Gemini/Mealie/HA-service I/O.
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
     lock = domain_data.get("shopping_lock")
     if not isinstance(lock, asyncio.Lock):
@@ -899,7 +1100,16 @@ def _get_lock(hass: HomeAssistant) -> asyncio.Lock:
 
 
 def _normalize_stores_config(raw_stores: Any) -> list[dict[str, str]]:
-    """Sanitize configured store definitions, deriving IDs/colors and falling back to DEFAULT_STORES."""
+    """Sanitize configured store definitions, falling back to ``DEFAULT_STORES``.
+
+    Args:
+        raw_stores: Raw list of store dicts (each with ``id``, ``name``, ``short``,
+            and hex ``color``).
+
+    Returns:
+        list[dict[str, str]]: Deduplicated list of normalized store dicts with valid
+        slug IDs and hex colors (defaulting to ``"#64748b"`` when invalid).
+    """
     if not isinstance(raw_stores, list) or not raw_stores:
         return [dict(s) for s in DEFAULT_STORES]
     out: list[dict[str, str]] = []
@@ -910,6 +1120,7 @@ def _normalize_stores_config(raw_stores: Any) -> list[dict[str, str]]:
         name = str(entry.get("name") or "").strip()
         raw_id = str(entry.get("id") or "").strip().lower()
         if not raw_id and name:
+            # Derive a compact alphanumeric slug when a user adds a store by display name only.
             raw_id = re.sub(r"[^a-z0-9]+", "", name.lower())[:20]
         if not raw_id or raw_id in seen:
             continue
@@ -928,7 +1139,21 @@ def _normalize_stores_config(raw_stores: Any) -> list[dict[str, str]]:
 
 
 def _normalize_item(it: dict[str, Any], valid_store_ids: set[str]) -> dict[str, Any] | None:
-    """Validate and backfill all schema fields for an active shopping list item."""
+    """Validate and backfill all schema fields for an active shopping list item.
+
+    Args:
+        it: Raw active item dict loaded from storage.
+        valid_store_ids: Set of configured store IDs allowed in ``stores``,
+            ``store_prices``, and ``store_urls``.
+
+    Returns:
+        dict[str, Any] | None: Normalized item dict (keys: ``id``, ``name``, ``brand``,
+        ``qty``, ``qty_num``, ``aisle``, ``stores``, ``note``, ``price``, ``price_source``,
+        ``store_prices``, ``store_urls``, ``image_url``, ``upc``, ``us_item_id``,
+        ``department``, ``department_path``, ``nutrient_claims``, ``ingredients``,
+        ``allergens``, ``checked``, ``added_by``, ``added_at``, ``todo_uid``), or
+        ``None`` if ``name`` is blank.
+    """
     name = str(it.get("name") or "").strip()
     if not name:
         return None
@@ -977,7 +1202,18 @@ def _normalize_item(it: dict[str, Any], valid_store_ids: set[str]) -> dict[str, 
 
 
 def _normalize_history_entry(k: str, h: dict[str, Any], valid_store_ids: set[str]) -> tuple[str, dict[str, Any]] | None:
-    """Validate and normalize a persisted product catalog entry, returning (norm_key, entry)."""
+    """Validate and normalize a persisted product catalog entry.
+
+    Args:
+        k: Storage map key for the catalog entry (used as name fallback).
+        h: Raw history entry dict loaded from ``data["history"]``.
+        valid_store_ids: Set of configured store IDs allowed on the entry.
+
+    Returns:
+        tuple[str, dict[str, Any]] | None: ``(norm_key, entry_dict)`` with all
+        catalog metadata fields populated, or ``None`` if neither ``h["name"]``
+        nor ``k`` yields a non-empty key.
+    """
     hname = str(h.get("name") or k or "").strip()
     hkey = _norm_key(hname or k)
     if not hkey:
@@ -1025,7 +1261,20 @@ def _snapshot_item(
     it: dict[str, Any],
     valid_store_ids: set[str] | None = None,
 ) -> dict[str, Any] | None:
-    """Create a normalized, detached item snapshot for baskets and trip history."""
+    """Create a normalized, detached item snapshot for Starter Baskets and trip history.
+
+    Deep-copies nested dicts/lists (``store_prices``, ``store_urls``, ``department_path``,
+    ``nutrient_claims``, ``allergens``) and omits transient list state (``id``, ``checked``,
+    ``added_by``, ``added_at``, ``todo_uid``).
+
+    Args:
+        it: Source item or snapshot dict.
+        valid_store_ids: Optional whitelist of configured store IDs.
+
+    Returns:
+        dict[str, Any] | None: Detached snapshot dict, or ``None`` if ``it`` is not
+        a dict or lacks a non-empty ``name``.
+    """
     if not isinstance(it, dict):
         return None
     name = str(it.get("name") or "").strip()
@@ -1071,7 +1320,17 @@ def _snapshot_item(
 
 
 def _item_unit_price_for_trip(it: dict[str, Any]) -> float:
-    """Return unit price for trip totals (prefer single-store exact price, else item price)."""
+    """Resolve the unit price used when totaling a completed shopping trip.
+
+    Prefers an ``"exact"`` per-store price when the item is assigned to a single
+    store, otherwise falls back to ``it["price"]`` or ``0.0``.
+
+    Args:
+        it: Active item or snapshot dict.
+
+    Returns:
+        float: Non-negative unit price (``0.0`` when unpriced).
+    """
     stores = it.get("stores") or []
     sp = it.get("store_prices") or {}
     if len(stores) == 1:
@@ -1086,7 +1345,14 @@ def _item_unit_price_for_trip(it: dict[str, Any]) -> float:
 
 
 def _compute_items_trip_total(items: list[dict[str, Any]]) -> float:
-    """Sum quantity-weighted unit prices across a list of shopping items."""
+    """Sum quantity-weighted unit prices across a list of shopping items.
+
+    Args:
+        items: List of active items or snapshots included in the trip.
+
+    Returns:
+        float: Total cost rounded to 2 decimal places.
+    """
     total = 0.0
     for it in items:
         _, q_mult = _normalize_qty(it.get("qty"), it.get("qty_num"))
@@ -1099,7 +1365,17 @@ def _normalize_basket(
     raw: dict[str, Any],
     valid_store_ids: set[str],
 ) -> dict[str, Any] | None:
-    """Validate and normalize a reusable Starter Basket and its detached item snapshots."""
+    """Validate and normalize a reusable Starter Basket and its item snapshots.
+
+    Args:
+        raw: Raw basket dict loaded from ``data["baskets"]``.
+        valid_store_ids: Set of configured store IDs allowed on the basket and items.
+
+    Returns:
+        dict[str, Any] | None: Normalized basket dict (``id``, ``name``, ``emoji``,
+        ``store``, ``created_at``, ``updated_at``, ``last_used``, ``items``), or
+        ``None`` if ``raw`` is invalid or has an empty name.
+    """
     if not isinstance(raw, dict):
         return None
     name = str(raw.get("name") or "").strip()
@@ -1131,7 +1407,20 @@ def _normalize_trip(
     raw: dict[str, Any],
     valid_store_ids: set[str],
 ) -> dict[str, Any] | None:
-    """Validate and normalize a completed shopping trip record, inferring store_ids and total if missing."""
+    """Validate and normalize a completed shopping trip record.
+
+    Backfills ``store_ids`` from item snapshots and recomputes ``total`` /
+    ``item_count`` if omitted.
+
+    Args:
+        raw: Raw trip dict loaded from ``data["trip_history"]``.
+        valid_store_ids: Set of configured store IDs.
+
+    Returns:
+        dict[str, Any] | None: Normalized trip dict (``id``, ``title``, ``store_ids``,
+        ``completed_at``, ``completed_by``, ``item_count``, ``total``, ``items``), or
+        ``None`` if ``raw`` is not a dict.
+    """
     if not isinstance(raw, dict):
         return None
     now = _now_ts()
@@ -1143,6 +1432,7 @@ def _normalize_trip(
             snaps.append(snap)
     title = str(raw.get("title") or "").strip() or "Shopping Trip"
     store_ids = _normalize_store_list(raw.get("store_ids"), valid_store_ids)
+    # Derive store_ids from item snapshots when older trip records lack an explicit list.
     if not store_ids:
         for snap in snaps:
             for sid in snap.get("stores") or []:
@@ -1165,7 +1455,19 @@ def _normalize_trip(
 
 
 def _normalize_data(raw: Any) -> tuple[dict[str, Any], bool]:
-    """Ensure loaded storage adheres strictly to the Shopping Hub schema."""
+    """Validate and migrate a loaded Shopping Hub storage document in full.
+
+    Re-seeds ``history`` if empty, normalizes all six top-level sections, caps
+    ``trip_history`` at 100 entries, and sets ``dirty=True`` whenever structural
+    defaults or quantity migrations alter stored fields.
+
+    Args:
+        raw: Raw JSON-decoded object loaded from `.storage`.
+
+    Returns:
+        tuple[dict[str, Any], bool]: ``(normalized_data, dirty)`` where ``dirty``
+        signals to ``_load_data`` that the migrated document should be persisted.
+    """
     dirty = False
     if not isinstance(raw, dict) or not raw:
         return _default_storage_payload(), True
@@ -1192,6 +1494,7 @@ def _normalize_data(raw: Any) -> tuple[dict[str, Any], bool]:
             continue
         norm_it = _normalize_item(it, valid_store_ids)
         if norm_it is not None:
+            # Flag dirty when legacy package-size qty strings are migrated to integer counts.
             if it.get("qty") != norm_it["qty"] or it.get("qty_num") != norm_it["qty_num"]:
                 dirty = True
             items.append(norm_it)
@@ -1285,7 +1588,17 @@ def _normalize_data(raw: Any) -> tuple[dict[str, Any], bool]:
 
 
 async def _load_data(hass: HomeAssistant) -> dict[str, Any]:
-    """Load and schema-normalize shopping_hub.json, seeding defaults on first run and persisting migrations."""
+    """Load and schema-normalize ``shopping_hub.json`` from `.storage`.
+
+    Seeds defaults on first run and atomically persists schema migrations whenever
+    ``_normalize_data`` reports ``dirty=True``. Callers should hold ``_get_lock(hass)``.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        dict[str, Any]: Normalized Shopping Hub storage document.
+    """
     # Check both the namespaced hub storage path and legacy .storage/shopping_hub.json so
     # existing deployments are never overwritten with seed defaults during path migration.
     prefixed_path = hub_storage_path(hass, STORAGE_FILE)
@@ -1305,6 +1618,15 @@ async def _load_data(hass: HomeAssistant) -> dict[str, Any]:
 
 
 async def _save_data(hass: HomeAssistant, data: dict[str, Any]) -> None:
+    """Atomically persist the Shopping Hub storage document to `.storage/home_hub.shopping_hub.json`.
+
+    Args:
+        hass: Active Home Assistant instance.
+        data: Full Shopping Hub storage dict (caller must hold ``_get_lock(hass)``).
+
+    Returns:
+        None
+    """
     await async_save_storage_json(hass, STORAGE_FILE, data)
 
 
@@ -1337,7 +1659,43 @@ def _update_history_entry(
     increment_count: bool = False,
     is_staple: bool | None = None,
 ) -> dict[str, Any]:
-    """Upsert a product in data['history'], preserving exact prices over estimates unless explicitly replaced."""
+    """Upsert a product record in ``data["history"]`` with price-precedence preservation.
+
+    Mutates ``data["history"]`` in place. Never downgrades an ``"exact"`` base or
+    per-store price with an ``"est"`` estimate, and merges metadata fields additively
+    unless the corresponding ``replace_*`` flag is ``True``.
+
+    Args:
+        data: Mutable Shopping Hub storage dict.
+        name: Product display name (normalized via ``_norm_key`` as the map key).
+        brand: Optional brand string.
+        aisle: Optional aisle ID (inferred if missing or invalid on create).
+        qty: Optional quantity string (normalized to integer count).
+        stores: Optional store IDs assigned to the product.
+        price: Optional base unit price.
+        price_source: ``"exact"`` or ``"est"`` provenance for ``price``.
+        store_prices: Optional per-store price map to merge.
+        store_urls: Optional per-store product URL map to merge.
+        image_url: Optional local or remote thumbnail URL.
+        upc: Optional 8-14 digit barcode string.
+        us_item_id: Optional retailer item identifier.
+        department: Optional department taxonomy string.
+        department_path: Optional list of taxonomy hierarchy segments.
+        nutrient_claims: Optional list of canonical dietary/nutrient claims.
+        ingredients: Optional ingredient list string.
+        allergens: Optional list of canonical allergen tokens.
+        replace_department: If ``True``, overwrite stored department even with blank.
+        replace_claims: If ``True``, replace stored ``nutrient_claims`` instead of unioning.
+        replace_ingredients: If ``True``, overwrite stored ``ingredients`` even with blank.
+        replace_allergens: If ``True``, replace stored ``allergens`` instead of unioning.
+        replace_upc: If ``True``, overwrite stored ``upc`` even with blank.
+        replace_us_item_id: If ``True``, overwrite stored ``us_item_id`` even with blank.
+        increment_count: If ``True``, increment ``count`` by 1 on existing entries.
+        is_staple: Optional explicit staple flag override.
+
+    Returns:
+        dict[str, Any]: The created or updated history entry stored in ``data["history"]``.
+    """
     key = _norm_key(name)
     hist = data.setdefault("history", {})
     existing = hist.get(key)
@@ -1351,6 +1709,7 @@ def _update_history_entry(
     norm_qty, _ = _normalize_qty(qty)
 
     if not isinstance(existing, dict):
+        # On insert, infer dietary claims and allergens from text unless explicit lists were forced.
         eff_claims = norm_claims if replace_claims else _extract_nutrient_claims(
             f"{name} {brand} {norm_dept} {norm_ing}",
             existing=norm_claims,
@@ -1409,6 +1768,7 @@ def _update_history_entry(
         merged_su.update(_normalize_store_urls(store_urls))
         existing["store_urls"] = merged_su
     if price is not None and price > 0:
+        # Apply the same exact-over-estimate precedence to the top-level display price.
         if price_source == "exact" or existing.get("price_source") != "exact" or not existing.get("price"):
             existing["price"] = round(price, 2)
             existing["price_source"] = "exact" if price_source == "exact" else "est"
@@ -1462,7 +1822,26 @@ def _build_payload(
     error: str | None = None,
     mealie_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Assemble the full Shopping Hub API response payload with computed cart/store totals and UI metadata."""
+    """Assemble the full Shopping Hub API response payload with computed totals and UI metadata.
+
+    Attaches live ``is_staple`` flags to active items, computes list/cart/per-store totals,
+    sorts ``kids_requests`` by lifecycle status and recency, caps ``history`` at 350 and
+    ``trip_history`` at 50 for fast mobile loads, and builds Kid Mode quick-pick chips.
+
+    Args:
+        data: Normalized Shopping Hub storage document.
+        ok: Operation success flag.
+        action_result: Optional command-specific result dict embedded under ``"action_result"``.
+        error: Optional error message (included under ``"error"`` only when truthy).
+        mealie_info: Optional ``{"configured": bool, "host": str}`` override; defaults
+            to cached ``mealie_conn.get_last_mealie_info()``.
+
+    Returns:
+        dict[str, Any]: Standard Shopping Hub response dict with keys ``ok``, ``aisles``,
+        ``settings``, ``items``, ``kids_requests``, ``kid_quick_picks``,
+        ``kid_quick_categories``, ``staples``, ``history``, ``history_total``, ``baskets``,
+        ``trip_history``, ``mealie``, ``totals``, ``action_result``, and optional ``error``.
+    """
     history_map: dict[str, dict[str, Any]] = data.get("history") or {}
     stores_cfg: list[dict[str, str]] = data.get("settings", {}).get("stores") or []
     items_raw: list[dict[str, Any]] = data.get("items") or []
@@ -1576,7 +1955,19 @@ def _build_payload(
 # ---------------------------------------------------------------------------
 
 async def _fetch_native_todo_items(hass: HomeAssistant) -> list[dict[str, Any]]:
-    """Fetch items from HA's todo.shopping_list with safe fallback to legacy storage JSON."""
+    """Fetch items from HA's ``todo.shopping_list`` with fallback to legacy JSON files.
+
+    First invokes ``todo.get_items`` when ``todo.shopping_list`` is loaded, and if
+    unavailable or empty/errored, falls back to reading ``.shopping_list.json`` or
+    ``.storage/shopping_list.json`` via the executor thread pool.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        list[dict[str, Any]]: List of HA todo item dicts with ``summary``, ``uid``,
+        and ``status`` (``"needs_action"`` or ``"completed"``), or ``[]`` on failure.
+    """
     try:
         if hass.states.get(TODO_ENTITY_ID) is not None:
             res = await hass.services.async_call(
@@ -1595,6 +1986,12 @@ async def _fetch_native_todo_items(hass: HomeAssistant) -> list[dict[str, Any]]:
 
     # Fallback: check HA legacy .shopping_list.json or .storage/shopping_list.json
     def _read_legacy() -> list[dict[str, Any]]:
+        """Read legacy HA shopping list JSON files synchronously on the executor thread.
+
+        Returns:
+            list[dict[str, Any]]: Legacy entries mapped to ``todo.get_items`` dict shape
+            (``summary``, ``uid``, ``status``), or ``[]`` if no readable file exists.
+        """
         for rel in (".shopping_list.json", os.path.join(".storage", "shopping_list.json")):
             fp = hass.config.path(rel)
             if not os.path.isfile(fp):
@@ -1623,7 +2020,20 @@ async def _fetch_native_todo_items(hass: HomeAssistant) -> list[dict[str, Any]]:
 
 
 async def _sync_from_todo(hass: HomeAssistant, data: dict[str, Any]) -> bool:
-    """Import active needs_action items from todo.shopping_list and link todo_uids."""
+    """Import new ``needs_action`` items from ``todo.shopping_list`` and link ``todo_uid``s.
+
+    Mutates ``data["items"]``, ``data["kids_requests"]``, and ``data["history"]`` in
+    place. Links unlinked items by normalized name, mirrors completion back ONLY when
+    linked by exact ``todo_uid``, and enriches newly imported voice/HA entries from
+    local product history.
+
+    Args:
+        hass: Active Home Assistant instance.
+        data: Mutable Shopping Hub storage dict (caller must hold ``_get_lock(hass)``).
+
+    Returns:
+        bool: ``True`` if any item was linked, checked, or imported so caller persists ``data``.
+    """
     todo_items = await _fetch_native_todo_items(hass)
     if not todo_items:
         return False
@@ -1654,6 +2064,7 @@ async def _sync_from_todo(hass: HomeAssistant, data: dict[str, Any]) -> bool:
             parsed_name, _, _ = _parse_qty_from_name(summary)
             matched = by_name.get(_norm_key(summary)) or by_name.get(_norm_key(parsed_name))
             if matched is not None and uid and not matched.get("todo_uid"):
+                # Backfill todo_uid on name-matched items so future completions sync reliably.
                 matched["todo_uid"] = uid
                 by_uid[uid] = matched
                 dirty = True
@@ -1671,6 +2082,7 @@ async def _sync_from_todo(hass: HomeAssistant, data: dict[str, Any]) -> bool:
         if status != "needs_action":
             continue
 
+        # Hydrate newly discovered voice/HA todo additions with learned aisle, prices, and metadata.
         parsed_name, parsed_qty, parsed_qty_num = _parse_qty_from_name(summary)
         had_prefix_qty = parsed_name != re.sub(r"\s+", " ", summary)
         h_entry = history.get(_norm_key(parsed_name)) or history.get(_norm_key(summary))
@@ -1763,7 +2175,18 @@ async def _sync_from_todo(hass: HomeAssistant, data: dict[str, Any]) -> bool:
 
 
 async def _todo_add_item(hass: HomeAssistant, name: str) -> None:
-    """Mirror a newly added Shopping Hub item into Home Assistant's native todo.shopping_list."""
+    """Mirror a newly added Shopping Hub item into HA's native ``todo.shopping_list``.
+
+    No-ops silently when ``todo.shopping_list`` is absent or the service call fails.
+    Intended to be called outside ``_get_lock(hass)``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        name: Display name of the item to append to ``todo.shopping_list``.
+
+    Returns:
+        None
+    """
     if not name or hass.states.get(TODO_ENTITY_ID) is None:
         return
     try:
@@ -1778,7 +2201,19 @@ async def _todo_add_item(hass: HomeAssistant, name: str) -> None:
 
 
 async def _todo_update_item(hass: HomeAssistant, item: dict[str, Any], checked: bool) -> None:
-    """Sync an item's checked state to todo.shopping_list, trying linked todo_uid before falling back to name."""
+    """Sync an item's checked state to ``todo.shopping_list``.
+
+    Tries the item's linked ``todo_uid`` first before falling back to its ``name``.
+    Intended to be called outside ``_get_lock(hass)``; errors are swallowed and logged.
+
+    Args:
+        hass: Active Home Assistant instance.
+        item: Shopping Hub item dict containing ``todo_uid`` and/or ``name``.
+        checked: ``True`` to mark ``"completed"``, ``False`` to mark ``"needs_action"``.
+
+    Returns:
+        None
+    """
     if hass.states.get(TODO_ENTITY_ID) is None:
         return
     status = "completed" if checked else "needs_action"
@@ -1798,9 +2233,21 @@ async def _todo_update_item(hass: HomeAssistant, item: dict[str, Any], checked: 
 
 
 async def _todo_remove_item(hass: HomeAssistant, item: dict[str, Any]) -> None:
-    """Remove an item from todo.shopping_list, trying linked todo_uid before falling back to name."""
+    """Remove an item from ``todo.shopping_list``.
+
+    Tries the item's linked ``todo_uid`` first before falling back to its ``name``.
+    Intended to be called outside ``_get_lock(hass)``; errors are swallowed and logged.
+
+    Args:
+        hass: Active Home Assistant instance.
+        item: Shopping Hub item dict containing ``todo_uid`` and/or ``name``.
+
+    Returns:
+        None
+    """
     if hass.states.get(TODO_ENTITY_ID) is None:
         return
+    # Try exact UID before summary fallback in case the item was renamed locally.
     targets = [t for t in (item.get("todo_uid"), item.get("name")) if t]
     for target in targets:
         try:
@@ -1816,7 +2263,16 @@ async def _todo_remove_item(hass: HomeAssistant, item: dict[str, Any]) -> None:
 
 
 async def _todo_remove_completed(hass: HomeAssistant) -> None:
-    """Prune completed items from HA's native todo.shopping_list after clearing the cart."""
+    """Prune all completed entries from HA's native ``todo.shopping_list``.
+
+    Called outside ``_get_lock(hass)`` after ``clear_checked`` or ``complete_trip``.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None
+    """
     if hass.states.get(TODO_ENTITY_ID) is None:
         return
     try:
@@ -1844,7 +2300,18 @@ async def _call_gemini_json(
     *,
     timeout_sec: float = 25.0,
 ) -> tuple[Any | None, str | None]:
-    """Adapt legacy raw Gemini `parts` payloads into the shared `gemini_conn.async_gemini_generate_json` helper."""
+    """Adapt legacy raw Gemini ``parts`` payloads to ``gemini_conn.async_gemini_generate_json``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        parts: List of Gemini content part dicts (``{"text": ...}`` and/or
+            ``{"inline_data": {"data": ..., "mime_type": ...}}``).
+        timeout_sec: HTTP timeout in seconds forwarded to the Gemini connector.
+
+    Returns:
+        tuple[Any | None, str | None]: ``(parsed_json, error_message)`` from
+        ``gemini_conn.async_gemini_generate_json``.
+    """
     prompt_chunks: list[str] = []
     img_b64 = ""
     img_mime = "image/jpeg"
@@ -1882,7 +2349,21 @@ async def _lookup_prices_gemini(
     stores_cfg: list[dict[str, str]],
     target_stores: list[str],
 ) -> dict[str, Any]:
-    """Query Gemini for regional shelf price estimates, aisle classification, and store suggestions."""
+    """Query Gemini for regional shelf price estimates, aisle classification, and store picks.
+
+    Args:
+        hass: Active Home Assistant instance.
+        name: Product display name.
+        qty: Quantity string (note: prompt asks for single-unit shelf price).
+        brand: Optional brand string.
+        stores_cfg: Configured store list from ``settings["stores"]``.
+        target_stores: Preferred store IDs to price; defaults to the first 4 stores.
+
+    Returns:
+        dict[str, Any]: On success, ``{"ok": True, "est_price": float | None,
+        "price_source": "est", "aisle": str, "suggested_stores": list[str],
+        "store_prices": dict}``; on failure, ``{"ok": False, "error": str}``.
+    """
     valid_ids = {s["id"] for s in stores_cfg}
     store_desc = ", ".join(f"{s['id']} ({s['name']})" for s in stores_cfg)
     req_stores = target_stores if target_stores else [s["id"] for s in stores_cfg][:4]
@@ -1927,7 +2408,20 @@ async def _lookup_prices_gemini(
 
 
 async def _bg_auto_price_item(hass: HomeAssistant, item_id: str) -> None:
-    """Background task to populate estimated prices after an instant quick-add."""
+    """Background task that populates AI price estimates after an instant quick-add.
+
+    Uses a split-lock pattern: reads item metadata under ``_get_lock(hass)``, releases
+    the lock during the Gemini HTTP call, then re-acquires the lock and aborts if the
+    item was deleted or already received an ``"exact"`` price in the interim. Updates
+    both the active item and ``data["history"]``, then persists to `.storage`.
+
+    Args:
+        hass: Active Home Assistant instance.
+        item_id: Target active item ID in ``data["items"]``.
+
+    Returns:
+        None
+    """
     try:
         async with _get_lock(hass):
             data = await _load_data(hass)
@@ -1964,6 +2458,7 @@ async def _bg_auto_price_item(hass: HomeAssistant, item_id: str) -> None:
                 return
             sp = dict(target.get("store_prices") or {})
             for sid, sp_entry in (res.get("store_prices") or {}).items():
+                # Never clobber an exact per-store price with a background AI estimate.
                 if sid not in sp or sp[sid].get("source") != "exact":
                     sp[sid] = sp_entry
             target["store_prices"] = sp
@@ -2000,7 +2495,18 @@ async def _suggest_meal_items_gemini(
     meal: str,
     stores_cfg: list[dict[str, str]],
 ) -> tuple[list[dict[str, Any]], str | None]:
-    """Ask Gemini for a structured grocery ingredient list with aisles and estimated prices for a meal."""
+    """Ask Gemini for a structured grocery ingredient list for a meal name.
+
+    Args:
+        hass: Active Home Assistant instance.
+        meal: Free-text meal description (e.g. ``"Taco Tuesday"``).
+        stores_cfg: Configured store list from ``settings["stores"]``.
+
+    Returns:
+        tuple[list[dict[str, Any]], str | None]: ``(suggestions, error)`` where each
+        suggestion dict has ``name``, ``qty``, ``aisle``, ``est_price``, and
+        ``suggested_stores``. On failure, returns ``([], error_str)``.
+    """
     valid_ids = {s["id"] for s in stores_cfg}
     store_desc = ", ".join(f"{s['id']} ({s['name']})" for s in stores_cfg)
     region = env_config.SHOPPING_PRICE_REGION or "United States"
@@ -2044,6 +2550,7 @@ async def _suggest_meal_items_gemini(
         iprice = _parse_float(entry.get("est_price"))
         istores = _normalize_store_list(entry.get("suggested_stores"), valid_ids)
         if not istores:
+            # Ensure every suggestion has a default primary store when Gemini omits valid IDs.
             istores = ["market32"] if "market32" in valid_ids else ([stores_cfg[0]["id"]] if stores_cfg else [])
         out.append({
             "name": iname,
@@ -2071,7 +2578,17 @@ async def _enrich_from_open_food_facts(
     upc: str,
     slug: str,
 ) -> dict[str, Any]:
-    """Query Open Food Facts by UPC for official thumbnail + nutrition/ingredients/claims enrichment."""
+    """Query Open Food Facts by UPC for official product photo and nutrition metadata.
+
+    Args:
+        hass: Active Home Assistant instance.
+        upc: 8-14 digit barcode string.
+        slug: Deterministic filename stem used when caching the product image locally.
+
+    Returns:
+        dict[str, Any]: Parsed Open Food Facts payload from
+        ``barcodes_conn.async_lookup_open_food_facts`` (includes ``found`` flag).
+    """
     return await barcodes_conn.async_lookup_open_food_facts(hass, upc=upc, slug=slug, download_image=True)
 
 
@@ -2080,7 +2597,27 @@ async def async_lookup_upc_full(
     upc: str,
     data: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    """Multi-source UPC/EAN barcode lookup: Local History -> Open Food Facts -> UPCitemdb -> Open Products/Beauty Facts."""
+    """Resolve a UPC/EAN barcode via a 4-tier lookup cascade.
+
+    Order of sources:
+    1. Local ``data["history"]`` (0 ms, preserves exact per-store prices & ``us_item_id``).
+    2. Open Food Facts v2 API.
+    3. UPCitemdb API.
+    4. Open Products / Beauty Facts v2 APIs (delegated to ``barcodes_conn``).
+
+    Args:
+        hass: Active Home Assistant instance.
+        upc: Raw barcode string (non-digits stripped; must be 8-14 digits).
+        data: Optional pre-loaded storage snapshot; loaded under ``_get_lock(hass)``
+            if omitted.
+
+    Returns:
+        dict[str, Any] | None: Normalized product metadata dict (keys include ``source``,
+        ``name``, ``brand``, ``aisle``, ``stores``, ``price``, ``price_source``,
+        ``store_prices``, ``store_urls``, ``image_url``, ``upc``, ``us_item_id``,
+        ``department``, ``department_path``, ``nutrient_claims``, ``ingredients``,
+        ``allergens``), or ``None`` if invalid or not found across all sources.
+    """
     digits = re.sub(r"\D+", "", str(upc or ""))
     if not (8 <= len(digits) <= 14):
         return None
@@ -2156,7 +2693,23 @@ async def async_scan_image(
     image_b64: str,
     mode: str = "auto",
 ) -> dict[str, Any]:
-    """Scan a product photo, barcode, receipt, or handwritten list via Gemini Vision + Open Food Facts."""
+    """Scan a product photo, barcode, receipt, or handwritten list via Gemini Vision + UPC lookup.
+
+    Decodes the base64 payload (stripping optional ``data:image/...;base64,`` headers),
+    queries Gemini Vision outside ``_get_lock(hass)``, enriches any detected UPC via
+    ``async_lookup_upc_full``, and caches the uploaded JPEG under
+    ``www/hub/assets/shopping/`` for single-product/barcode scans lacking a catalog photo.
+
+    Args:
+        hass: Active Home Assistant instance.
+        image_b64: Base64-encoded image string or data URI (>= 128 decoded bytes).
+        mode: Optional scan hint (``"auto"``, ``"product"``, ``"barcode"``,
+            ``"receipt"``, or ``"list"``).
+
+    Returns:
+        dict[str, Any]: Dict with keys ``ok``, ``scan_type``, ``store_detected``,
+        ``items`` (list of normalized candidate item dicts), and ``error`` on failure.
+    """
     raw_b64 = str(image_b64 or "").strip()
     if not raw_b64:
         return {
@@ -2442,9 +2995,42 @@ def _add_or_merge_item_in_data(
     allergens: Any = None,
     added_by: str = "",
 ) -> tuple[dict[str, Any], bool, bool]:
-    """Add an item to data['items'] (or reactivate/merge existing match).
+    """Add an item to ``data["items"]`` or merge/reactivate an existing matching row.
 
-    Returns (item, is_new_for_todo, needs_auto_price).
+    Hydrates missing aisle, store, price, and nutrition metadata from ``data["history"]``,
+    merges into an existing item when normalized names match without conflicting brands
+    (reactivating checked items), and increments the corresponding history entry count.
+    Mutates ``data["items"]`` and ``data["history"]`` in place.
+
+    Args:
+        data: Mutable Shopping Hub storage dict (caller must hold ``_get_lock(hass)``).
+        raw_name: Item name (may contain a leading integer multiplier like ``"2x Milk"``).
+        explicit_qty: Explicit quantity string taking precedence over any name prefix.
+        aisle: Optional aisle ID override.
+        stores: Optional store IDs to assign or merge.
+        stores_provided: Distinguishes an explicit empty store list from omitted stores.
+        note: Optional item note.
+        price: Optional explicit unit price.
+        price_source: ``"exact"`` or ``"est"`` provenance for ``price``.
+        store_prices: Optional per-store price map to merge.
+        store_urls: Optional per-store product URL map to merge.
+        brand: Optional brand string.
+        image_url: Optional local or remote thumbnail URL.
+        upc: Optional 8-14 digit barcode string.
+        us_item_id: Optional retailer item identifier.
+        department: Optional department taxonomy string.
+        department_path: Optional list of taxonomy hierarchy segments.
+        nutrient_claims: Optional dietary/nutrient claims list or CSV.
+        ingredients: Optional ingredients text.
+        allergens: Optional allergens list or CSV.
+        added_by: Display name of the user/source adding the item.
+
+    Returns:
+        tuple[dict[str, Any], bool, bool]: ``(item, is_new_for_todo, needs_auto_price)``
+        where ``is_new_for_todo`` is ``True`` for newly created or reactivated-from-checked
+        items (signaling caller to mirror to ``todo.shopping_list``), and
+        ``needs_auto_price`` is ``True`` when the item has neither a base price nor
+        ``store_prices``.
     """
     valid_store_ids = {s["id"] for s in (data.get("settings", {}).get("stores") or [])}
     clean_raw_name = re.sub(r"\s+", " ", str(raw_name or "").strip())
@@ -2685,7 +3271,22 @@ async def async_bulk_add_items(
     raw_items: Any,
     added_by: str = "",
 ) -> dict[str, Any]:
-    """Add multiple items in one atomic transaction (from Meal-to-List or Scan review)."""
+    """Add multiple items in one atomic storage transaction (Meal-to-List or Scan review).
+
+    Persists all valid items under a single ``_get_lock(hass)`` acquisition, then runs
+    ``todo.shopping_list`` mirroring and up to 6 background Gemini auto-price tasks
+    outside the lock.
+
+    Args:
+        hass: Active Home Assistant instance.
+        raw_items: List of item dicts or JSON-encoded string representing that list.
+        added_by: Fallback user label applied to items lacking their own ``added_by``.
+
+    Returns:
+        dict[str, Any]: Full Shopping Hub payload from ``_build_payload`` with
+        ``action_result={"added_count": int, "added_ids": list[str], "items": list[dict]}``,
+        or ``ok=False`` on malformed JSON.
+    """
     if isinstance(raw_items, str):
         try:
             items_list = json.loads(raw_items)
@@ -2786,10 +3387,22 @@ def _add_snapshot_items_to_list(
     fallback_store: str = "",
     added_by: str = "",
 ) -> tuple[int, int, list[str], list[dict[str, Any]], list[str]]:
-    """Add snapshot items (from a basket or completed trip) onto data['items'].
+    """Replay snapshot items from a Starter Basket or completed trip onto ``data["items"]``.
 
-    Skips items already unchecked on the active list (merging store_override if given and missing).
-    Returns (added_count, skipped_count, todo_adds, todo_unchecks, bg_price_ids).
+    Skips items already unchecked on the active list (unless ``store_override`` adds a
+    missing store tag to the active row). Mutates ``data["items"]`` and ``data["history"]``
+    in place; callers must perform ``_save_data`` and post-lock todo/pricing side effects.
+
+    Args:
+        data: Mutable Shopping Hub storage dict (caller must hold ``_get_lock(hass)``).
+        snapshot_items: List of normalized item snapshots from a basket or trip record.
+        store_override: Optional store ID forcing every loaded item onto that store.
+        fallback_store: Optional store ID used only when a snapshot has no stores of its own.
+        added_by: User label recorded on newly created items.
+
+    Returns:
+        tuple[int, int, list[str], list[dict[str, Any]], list[str]]:
+        ``(added_count, skipped_count, todo_adds, todo_unchecks, bg_price_ids)``.
     """
     valid_store_ids = {s["id"] for s in (data.get("settings", {}).get("stores") or [])}
     eff_override = str(store_override or "").strip().lower()
@@ -2800,6 +3413,7 @@ def _add_snapshot_items_to_list(
         eff_fallback = ""
     auto_price_on = bool(data.get("settings", {}).get("auto_price", True))
 
+    # Index unchecked items so loading a basket/trip does not duplicate items already to buy.
     active_by_key: dict[str, dict[str, Any]] = {}
     for it in data.get("items") or []:
         if not it.get("checked"):
@@ -2835,6 +3449,7 @@ def _add_snapshot_items_to_list(
             skipped_count += 1
             continue
 
+        # Store precedence: explicit override > snapshot's own stores > basket fallback store.
         snap_stores = _normalize_store_list(snap.get("stores"), valid_store_ids)
         if eff_override:
             target_stores = [eff_override]
@@ -2896,7 +3511,21 @@ async def async_save_basket(
     hass: HomeAssistant,
     params: dict[str, Any],
 ) -> dict[str, Any]:
-    """Create or update a reusable Starter Basket from active/checked/all items, a trip, or explicit items."""
+    """Create or update a reusable Starter Basket in ``shopping_hub.json``.
+
+    Supports sourcing basket items from explicit ``items``/``items_json``, a completed
+    ``trip_id`` (when ``source="trip"``), a specific ``ids`` subset, or the ``active``,
+    ``checked``, or ``all`` list subsets. Persists under ``_get_lock(hass)``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        params: Parameter dict supporting ``name``, ``emoji``, ``store``, ``source``,
+            ``trip_id``, ``basket_id`` (for updates), ``ids``, and ``items``/``items_json``.
+
+    Returns:
+        dict[str, Any]: Full Shopping Hub payload from ``_build_payload`` with
+        ``action_result={"basket": dict}``, or ``ok=False`` with ``error`` on validation failure.
+    """
     bname = str(params.get("name") or "").strip()
     emoji = str(params.get("emoji") or "").strip() or "🧺"
     raw_store = str(params.get("store") or "").strip().lower()
@@ -3023,14 +3652,33 @@ _parse_iso_date_str = mealie_conn.parse_iso_date_str
 
 
 def _format_qty_num(val: float) -> str:
-    """Format a numeric quantity cleanly, dropping integer '.0' and trailing decimal zeros."""
+    """Format a numeric recipe quantity cleanly, dropping ``.0`` and trailing zeros.
+
+    Args:
+        val: Numeric ingredient quantity.
+
+    Returns:
+        str: Compact numeric string (e.g. ``2.0 -> "2"``, ``1.50 -> "1.5"``).
+    """
     if abs(val - round(val)) < 1e-6:
         return str(int(round(val)))
     return f"{val:.2f}".rstrip("0").rstrip(".")
 
 
 def _parse_fraction_str(token: str) -> float | None:
-    """Parse Unicode fractions, mixed numbers, slash fractions, ranges, or decimals into a positive float."""
+    """Parse a recipe quantity expression into a positive float.
+
+    Supports Unicode vulgar fractions (``"½"``, ``"1½"``), mixed numbers (``"1 1/2"``),
+    slash fractions (``"3/4"``), numeric ranges (``"1-2"``, taking the lower bound),
+    and plain decimals.
+
+    Args:
+        token: Raw quantity token string.
+
+    Returns:
+        float | None: Positive float rounded to 3 decimals, or ``None`` if unparseable
+        or non-positive.
+    """
     s = str(token or "").strip()
     if not s:
         return None
@@ -3077,7 +3725,15 @@ def _parse_fraction_str(token: str) -> float | None:
 
 
 def _singular_plural_variants(name: str) -> list[str]:
-    """Generate simple singular/plural normalized keys for fuzzy ingredient matching."""
+    """Generate simple singular and plural normalized keys for fuzzy ingredient matching.
+
+    Args:
+        name: Raw ingredient or product name.
+
+    Returns:
+        list[str]: Candidate normalized keys (original form plus naive ``-ies``/``-es``/``-s``
+        transformations), or ``[]`` for empty input.
+    """
     k = _norm_key(name)
     if not k:
         return []
@@ -3097,7 +3753,14 @@ def _singular_plural_variants(name: str) -> list[str]:
 
 
 def _clean_ingredient_match_name(name: str) -> str:
-    """Strip parenthetical notes and comma-separated prep phrases for catalog/list matching."""
+    """Strip parenthetical notes and comma-separated prep phrases for catalog matching.
+
+    Args:
+        name: Raw ingredient name (e.g. ``"chicken breast (boneless), diced"``).
+
+    Returns:
+        str: Cleaned base ingredient name (e.g. ``"chicken breast"``).
+    """
     s = re.sub(r"\([^)]*\)", " ", str(name or ""))
     s = s.split(",")[0]
     s = re.sub(r"\s+", " ", s).strip()
@@ -3105,7 +3768,15 @@ def _clean_ingredient_match_name(name: str) -> str:
 
 
 def _is_on_active_list(name: str, active_keys: set[str]) -> bool:
-    """Return True if an ingredient matches any active unchecked item across cleaned/plural variants."""
+    """Check whether an ingredient matches any active unchecked item on the shopping list.
+
+    Args:
+        name: Ingredient name to probe.
+        active_keys: Set of normalized keys for currently unchecked active list items.
+
+    Returns:
+        bool: ``True`` if any raw/cleaned singular/plural variant is in ``active_keys``.
+    """
     if not active_keys:
         return False
     for candidate in (name, _clean_ingredient_match_name(name)):
@@ -3116,7 +3787,15 @@ def _is_on_active_list(name: str, active_keys: set[str]) -> bool:
 
 
 def _lookup_history_match(name: str, history_map: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
-    """Find a matching local product history entry using cleaned and singular/plural variants."""
+    """Find a matching local product history entry using cleaned and singular/plural variants.
+
+    Args:
+        name: Ingredient name to look up.
+        history_map: ``data["history"]`` dict keyed by normalized product name.
+
+    Returns:
+        dict[str, Any] | None: First matching history dict, or ``None`` if absent.
+    """
     if not history_map:
         return None
     for candidate in (name, _clean_ingredient_match_name(name)):
@@ -3128,7 +3807,16 @@ def _lookup_history_match(name: str, history_map: dict[str, dict[str, Any]]) -> 
 
 
 def _parse_freeform_ingredient_text(text: str) -> tuple[str, str, float, str]:
-    """Parse '1 1/2 lbs chicken breast, diced' into (name, qty, qty_num, unit)."""
+    """Parse a freeform recipe ingredient string into name, formatted qty, numeric qty, and unit.
+
+    Args:
+        text: Unstructured ingredient line such as ``"1 1/2 lbs chicken breast, diced"``.
+
+    Returns:
+        tuple[str, str, float, str]: ``(name, qty_str, qty_num, unit)`` where ``qty_num``
+        defaults to ``1.0`` and ``qty_str``/``unit`` default to ``""`` when no leading
+        quantity is recognized.
+    """
     s = re.sub(r"\s+", " ", str(text or "").strip())
     if not s:
         return "", "", 1.0, ""
@@ -3187,7 +3875,22 @@ def _parse_mealie_ingredient(
     active_keys: set[str],
     history_map: dict[str, dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """Safely normalize a Mealie v3 recipeIngredient entry (dict or string)."""
+    """Normalize a Mealie v3 ``recipeIngredient`` entry and enrich it from local data.
+
+    Handles both structured Mealie objects (with ``food``/``unit``/``quantity``) and
+    unparsed URL-imported strings/dicts, skipping pure section headers, and annotating
+    aisle, historical price/stores, and ``already_on_list`` state.
+
+    Args:
+        raw_ing: Mealie ingredient dict or freeform string.
+        active_keys: Set of normalized keys currently unchecked on ``data["items"]``.
+        history_map: ``data["history"]`` dict for aisle/price/store hydration.
+
+    Returns:
+        dict[str, Any] | None: Ingredient dict (keys: ``raw``, ``name``, ``qty``,
+        ``qty_num``, ``unit``, ``aisle``, ``price``, ``stores``, ``already_on_list``),
+        or ``None`` for empty or header-only entries.
+    """
     if isinstance(raw_ing, str):
         raw_text = re.sub(r"\s+", " ", raw_ing.strip())
         if not raw_text:
@@ -3272,7 +3975,19 @@ def _normalize_mealie_recipe_detail(
     active_keys: set[str],
     history_map: dict[str, dict[str, Any]],
 ) -> dict[str, Any]:
-    """Normalize a Mealie v3 recipe object and annotate parsed ingredients with aisle, price, and active-list flags."""
+    """Normalize a Mealie v3 recipe object with enriched ingredients and instructions.
+
+    Args:
+        raw: Raw recipe dict returned by the Mealie API.
+        active_keys: Set of normalized active list keys for ``already_on_list`` tagging.
+        history_map: ``data["history"]`` dict for aisle/price/store lookup.
+
+    Returns:
+        dict[str, Any]: Normalized recipe detail dict with keys ``id``, ``slug``, ``name``,
+        ``description``, ``recipeServings``, ``totalTime``, ``prepTime``, ``cookTime``,
+        ``image_url``, ``orgURL``, ``tags``, ``categories``, ``instructions``, and
+        ``ingredients``.
+    """
     summary = _normalize_mealie_recipe_summary(raw)
     raw_inst = raw.get("recipeInstructions") or []
     instructions: list[str] = []
@@ -3312,7 +4027,15 @@ def _normalize_mealie_recipe_detail(
 
 
 async def _handle_mealie_image(hass: HomeAssistant, recipe_id: str) -> web.Response:
-    """Proxy a Mealie recipe image with Bearer auth and HTTP caching."""
+    """Proxy a Mealie recipe image with Bearer authentication and 1-hour HTTP caching.
+
+    Args:
+        hass: Active Home Assistant instance.
+        recipe_id: Mealie recipe UUID.
+
+    Returns:
+        web.Response: Image binary response (HTTP 200) or 404 text response on failure.
+    """
     img_bytes, content_type, err = await mealie_conn.async_mealie_fetch_image(hass, recipe_id)
     if img_bytes:
         return web.Response(
@@ -3324,11 +4047,28 @@ async def _handle_mealie_image(hass: HomeAssistant, recipe_id: str) -> web.Respo
 
 
 async def _cmd_mealie_status(hass: HomeAssistant) -> dict[str, Any]:
+    """Return live Mealie connectivity, configuration, and recipe count status.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        dict[str, Any]: Status payload delegated directly from ``mealie_conn.async_get_status``.
+    """
     return await mealie_conn.async_get_status(hass)
 
 
 async def _cmd_mealie_recipes(hass: HomeAssistant, params: dict[str, Any]) -> dict[str, Any]:
-    """Search or paginate Mealie recipes with clamped page/per_page bounds."""
+    """Search or paginate Mealie recipes with clamped ``page`` and ``per_page`` bounds.
+
+    Args:
+        hass: Active Home Assistant instance.
+        params: Query params supporting ``q``/``search``, ``page`` (>= 1), and
+            ``per_page`` (clamped to ``1..100``, default 30).
+
+    Returns:
+        dict[str, Any]: Paginated recipe summary dict from ``mealie_conn.async_list_recipes``.
+    """
     q = str(params.get("q") or params.get("search") or "").strip()
     try:
         page = max(1, int(params.get("page") or 1))
@@ -3342,7 +4082,18 @@ async def _cmd_mealie_recipes(hass: HomeAssistant, params: dict[str, Any]) -> di
 
 
 async def _cmd_mealie_recipe_detail(hass: HomeAssistant, slug: str) -> dict[str, Any]:
-    """Fetch a Mealie recipe by slug and enrich ingredients against the active shopping list and history."""
+    """Fetch a Mealie recipe by slug and annotate ingredients against local list and catalog.
+
+    Fetches from Mealie outside ``_get_lock(hass)``, then snapshots active item keys and
+    ``data["history"]`` under the lock for ingredient matching.
+
+    Args:
+        hass: Active Home Assistant instance.
+        slug: Mealie recipe slug or ID.
+
+    Returns:
+        dict[str, Any]: ``{"ok": True, "recipe": dict}`` or ``{"ok": False, "error": str}``.
+    """
     ok, res = await mealie_conn.async_get_recipe(hass, slug, timeout=15.0)
     if not ok or not isinstance(res, dict):
         return {"ok": False, "error": str(res or "Recipe not found")}
@@ -3357,7 +4108,17 @@ async def _cmd_mealie_recipe_detail(hass: HomeAssistant, slug: str) -> dict[str,
 
 
 async def _cmd_mealie_import_url(hass: HomeAssistant, url: str) -> dict[str, Any]:
-    """Import a recipe URL into Mealie and return its normalized detail payload."""
+    """Import a recipe URL into Mealie and return its normalized detail payload.
+
+    Args:
+        hass: Active Home Assistant instance.
+        url: Source recipe webpage URL to scrape in Mealie.
+
+    Returns:
+        dict[str, Any]: ``{"ok": True, "slug": str, "recipe": dict}`` (falling back to a
+        minimal ``{"slug": slug, "name": slug}`` if the follow-up detail fetch fails), or
+        ``{"ok": False, "error": str}``.
+    """
     ok, slug, err = await mealie_conn.async_import_recipe_url(hass, url, include_tags=True, timeout=30.0)
     if not ok:
         return {"ok": False, "error": err}
@@ -3373,6 +4134,15 @@ async def _cmd_mealie_import_url(hass: HomeAssistant, url: str) -> dict[str, Any
 
 
 async def _cmd_mealie_mealplan(hass: HomeAssistant, params: dict[str, Any]) -> dict[str, Any]:
+    """List scheduled Mealie meal-plan entries across an optional date range.
+
+    Args:
+        hass: Active Home Assistant instance.
+        params: Query params supporting optional ISO ``start_date`` and ``end_date``.
+
+    Returns:
+        dict[str, Any]: Meal-plan payload from ``mealie_conn.async_list_mealplan``.
+    """
     return await mealie_conn.async_list_mealplan(
         hass,
         start_date=params.get("start_date"),
@@ -3381,7 +4151,16 @@ async def _cmd_mealie_mealplan(hass: HomeAssistant, params: dict[str, Any]) -> d
 
 
 async def _cmd_mealie_mealplan_add(hass: HomeAssistant, params: dict[str, Any]) -> dict[str, Any]:
-    """Schedule a recipe or free-text meal entry on the Mealie meal plan."""
+    """Schedule a recipe or free-text meal entry on the Mealie meal plan.
+
+    Args:
+        hass: Active Home Assistant instance.
+        params: Payload supporting ``date``, ``entry_type``/``entryType`` (default
+            ``"dinner"``), ``recipe_id``/``recipeId``, ``title``, and ``text``.
+
+    Returns:
+        dict[str, Any]: Creation result from ``mealie_conn.async_add_mealplan``.
+    """
     return await mealie_conn.async_add_mealplan(
         hass,
         entry_date=params.get("date"),
@@ -3393,11 +4172,35 @@ async def _cmd_mealie_mealplan_add(hass: HomeAssistant, params: dict[str, Any]) 
 
 
 async def _cmd_mealie_mealplan_delete(hass: HomeAssistant, plan_id: Any) -> dict[str, Any]:
+    """Delete a scheduled meal-plan entry from Mealie by ID.
+
+    Args:
+        hass: Active Home Assistant instance.
+        plan_id: Mealie meal-plan entry ID.
+
+    Returns:
+        dict[str, Any]: Deletion result from ``mealie_conn.async_delete_mealplan``.
+    """
     return await mealie_conn.async_delete_mealplan(hass, plan_id)
 
 
 async def _cmd_mealie_mealplan_ingredients(hass: HomeAssistant, params: dict[str, Any]) -> dict[str, Any]:
-    """Aggregate and deduplicate ingredients across all Mealie meal-plan recipes in a date window."""
+    """Aggregate and deduplicate ingredients across Mealie meal-plan recipes in a date window.
+
+    Defaults to a 14-day window starting today (clamped to <= 60 days), batch-fetches
+    unique referenced recipes concurrently outside ``_get_lock(hass)``, snapshots active
+    list and catalog under the lock, merges identical ingredients (summing compatible
+    units or concatenating incompatible units), and sorts results by aisle order.
+
+    Args:
+        hass: Active Home Assistant instance.
+        params: Query params supporting optional ISO ``start_date`` and ``end_date``.
+
+    Returns:
+        dict[str, Any]: Dict with keys ``ok``, ``start_date``, ``end_date``,
+        ``recipes_count``, ``recipe_names``, ``ingredients`` (list of aggregated
+        ingredient dicts), and ``error`` on Mealie fetch failure.
+    """
     # Default to a 14-day window when no dates are given; clamp spans to <= 60 days to bound Mealie fetches.
     today = now_ny().date()
     start_d = _parse_iso_date_str(params.get("start_date")) or today
@@ -3456,6 +4259,7 @@ async def _cmd_mealie_mealplan_ingredients(hass: HomeAssistant, params: dict[str
             "ingredients": [],
         }
 
+    # Fetch full recipe details concurrently outside shopping_lock before snapshotting local data.
     fetched_recipes = await mealie_conn.async_fetch_recipes_batch(
         hass,
         [s for s, _ in unique_targets],
@@ -3547,7 +4351,22 @@ async def async_mealie_save_recipe(
     ingredients: Any = None,
     instructions: Any = None,
 ) -> dict[str, Any]:
-    """Create a recipe in Mealie v3 and populate its ingredients, servings, and instructions."""
+    """Create a recipe in Mealie v3 and populate its ingredients, servings, and instructions.
+
+    Delegates directly to ``mealie_conn.async_save_recipe`` (invoked from both HTTP
+    ``cmd=mealie_save_recipe`` and the ``home_hub.shopping_mealie_save`` WS service).
+
+    Args:
+        hass: Active Home Assistant instance.
+        name: Recipe title.
+        description: Optional recipe summary/description.
+        servings: Optional serving count (int/float/str).
+        ingredients: Optional list or newline-delimited string of ingredient lines.
+        instructions: Optional list or newline-delimited string of instruction steps.
+
+    Returns:
+        dict[str, Any]: Save response dict from ``mealie_conn.async_save_recipe``.
+    """
     return await mealie_conn.async_save_recipe(
         hass,
         name=name,
@@ -3589,7 +4408,21 @@ _IMPORT_CSV_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
 
 
 def _clean_imported_product_name(raw_name: Any, existing_qty: str = "") -> tuple[str, str]:
-    """Clean verbose retailer product titles while preserving clear item recognition."""
+    """Clean verbose retailer product titles while rejecting receipt/UI noise lines.
+
+    Filters out totals/fees/UI labels (``_IMPORT_NOISE_EXACT``), pure numbers/symbols,
+    and ``"+N more"`` counters; trims long trailing packaging boilerplate; and caps
+    titles at 96 characters on a word/comma boundary.
+
+    Args:
+        raw_name: Raw product title string from an import payload.
+        existing_qty: Preserved on rejected lines; accepted imports always normalize
+            ``qty`` to ``"1"`` so package sizes are never treated as counts.
+
+    Returns:
+        tuple[str, str]: ``(cleaned_name, qty_str)`` where ``cleaned_name`` is ``""``
+        when the line should be discarded.
+    """
     s = re.sub(r"\s+", " ", str(raw_name or "").strip())
     s = s.strip("•-*|>· ")
     if not s or len(s) < 2:
@@ -3627,7 +4460,16 @@ def _clean_imported_product_name(raw_name: Any, existing_qty: str = "") -> tuple
 
 
 def _extract_price_any(raw_val: Any) -> float | None:
-    """Recursively extract a sane positive USD price (< $5,000) from nested retailer dicts, numbers, or strings."""
+    """Recursively extract a sane positive USD price (< $5,000) from heterogeneous values.
+
+    Args:
+        raw_val: Nested retailer price dict (checking ``price``, ``currentPrice``,
+            ``unitPrice``, ``priceString``, ``amount``, ``value``), number, or formatted
+            currency string.
+
+    Returns:
+        float | None: Price rounded to 2 decimals if ``0 < price < 5000``, else ``None``.
+    """
     if raw_val is None or isinstance(raw_val, bool):
         return None
     if isinstance(raw_val, dict):
@@ -3654,7 +4496,17 @@ def _extract_price_any(raw_val: Any) -> float | None:
 
 
 def _is_zero_count(raw_val: Any) -> bool:
-    """Return True when an imported purchase count is explicitly zero (marks a price-refresh-only record)."""
+    """Check whether an imported purchase count is explicitly zero.
+
+    Explicit zero marks a bookmarklet price-refresh-only record that should update
+    store prices without inflating purchase counts or auto-promoting staples.
+
+    Args:
+        raw_val: Raw count field from an imported record.
+
+    Returns:
+        bool: ``True`` if ``raw_val`` represents numeric ``0`` or ``"0"``.
+    """
     if raw_val is None or isinstance(raw_val, bool):
         return False
     if isinstance(raw_val, (int, float)):
@@ -3663,7 +4515,15 @@ def _is_zero_count(raw_val: Any) -> bool:
 
 
 def _extract_count_int(raw_val: Any, default: int = 1) -> int:
-    """Parse a clamped integer purchase count (1..999) from numeric or string import fields."""
+    """Parse a clamped integer purchase count (``1..999``) from an import field.
+
+    Args:
+        raw_val: Numeric or string count field.
+        default: Fallback returned when ``raw_val`` is missing, boolean, or unparseable.
+
+    Returns:
+        int: Clamped integer purchase count in ``1..999`` (or ``default``).
+    """
     if raw_val is None or isinstance(raw_val, bool):
         return default
     if isinstance(raw_val, (int, float)):
@@ -3679,7 +4539,19 @@ def _extract_count_int(raw_val: Any, default: int = 1) -> int:
 
 
 def _dedupe_and_finalize_imported_items(raw_records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Deduplicate imported records by name, retailer us_item_id, or canonical UPC and merge counts/prices/metadata."""
+    """Deduplicate imported records across name, ``us_item_id``, and canonical UPC.
+
+    Merges purchase counts (summing normal records, preserving ``price_refresh_only``
+    records without inflating counts), keeps the lowest or refreshed price, fills
+    missing brand/department/image/URL/UPC/claims/allergens, and sorts by count desc.
+
+    Args:
+        raw_records: List of pre-mapped import record dicts.
+
+    Returns:
+        list[dict[str, Any]]: Deduplicated, finalized import item dicts sorted by
+        ``(-count, name.lower())``.
+    """
     agg: dict[str, dict[str, Any]] = {}
     by_us_id: dict[str, str] = {}
     by_upc: dict[str, str] = {}
@@ -3818,7 +4690,20 @@ def _normalize_json_item_dict(
     *,
     default_price_refresh_only: bool = False,
 ) -> dict[str, Any] | None:
-    """Map heterogeneous retailer or bookmarklet JSON item shapes into a canonical import record."""
+    """Map heterogeneous retailer or bookmarklet JSON item shapes into a canonical record.
+
+    Inspects camelCase/snake_case aliases and nested ``productInfo`` / ``imageInfo``
+    containers used by Walmart, Target, and bookmarklet scrapers.
+
+    Args:
+        entry: Raw product JSON object.
+        default_price_refresh_only: Default ``price_refresh_only`` flag inherited from
+            the enclosing JSON envelope when omitted on individual items.
+
+    Returns:
+        dict[str, Any] | None: Canonical pre-deduplication import dict, or ``None`` if
+        ``entry`` is not a dict or lacks both a product name and ``us_item_id``.
+    """
     if not isinstance(entry, dict):
         return None
     name = (
@@ -3950,7 +4835,17 @@ def _normalize_json_item_dict(
 
 
 def _parse_json_history_items(parsed: Any) -> list[dict[str, Any]]:
-    """Extract, normalize, and deduplicate product entries from list, wrapped, or single-object JSON."""
+    """Extract, normalize, and deduplicate product entries from decoded JSON structures.
+
+    Accepts a top-level list, an envelope dict containing ``items``, ``orders[].items``,
+    ``products``, ``data``, or ``history``, or a single product object dict.
+
+    Args:
+        parsed: JSON-decoded Python object.
+
+    Returns:
+        list[dict[str, Any]]: Deduplicated list of finalized import records.
+    """
     raw_entries: list[dict[str, Any]] = []
     top_price_refresh_only = False
     if isinstance(parsed, list):
@@ -3986,7 +4881,16 @@ def _parse_json_history_items(parsed: Any) -> list[dict[str, Any]]:
 
 
 def _parse_csv_history_items(text: str) -> list[dict[str, Any]] | None:
-    """Parse CSV or TSV purchase exports using header aliases; return None if no recognized header is found."""
+    """Parse CSV or TSV purchase history exports using header-alias resolution.
+
+    Args:
+        text: Raw tabular text (comma- or tab-delimited, at least 2 non-empty lines).
+
+    Returns:
+        list[dict[str, Any]] | None: Deduplicated import records when a recognized
+        ``name`` column header is present, or ``None`` if ``text`` is not a recognized
+        CSV/TSV table (signaling the caller to fall through to Gemini text extraction).
+    """
     lines = [ln for ln in text.splitlines() if ln.strip()]
     if len(lines) < 2:
         return None
@@ -4006,6 +4910,14 @@ def _parse_csv_history_items(text: str) -> list[dict[str, Any]] | None:
                 field_map[norm_fn] = fn
 
         def _find_col(canonical: str) -> str | None:
+            """Return the original CSV header name matching the first known alias for ``canonical``.
+
+            Args:
+                canonical: Logical field name key in ``_IMPORT_CSV_HEADER_ALIASES``.
+
+            Returns:
+                str | None: Original CSV column name if present, else ``None``.
+            """
             for alias in _IMPORT_CSV_HEADER_ALIASES[canonical]:
                 if alias in field_map:
                     return field_map[alias]
@@ -4059,7 +4971,19 @@ def _parse_csv_history_items(text: str) -> list[dict[str, Any]] | None:
 
 
 async def _parse_raw_text_history_gemini(hass: HomeAssistant, text: str) -> tuple[list[dict[str, Any]], str | None]:
-    """Use Gemini to extract and deduplicate purchased items from unstructured pasted order/receipt text."""
+    """Use Gemini to extract and deduplicate purchased items from pasted order/receipt text.
+
+    Truncates input to 35,000 characters, calls ``gemini_conn.async_gemini_generate_json``,
+    and normalizes/deduplicates the returned items via ``_parse_json_history_items``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        text: Unstructured pasted order history or receipt text.
+
+    Returns:
+        tuple[list[dict[str, Any]], str | None]: ``(items, error)`` where ``error`` is
+        ``None`` on success.
+    """
     snippet = str(text or "").strip()[:35000]
     if not snippet:
         return [], "Import payload is empty"
@@ -4104,7 +5028,17 @@ def _extract_payload_source_store(
     payload: Any,
     valid_store_ids: set[str],
 ) -> tuple[str, bool]:
-    """Return (valid_store_id_from_source, has_non_empty_raw_text) for JSON dict payloads."""
+    """Inspect a JSON import envelope for an embedded store ID and ``raw_text`` fallback.
+
+    Maps legacy ``pricechopper`` aliases onto ``market32`` when configured.
+
+    Args:
+        payload: Import payload dict or JSON string.
+        valid_store_ids: Whitelist of configured store IDs.
+
+    Returns:
+        tuple[str, bool]: ``(valid_store_id, has_non_empty_raw_text)``.
+    """
     parsed_obj: dict[str, Any] | None = None
     if isinstance(payload, dict):
         parsed_obj = payload
@@ -4139,7 +5073,21 @@ async def _parse_history_import_payload(
     hass: HomeAssistant,
     payload: Any,
 ) -> tuple[list[dict[str, Any]], str, str | None]:
-    """Parse JSON, CSV, or raw pasted order history text into normalized history items."""
+    """Auto-detect and parse JSON, CSV/TSV, or raw pasted text purchase history payloads.
+
+    Tries structured JSON first (falling back to embedded ``raw_text`` via Gemini if the
+    JSON envelope carried unstructured text), then CSV/TSV headers, and finally Gemini
+    text extraction.
+
+    Args:
+        hass: Active Home Assistant instance.
+        payload: Dict, list, JSON string, CSV/TSV string, or freeform pasted text.
+
+    Returns:
+        tuple[list[dict[str, Any]], str, str | None]:
+        ``(items, parse_mode, error)`` where ``parse_mode`` is one of
+        ``"none"``, ``"json"``, ``"csv"``, or ``"text_ai"``.
+    """
     if payload is None:
         return [], "none", "No import payload provided"
 
@@ -4148,6 +5096,7 @@ async def _parse_history_import_payload(
         if items:
             return items, "json", None
         if isinstance(payload, dict):
+            # Support bookmarklet payloads that wrap raw page text under {"source": ..., "raw_text": ...}.
             wrapped_raw_text = str(payload.get("raw_text") or "").strip()
             if wrapped_raw_text:
                 ai_items, ai_err = await _parse_raw_text_history_gemini(hass, wrapped_raw_text)
@@ -4208,7 +5157,24 @@ async def _fetch_history_thumbnail(
     asset_path: str,
     local_url: str,
 ) -> None:
-    """Download and cache a single product thumbnail under a shared concurrency semaphore."""
+    """Download and locally cache a single product thumbnail under a shared semaphore.
+
+    Writes validated image bytes (512 B .. 3 MB) to ``asset_path`` via the executor and
+    records ``cached_map[norm_key] = local_url`` on success. Errors are logged and ignored.
+
+    Args:
+        hass: Active Home Assistant instance.
+        sem: Concurrency limiter shared across the thumbnail batch.
+        session: Pooled ``aiohttp.ClientSession``.
+        cached_map: Output dict mapping ``norm_key`` to cached ``/local/hub/...`` URL.
+        norm_key: Normalized catalog key for the product.
+        remote_url: Source HTTPS thumbnail URL.
+        asset_path: Destination filesystem path under ``www/hub/assets/shopping/``.
+        local_url: Public ``/local/hub/assets/shopping/<slug>.jpg`` URL stored on success.
+
+    Returns:
+        None
+    """
     async with sem:
         try:
             async with session.get(
@@ -4232,7 +5198,18 @@ async def _download_history_thumbnails(
     hass: HomeAssistant,
     candidates: list[tuple[str, str]],
 ) -> dict[str, str]:
-    """Download up to 40 remote product thumbnails concurrently into www/hub/assets/shopping/."""
+    """Download up to 40 uncached remote product thumbnails concurrently (6 at a time).
+
+    Reuses already-cached files on disk under ``www/hub/assets/shopping/`` without
+    re-fetching. Must be invoked outside ``_get_lock(hass)``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        candidates: List of ``(norm_key, remote_url)`` pairs to cache.
+
+    Returns:
+        dict[str, str]: Mapping of ``norm_key`` to local ``/local/hub/assets/shopping/...`` URL.
+    """
     cached_map: dict[str, str] = {}
     to_download: list[tuple[str, str, str, str]] = []
 
@@ -4266,7 +5243,14 @@ async def _download_history_thumbnails(
 # ---------------------------------------------------------------------------
 
 def _index_history_by_us_item_id(history_map: dict[str, Any]) -> dict[str, tuple[str, dict[str, Any]]]:
-    """Index history entries by normalized retailer us_item_id -> (history_key, entry)."""
+    """Build a lookup index from normalized retailer ``us_item_id`` to ``(history_key, entry)``.
+
+    Args:
+        history_map: ``data["history"]`` dict keyed by normalized product name.
+
+    Returns:
+        dict[str, tuple[str, dict[str, Any]]]: First-seen mapping per ``us_item_id``.
+    """
     out: dict[str, tuple[str, dict[str, Any]]] = {}
     for hk, hv in history_map.items():
         if not isinstance(hv, dict):
@@ -4278,7 +5262,15 @@ def _index_history_by_us_item_id(history_map: dict[str, Any]) -> dict[str, tuple
 
 
 def _index_history_by_upc(history_map: dict[str, Any]) -> dict[str, tuple[str, dict[str, Any]]]:
-    """Index history entries across raw, canonical, and zero-padded UPC/EAN variants."""
+    """Build a lookup index across raw, canonical, and zero-padded UPC/EAN variants.
+
+    Args:
+        history_map: ``data["history"]`` dict keyed by normalized product name.
+
+    Returns:
+        dict[str, tuple[str, dict[str, Any]]]: First-seen mapping from any 8-14 digit
+        UPC/EAN variant to ``(history_key, entry)``.
+    """
     out: dict[str, tuple[str, dict[str, Any]]] = {}
     for hk, hv in history_map.items():
         if not isinstance(hv, dict):
@@ -4301,7 +5293,18 @@ def _compute_price_change_diff(
     store_id: str,
     new_price: float | None,
 ) -> tuple[float | None, float, bool]:
-    """Compare a newly imported store price against stored price, flagging deltas >= $0.01."""
+    """Compare a newly imported store price against the stored price, flagging deltas >= $0.01.
+
+    Prefers the existing entry's per-store price for ``store_id`` over its base ``price``.
+
+    Args:
+        existing: Existing history entry dict, or ``None`` for a new product.
+        store_id: Target store ID being imported.
+        new_price: Newly imported unit price, or ``None``.
+
+    Returns:
+        tuple[float | None, float, bool]: ``(prev_price, diff_dollars, price_changed)``.
+    """
     prev_price: float | None = None
     if isinstance(existing, dict):
         ex_sp_map = existing.get("store_prices") if isinstance(existing.get("store_prices"), dict) else {}
@@ -4325,7 +5328,18 @@ def _compute_price_change_diff(
 
 
 async def _cmd_walmart_ids(hass: HomeAssistant) -> dict[str, Any]:
-    """Return ALL history + active items that have a non-empty us_item_id (uncapped)."""
+    """Return all deduplicated ``us_item_id`` records across active items and history (uncapped).
+
+    Prioritizes unchecked active items, then checked items, then history sorted by
+    purchase count and recency so bookmarklet price sweeps refresh active needs first.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        dict[str, Any]: ``{"ok": True, "count": int, "us_item_ids": list[str],
+        "items": list[{"us_item_id": str, "name": str, "price": float | None}]}``.
+    """
     async with _get_lock(hass):
         data = await _load_data(hass)
 
@@ -4334,6 +5348,14 @@ async def _cmd_walmart_ids(hass: HomeAssistant) -> dict[str, Any]:
     seen_ids: set[str] = set()
 
     def _collect_entry(entry: Any) -> None:
+        """Append ``entry`` to ``us_item_ids`` and ``items_out`` if it has an unseen ``us_item_id``.
+
+        Args:
+            entry: Candidate active-list or history product dict.
+
+        Returns:
+            None
+        """
         if not isinstance(entry, dict):
             return
         uid = _normalize_us_item_id(entry.get("us_item_id") or entry.get("usItemId"))
@@ -4352,6 +5374,7 @@ async def _cmd_walmart_ids(hass: HomeAssistant) -> dict[str, Any]:
             "price": wm_price,
         })
 
+    # Collect in priority order: unchecked list items -> checked cart items -> popular history.
     active_items = list(data.get("items") or [])
     for it in active_items:
         if isinstance(it, dict) and not it.get("checked"):
@@ -4374,7 +5397,18 @@ async def _cmd_walmart_ids(hass: HomeAssistant) -> dict[str, Any]:
 
 
 async def _cmd_sync_catalog(hass: HomeAssistant) -> dict[str, Any]:
-    """Return full deduplicated Walmart us_item_ids plus top 80 prioritized items for multi-store price sync."""
+    """Export all Walmart ``us_item_id``s plus the top 80 prioritized items for multi-store price sync.
+
+    Orders ``top_items`` by: (1) unchecked active list items, (2) staples by count/recency,
+    and (3) remaining highest-count history items, capped at 80 entries.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        dict[str, Any]: ``{"ok": True, "walmart_ids": list[str], "walmart_count": int,
+        "top_items": list[dict]}``.
+    """
     async with _get_lock(hass):
         data = await _load_data(hass)
 
@@ -4387,6 +5421,14 @@ async def _cmd_sync_catalog(hass: HomeAssistant) -> dict[str, Any]:
     seen_wm_ids: set[str] = set()
 
     def _collect_wm_id(entry: dict[str, Any]) -> None:
+        """Record a normalized, deduplicated Walmart ``us_item_id`` from ``entry``.
+
+        Args:
+            entry: Active-list or history product dict.
+
+        Returns:
+            None
+        """
         uid = _normalize_us_item_id(entry.get("us_item_id") or entry.get("usItemId"))
         if uid and uid not in seen_wm_ids:
             seen_wm_ids.add(uid)
@@ -4405,6 +5447,18 @@ async def _cmd_sync_catalog(hass: HomeAssistant) -> dict[str, Any]:
     seen_item_keys: set[str] = set()
 
     def _append_top_item(entry: dict[str, Any], fallback_hist: dict[str, Any] | None = None) -> None:
+        """Append a deduplicated summary dict to ``top_items`` (capped at 80 items).
+
+        Hydrates missing brand, UPC, aisle, stores, price, and ``is_staple`` from
+        ``fallback_hist`` when ``entry`` comes from the active list.
+
+        Args:
+            entry: Primary active-list or history product dict.
+            fallback_hist: Optional matching history entry for metadata backfill.
+
+        Returns:
+            None
+        """
         if len(top_items) >= 80:
             return
         name = str(entry.get("name") or "").strip()
@@ -4470,7 +5524,18 @@ async def _cmd_sync_catalog(hass: HomeAssistant) -> dict[str, Any]:
 
 
 async def _cmd_catalog(hass: HomeAssistant, params: dict[str, Any]) -> dict[str, Any]:
-    """Return the complete uncapped product catalog (with optional server-side filters & sorting)."""
+    """Return the complete uncapped product catalog with optional server-side filters and sorting.
+
+    Delegates filtering and sorting to ``helpers.shopping_helpers.filter_and_sort_catalog``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        params: Query params supporting ``q``, ``aisle``, ``store``, ``claim``,
+            ``staples_only``, ``priced_only``, and ``sort`` (default ``"popular"``).
+
+    Returns:
+        dict[str, Any]: ``{"ok": True, "total": int, "matched": int, "items": list[dict]}``.
+    """
     async with _get_lock(hass):
         data = await _load_data(hass)
 
@@ -4511,7 +5576,29 @@ async def async_import_history(
     download_thumbs: bool = True,
     dry_run: bool = False,
 ) -> dict[str, Any]:
-    """Import Walmart / store purchase history into data['history'] and sync fresh prices to active items."""
+    """Import retailer purchase history or live price sweeps into ``data["history"]`` and active items.
+
+    Reconciles imported records against existing history by normalized name, ``us_item_id``,
+    and canonical UPC. Uses a split-lock workflow: snapshots existing history for preview
+    and thumbnail planning under ``_get_lock(hass)``, downloads up to 40 missing thumbnails
+    outside the lock, then re-acquires the lock to commit idempotent updates (preserving
+    legacy single-store base prices, updating exact per-store prices, syncing active
+    unchecked items, and saving `.storage/home_hub.shopping_hub.json`).
+
+    Args:
+        hass: Active Home Assistant instance.
+        payload: JSON/CSV/raw-text import payload.
+        store_id: Target store ID (may be overridden by a valid ``source`` in ``payload``).
+        auto_staples: Auto-mark non-refresh items as staples once ``count >= staple_min_count``.
+        staple_min_count: Minimum purchase count for automatic staple promotion (>= 1).
+        download_thumbs: If ``True``, cache remote HTTPS thumbnails locally before commit.
+        dry_run: If ``True``, return summary and top-120 preview without mutating storage.
+
+    Returns:
+        dict[str, Any]: On ``dry_run`` or error, ``{"ok": bool, "dry_run": bool,
+        "summary": dict, "preview": list[dict], ...}``; on commit, ``{"ok": True,
+        "dry_run": False, "summary": dict, "status": full_payload}``.
+    """
     default_store_ids = {s["id"] for s in DEFAULT_STORES}
     raw_store_arg = str(store_id or "").strip().lower()
     clean_store = re.sub(r"[^a-z0-9_-]+", "", raw_store_arg) or "walmart"
@@ -5002,7 +6089,22 @@ async def async_enrich_product(
     hass: HomeAssistant,
     params: dict[str, Any],
 ) -> dict[str, Any]:
-    """Live Open Food Facts enrichment for an active item and/or history entry."""
+    """Enrich an active shopping item and/or catalog entry via live Open Food Facts lookup.
+
+    Uses a split-lock pattern: resolves the lookup UPC/name under ``_get_lock(hass)``,
+    queries Open Food Facts and caches its thumbnail outside the lock, then re-acquires
+    the lock to merge ingredients, allergens, nutrient claims, department/aisle, brand,
+    UPC, and image URL into both the active item and ``data["history"]``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        params: Lookup dict with at least one of ``id``, ``history_key``/``key``,
+            ``upc``, or ``name``.
+
+    Returns:
+        dict[str, Any]: ``{"ok": bool, "enriched": dict, "status": full_payload}``
+        (with ``error`` when no identifier is supplied or Open Food Facts has no match).
+    """
     item_id = str(params.get("id") or "").strip()
     history_key = _norm_key(params.get("history_key") or params.get("key") or "")
     in_upc = re.sub(r"\D+", "", str(params.get("upc") or ""))
@@ -5179,7 +6281,26 @@ def _purge_item_from_data(
     us_item_id: str = "",
     also_remove_active: bool = True,
 ) -> tuple[str, bool, list[dict[str, Any]]]:
-    """Permanently purge an item from data['history'] (by key/name/UPC/us_item_id) and optionally data['items']."""
+    """Permanently purge a product from ``data["history"]`` and optionally ``data["items"]``.
+
+    Transitively expands matching name keys, ``us_item_id``s, and UPC/EAN variants across
+    history entries so duplicate aliases and linked active rows are removed together.
+    Mutates ``data`` in place; callers must save and remove returned active items from
+    ``todo.shopping_list`` outside ``_get_lock(hass)``.
+
+    Args:
+        data: Mutable Shopping Hub storage dict.
+        key: Normalized history key or product name.
+        raw_key: Original unnormalized key from client params.
+        item_id: Optional active item ID to match in ``data["items"]``.
+        upc: Optional 8-14 digit barcode string to match across UPC variants.
+        us_item_id: Optional retailer item ID to match.
+        also_remove_active: If ``True``, also remove matching rows from ``data["items"]``.
+
+    Returns:
+        tuple[str, bool, list[dict[str, Any]]]:
+        ``(purged_key, removed_from_history, removed_active_items)``.
+    """
     hist = data.setdefault("history", {})
     items = data.get("items") or []
 
@@ -5196,6 +6317,14 @@ def _purge_item_from_data(
     target_upc_keys: set[str] = set()
 
     def _collect_upc_keys(raw_u: Any) -> None:
+        """Add raw, canonical, and zero-padded UPC/EAN variants to ``target_upc_keys``.
+
+        Args:
+            raw_u: Candidate barcode string or number.
+
+        Returns:
+            None
+        """
         d = re.sub(r"\D+", "", str(raw_u or ""))[:14]
         if 8 <= len(d) <= 14:
             target_upc_keys.add(d)
@@ -5294,7 +6423,32 @@ async def _dispatch_shopping_cmd(
     cmd: str,
     params: dict[str, Any],
 ) -> dict[str, Any]:
-    """Route Shopping Hub commands across barcode/AI scan, catalog import, Mealie, list CRUD, trips, baskets, and kids requests."""
+    """Route Shopping Hub commands across all backend workflows.
+
+    Handles barcode lookup & enrichment (``lookup_upc``, ``enrich_product``), Gemini
+    Vision scanning & AI tools (``scan``, ``meal_suggest``, ``price_lookup``), catalog
+    exports & imports (``walmart_ids``, ``sync_catalog``, ``catalog``, ``import_history``,
+    ``update_history``, ``delete_history``, ``toggle_staple``), Mealie recipes & meal
+    plans (``mealie_*``), active list CRUD (``status``, ``add``, ``bulk_add``, ``toggle``,
+    ``update``, ``delete``, ``clear_checked``, ``check_all``), trips & baskets
+    (``complete_trip``, ``delete_trip``, ``readd_trip``, ``save_basket``, ``load_basket``,
+    ``delete_basket``, ``basket_remove_item``), kids requests (``kid_request``,
+    ``approve_kid``, ``dismiss_kid``), and settings (``update_settings``).
+
+    Enforces split-lock isolation: acquires ``_get_lock(hass)`` strictly around
+    `.storage` read-modify-write blocks and performs external HTTP, Gemini, Mealie,
+    ``todo.shopping_list``, and mobile notification calls outside the lock.
+
+    Args:
+        hass: Active Home Assistant instance.
+        cmd: Command name (case-insensitive; defaults to ``"status"``).
+        params: Merged query/body/service parameter dict.
+
+    Returns:
+        dict[str, Any]: Command-specific JSON response dict (most mutating and list
+        commands return ``_build_payload(...)``; catalog/Mealie/scan commands return
+        their dedicated schemas).
+    """
     cmd = (cmd or "status").strip().lower()
 
     if cmd == "lookup_upc":
@@ -5439,6 +6593,8 @@ async def _dispatch_shopping_cmd(
         if not q_name:
             return _build_payload(data, ok=False, error="Item id or name required for price_lookup")
 
+        # Run Gemini pricing outside shopping_lock, then re-acquire to merge estimates without
+        # overwriting exact prices or racing with concurrent edits.
         lookup = await _lookup_prices_gemini(
             hass,
             name=q_name,
@@ -5639,6 +6795,7 @@ async def _dispatch_shopping_cmd(
                 action_res["upc_source"] = str(upc_found.get("source") or "")
             payload = _build_payload(data, action_result=action_res)
 
+        # Perform HA todo mirroring and background AI pricing outside shopping_lock.
         if is_new_or_unchecked:
             if item.get("todo_uid"):
                 await _todo_update_item(hass, item, False)
@@ -6509,13 +7666,39 @@ async def _notify_parents_kid_request(
     pending_count: int = 1,
     notify_service: Any = None,
 ) -> dict[str, Any]:
-    """Send a mobile push notification to configured parent devices when a kid submits a request."""
+    """Send actionable mobile push notifications to configured parent devices for a kid request.
+
+    Builds the notification payload (including Approve/Dismiss action buttons and a
+    per-request tag for later dismissal) via ``build_kid_request_notification`` and
+    dispatches concurrently across all resolved ``notify.*`` services with an 8 s timeout.
+
+    Args:
+        hass: Active Home Assistant instance.
+        req: Newly created kid request dict from ``data["kids_requests"]``.
+        pending_count: Total currently pending requests (used for badge/summary text).
+        notify_service: Optional explicit notify service name(s); defaults to configured
+            parent mobile devices from ``_normalize_notify_services``.
+
+    Returns:
+        dict[str, Any]: Delivery report with keys ``notify_services``, ``sent_to``,
+        ``sent``, ``title``, ``message``, and ``errors``.
+    """
     notify_services = _normalize_notify_services(notify_service, hass=hass)
     notif_payload = build_kid_request_notification(req, pending_count=pending_count)
     sent_to: list[str] = []
     errors: list[str] = []
 
     async def _send_one(nsvc: str) -> None:
+        """Dispatch ``notif_payload`` to a single ``notify.<nsvc>`` target with an 8 s timeout.
+
+        Appends ``nsvc`` to ``sent_to`` on success or appends an error message to ``errors``.
+
+        Args:
+            nsvc: Service suffix under the ``notify`` domain (e.g. ``"mobile_app_phone"``).
+
+        Returns:
+            None
+        """
         try:
             await asyncio.wait_for(
                 hass.services.async_call("notify", nsvc, notif_payload, blocking=True),
@@ -6543,7 +7726,19 @@ async def _clear_kid_request_notification(
     *,
     notify_service: Any = None,
 ) -> None:
-    """Clear a handled kid shopping request notification from both parents' phones."""
+    """Clear a handled kid shopping request push notification from all parent devices.
+
+    Sends a ``clear_notification`` payload matching ``kid_request_notification_tag(req_id)``
+    concurrently to each configured parent notify service with a 5 s timeout.
+
+    Args:
+        hass: Active Home Assistant instance.
+        req_id: Kid request ID whose notification tag should be dismissed.
+        notify_service: Optional explicit notify service override.
+
+    Returns:
+        None
+    """
     if not req_id:
         return
     notify_services = _normalize_notify_services(notify_service)
@@ -6553,6 +7748,14 @@ async def _clear_kid_request_notification(
     }
 
     async def _clear_one(nsvc: str) -> None:
+        """Send ``clear_notification`` to a single ``notify.<nsvc>`` service with a 5 s timeout.
+
+        Args:
+            nsvc: Service suffix under the ``notify`` domain.
+
+        Returns:
+            None
+        """
         try:
             await asyncio.wait_for(
                 hass.services.async_call("notify", nsvc, clear_payload, blocking=True),
@@ -6569,7 +7772,19 @@ async def _clear_kid_request_notification(
 # ---------------------------------------------------------------------------
 
 def _ensure_shopping_engine(hass: HomeAssistant) -> None:
-    """Register native HA WebSocket-callable Shopping Hub services & notification listener (hot-reload safe)."""
+    """Register HA WebSocket services and mobile notification action listener (hot-reload safe).
+
+    Idempotently primes Mealie fast config, replaces the ``mobile_app_notification_action``
+    event listener once per module reload via ``_SHOPPING_ENGINE_TOKEN``, and registers the
+    five ``home_hub.shopping_*`` WebSocket services with ``SupportsResponse.OPTIONAL`` so
+    large payloads bypass HTTP GET URL limits without requiring an HA restart.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None
+    """
     domain_data = hass.data.setdefault(DOMAIN, {})
     _get_mealie_config_fast(hass)
 
@@ -6584,6 +7799,17 @@ def _ensure_shopping_engine(hass: HomeAssistant) -> None:
                 pass
 
         def _on_shopping_notif_action(event: Any) -> None:
+            """Handle Approve/Dismiss button taps from kid-request mobile push notifications.
+
+            Parses ``event.data["action"]`` and schedules ``_dispatch_shopping_cmd`` as a
+            background HA task when the action belongs to a Shopping Hub kid request.
+
+            Args:
+                event: Home Assistant ``mobile_app_notification_action`` event object.
+
+            Returns:
+                None
+            """
             parsed = parse_kid_request_notification_action(event.data.get("action"))
             if parsed is None:
                 return
@@ -6600,11 +7826,27 @@ def _ensure_shopping_engine(hass: HomeAssistant) -> None:
             _LOGGER.debug("Register shopping notification listener error: %s", err)
 
     async def _handle_shopping_scan_svc(call: Any) -> dict[str, Any]:
+        """WebSocket service handler for ``home_hub.shopping_scan`` (``SupportsResponse.OPTIONAL``).
+
+        Args:
+            call: HA ``ServiceCall`` containing ``image_b64`` and optional ``mode``.
+
+        Returns:
+            dict[str, Any]: Vision/UPC scan result from ``async_scan_image``.
+        """
         image_b64 = str(call.data.get("image_b64") or "")
         mode = str(call.data.get("mode") or "auto")
         return await async_scan_image(hass, image_b64, mode=mode)
 
     async def _handle_shopping_bulk_add_svc(call: Any) -> dict[str, Any]:
+        """WebSocket service handler for ``home_hub.shopping_bulk_add`` (``SupportsResponse.OPTIONAL``).
+
+        Args:
+            call: HA ``ServiceCall`` containing ``items`` (or ``items_json``) and optional ``added_by``.
+
+        Returns:
+            dict[str, Any]: Updated Shopping Hub payload from ``async_bulk_add_items``.
+        """
         items = call.data.get("items")
         if items is None:
             items = call.data.get("items_json", [])
@@ -6612,6 +7854,15 @@ def _ensure_shopping_engine(hass: HomeAssistant) -> None:
         return await async_bulk_add_items(hass, items, added_by=added_by)
 
     async def _handle_shopping_mealie_save_svc(call: Any) -> dict[str, Any]:
+        """WebSocket service handler for ``home_hub.shopping_mealie_save`` (``SupportsResponse.OPTIONAL``).
+
+        Args:
+            call: HA ``ServiceCall`` containing ``name`` and optional ``description``,
+                ``servings``, ``ingredients``, and ``instructions``.
+
+        Returns:
+            dict[str, Any]: Recipe creation result from ``async_mealie_save_recipe``.
+        """
         return await async_mealie_save_recipe(
             hass,
             name=str(call.data.get("name") or ""),
@@ -6622,6 +7873,15 @@ def _ensure_shopping_engine(hass: HomeAssistant) -> None:
         )
 
     async def _handle_shopping_import_history_svc(call: Any) -> dict[str, Any]:
+        """WebSocket service handler for ``home_hub.shopping_import_history`` (``SupportsResponse.OPTIONAL``).
+
+        Args:
+            call: HA ``ServiceCall`` containing ``payload``/``data``, ``store_id``,
+                ``auto_staples``, ``staple_min_count``, ``download_thumbs``, and ``dry_run``.
+
+        Returns:
+            dict[str, Any]: Import preview or commit summary from ``async_import_history``.
+        """
         raw_payload = call.data.get("payload")
         if raw_payload is None:
             raw_payload = call.data.get("data")
@@ -6640,6 +7900,14 @@ def _ensure_shopping_engine(hass: HomeAssistant) -> None:
         )
 
     async def _handle_shopping_save_basket_svc(call: Any) -> dict[str, Any]:
+        """WebSocket service handler for ``home_hub.shopping_save_basket`` (``SupportsResponse.OPTIONAL``).
+
+        Args:
+            call: HA ``ServiceCall`` whose data dict is forwarded to ``async_save_basket``.
+
+        Returns:
+            dict[str, Any]: Updated Shopping Hub payload with saved basket from ``async_save_basket``.
+        """
         return await async_save_basket(hass, dict(call.data))
 
     # Register WebSocket-callable services with SupportsResponse.OPTIONAL so large payloads
@@ -6681,7 +7949,20 @@ def _ensure_shopping_engine(hass: HomeAssistant) -> None:
 
 
 async def handle_shopping_hub(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """HTTP GET/POST handler for action=shopping_hub."""
+    """HTTP GET/POST entrypoint for ``/api/home_hub/status?action=shopping_hub``.
+
+    Ensures WebSocket services and notification listeners are registered, merges query
+    string and optional JSON POST body parameters, short-circuits binary image proxying
+    for ``cmd=mealie_image``, and dispatches all other commands to ``_dispatch_shopping_cmd``.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming ``aiohttp.web.Request``.
+
+    Returns:
+        web.Response: JSON response (HTTP 200 or 400 on malformed JSON body) or binary
+        image response for ``cmd=mealie_image``.
+    """
     _ensure_shopping_engine(hass)
     params: dict[str, Any] = dict(request.query)
     if request.method.upper() == "POST":

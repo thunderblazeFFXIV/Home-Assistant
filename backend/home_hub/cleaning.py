@@ -127,11 +127,30 @@ ROBOT_CONFIGS: dict[str, dict[str, Any]] = {
 
 
 def _find_roborock_coordinators(hass: HomeAssistant) -> list[Any]:
-    """Locate live Roborock coordinator objects across HA Core versions."""
+    """Locate live Roborock coordinator objects across Home Assistant Core versions.
+
+    Inspects modern `ConfigEntry.runtime_data` containers (`v1`,
+    `v1_coordinators`, `coordinators`, or direct dicts/objects) before falling
+    back to legacy `hass.data["roborock"]` layouts, deduplicating by object ID.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        Deduplicated list of live Roborock coordinator objects.
+    """
     found: list[Any] = []
     seen_ids: set[int] = set()
 
     def _add(obj: Any) -> None:
+        """Append a non-None coordinator candidate once, deduplicating by `id(obj)`.
+
+        Args:
+            obj: Candidate coordinator object (ignored if `None` or already seen).
+
+        Returns:
+            None.
+        """
         if obj is None:
             return
         oid = id(obj)
@@ -157,6 +176,7 @@ def _find_roborock_coordinators(hass: HomeAssistant) -> list[Any]:
             elif hasattr(rt, "device") or hasattr(rt, "api"):
                 _add(rt)
 
+    # Legacy fallback for older HA Roborock versions storing coordinators under hass.data["roborock"]
     raw_data = hass.data.get("roborock")
     if isinstance(raw_data, dict):
         for val in raw_data.values():
@@ -170,7 +190,19 @@ def _find_roborock_coordinators(hass: HomeAssistant) -> list[Any]:
 
 
 def _find_image_entity_obj(hass: HomeAssistant, entity_id: str) -> Any | None:
-    """Locate the live HA ImageEntity instance for a Roborock map image entity."""
+    """Locate the live HA `ImageEntity` instance for a Roborock map image entity.
+
+    Checks `hass.data["entity_components"]["image"]` first and falls back to
+    `hass.data["image"]` for compatibility across HA Core releases.
+
+    Args:
+        hass: Active Home Assistant instance.
+        entity_id: Map image entity ID (e.g., `"image.downstairs_roborock_downstairs"`).
+
+    Returns:
+        Live `ImageEntity` instance if found, otherwise `None`.
+    """
+    # Primary lookup via HA's entity_components registry
     try:
         img_comp = hass.data.get("entity_components", {}).get("image")
         if img_comp is not None and hasattr(img_comp, "get_entity"):
@@ -179,6 +211,7 @@ def _find_image_entity_obj(hass: HomeAssistant, entity_id: str) -> Any | None:
                 return ent
     except Exception:
         pass
+    # Secondary lookup via direct domain key in hass.data
     try:
         comp = hass.data.get("image")
         if comp is not None and hasattr(comp, "get_entity"):
@@ -191,10 +224,22 @@ def _find_image_entity_obj(hass: HomeAssistant, entity_id: str) -> Any | None:
 
 
 def _coordinator_matches_robot(coord: Any, robot_key: str) -> bool:
-    """Return True if a Roborock coordinator corresponds to 'downstairs' or 'upstairs'."""
+    """Check whether a Roborock coordinator corresponds to a configured floor robot.
+
+    Collects name, model, product, and DUID strings from the coordinator and its
+    nested device objects, matching against `ROBOT_CONFIGS[robot_key]["match_tokens"]`.
+
+    Args:
+        coord: Candidate Roborock coordinator object.
+        robot_key: Configured robot identifier (`"downstairs"` or `"upstairs"`).
+
+    Returns:
+        True if any configured match token appears in the coordinator metadata.
+    """
     cfg = ROBOT_CONFIGS[robot_key]
     tokens = cfg["match_tokens"]
     haystacks: list[str] = []
+    # Gather identifying strings from top-level coordinator, device wrapper, and inner device
     for attr in ("name", "device_name", "duid"):
         val = getattr(coord, attr, None)
         if val:
@@ -216,7 +261,20 @@ def _coordinator_matches_robot(coord: Any, robot_key: str) -> bool:
 
 
 def _dig_map_objects(coord: Any, image_ent: Any | None) -> dict[str, Any]:
-    """Defensively locate MapData, raw .rr map bytes, and room name mappings."""
+    """Defensively locate `MapData`, raw `.rr` bytes, PNG bytes, and room names.
+
+    Performs a bounded breadth-first walk (depth <= 4) starting from
+    `v1_properties.map_content`, the live `ImageEntity`, and the coordinator
+    graph so map extraction remains resilient across Roborock library changes.
+
+    Args:
+        coord: Matched Roborock coordinator object (may be `None`).
+        image_ent: Live HA `ImageEntity` for the robot's map (may be `None`).
+
+    Returns:
+        Dict with keys `map_data`, `raw_map_bytes`, `room_names` (`dict[int, str]`),
+        `map_flag`, `image_bytes`, and `source` (class name or `"none"`).
+    """
     out: dict[str, Any] = {
         "map_data": None,
         "raw_map_bytes": None,
@@ -242,7 +300,7 @@ def _dig_map_objects(coord: Any, image_ent: Any | None) -> dict[str, Any]:
             v = getattr(image_ent, attr, None)
             if v is not None:
                 candidates.append(v)
-        # Check map_flag on the image entity
+        # Check map_flag on the image entity so multi-floor map dicts prefer the active floor
         for attr in ("map_flag", "_map_flag", "map_name", "_map_name"):
             v = getattr(image_ent, attr, None)
             if v is not None and out["map_flag"] is None and isinstance(v, int):
@@ -272,7 +330,7 @@ def _dig_map_objects(coord: Any, image_ent: Any | None) -> dict[str, Any]:
                 out["map_data"] = obj
                 out["source"] = type(obj).__name__
 
-        # Check for raw RR bytes or rendered PNG bytes
+        # Check for raw RR bytes (RR header or gzip magic) or rendered PNG bytes
         if isinstance(obj, (bytes, bytearray)) and len(obj) > 64:
             b_val = bytes(obj)
             if (b_val[:2] in (b"RR", b"\x1f\x8b")) and out["raw_map_bytes"] is None:
@@ -292,7 +350,7 @@ def _dig_map_objects(coord: Any, image_ent: Any | None) -> dict[str, Any]:
             elif out["raw_map_bytes"] is None:
                 out["raw_map_bytes"] = bytes(mc_img)
 
-        # Check for raw_map / cached_map / map_content / map_transformer
+        # Traverse known map/room container attributes
         for attr in (
             "v1_properties",
             "maps",
@@ -345,10 +403,29 @@ def _extract_map_geometry_sync(
     room_names: dict[int, str],
     fallback_rooms: list[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Run CPU-bound PIL / RR mask extraction in HA's executor thread."""
+    """Run CPU-bound PIL / `.rr` room polygon and coordinate extraction in an executor.
+
+    Computes the vacuum-to-image affine calibration, extracts per-room SVG
+    polygons (preferring raw `.rr` segment masks over RGB color segmentation,
+    falling back to rectangular bounding boxes), de-overlaps room labels, and
+    projects charger, vacuum pose, and no-go/no-mop polygons into image space.
+
+    Args:
+        map_data: Live `vacuum_map_parser` `MapData` object (or `None`).
+        raw_map_bytes: Optional raw/gzipped `.rr` binary map payload.
+        room_names: Mapping of integer Roborock segment ID to room name.
+        fallback_rooms: Configured fallback room list (`[{"id", "name"}, ...]`).
+
+    Returns:
+        Interactive map geometry dict with keys `available`, `width`, `height`,
+        `content_bounds` (when available), `calibration`, `calibration_points`
+        (when available), `rooms`, `charger`, `vacuum`, `no_go_areas`,
+        `no_mopping_areas`, and `shape_source` (when available).
+    """
     fallback_by_id = {int(r["id"]): str(r["name"]) for r in fallback_rooms}
     merged_names = {**fallback_by_id, **room_names}
 
+    # Return a minimal fallback room roster when no MapData is currently loaded
     if map_data is None:
         return {
             "available": False,
@@ -453,7 +530,7 @@ def _extract_map_geometry_sync(
         except Exception as err:
             _LOGGER.debug("Roborock RGB room polygon fallback failed: %s", err)
 
-    # 5. Build clean ordered rooms payload
+    # 5. Build clean ordered rooms payload (fallback order first, then any newly discovered IDs)
     ordered_ids: list[int] = []
     for r in fallback_rooms:
         rid = int(r["id"])
@@ -493,6 +570,7 @@ def _extract_map_geometry_sync(
             }
         )
 
+    # Nudge nearby room label anchors apart so dense floor plans stay legible
     deoverlap_room_labels(rooms_out)
 
     # 6. Charger & live vacuum markers in image pixel space
@@ -516,6 +594,16 @@ def _extract_map_geometry_sync(
 
     # 7. No-go / No-mopping zones in image pixel space (if present)
     def _extract_areas(attr_name: str) -> list[list[list[float]]]:
+        """Project 4-corner restricted zone polygons from vacuum space to image pixels.
+
+        Args:
+            attr_name: `MapData` attribute name (`"no_go_areas"` or
+                `"no_mopping_areas"`).
+
+        Returns:
+            List of 4-vertex polygons (`[[x, y], ...]`) in rounded image pixel
+            coordinates.
+        """
         raw_areas = getattr(map_data, attr_name, None) or []
         out_areas: list[list[list[float]]] = []
         if affine is None:
@@ -554,7 +642,15 @@ def _extract_map_geometry_sync(
 
 
 async def _load_store(hass: HomeAssistant) -> dict[str, Any]:
-    """Load and normalize saved zones, schedules, and dock guard state from `.storage/cleaning_hub.json`."""
+    """Load and normalize saved zones, schedules, and dock guard state from storage.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        Normalized store dict with keys `saved_zones`, `schedules`, and
+        `dock_guard`, each keyed by robot ID.
+    """
     raw = await async_load_storage_json(hass, STORAGE_FILE, dict)
     if not isinstance(raw, dict):
         raw = {}
@@ -566,7 +662,16 @@ async def _load_store(hass: HomeAssistant) -> dict[str, Any]:
 
 
 async def _save_store(hass: HomeAssistant, store: dict[str, Any]) -> None:
-    """Persist normalized saved zones, schedules, and dock guard state to `.storage/cleaning_hub.json`."""
+    """Atomically persist normalized zones, schedules, and dock guard state.
+
+    Args:
+        hass: Active Home Assistant instance.
+        store: Store dict containing `saved_zones`, `schedules`, and `dock_guard`.
+
+    Returns:
+        None. Writes `.storage/home_hub.cleaning_hub.json` with an `updated_at`
+        Unix timestamp.
+    """
     payload = {
         "saved_zones": normalize_saved_zones(store.get("saved_zones")),
         "schedules": normalize_schedules(store.get("schedules")),
@@ -577,12 +682,28 @@ async def _save_store(hass: HomeAssistant, store: dict[str, Any]) -> None:
 
 
 async def _load_saved_zones(hass: HomeAssistant) -> dict[str, list[dict[str, Any]]]:
-    """Return persisted per-robot saved rectangular cleaning zones."""
+    """Return persisted per-robot saved rectangular cleaning zones.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        Dict mapping robot key (`"downstairs"`, `"upstairs"`) to its list of
+        saved zone dicts.
+    """
     return (await _load_store(hass))["saved_zones"]
 
 
 async def _save_saved_zones(hass: HomeAssistant, zones: dict[str, list[dict[str, Any]]]) -> None:
-    """Update only `saved_zones` in storage while preserving existing schedules."""
+    """Update only `saved_zones` in storage while preserving schedules and dock guard.
+
+    Args:
+        hass: Active Home Assistant instance.
+        zones: Per-robot saved zone mapping to normalize and save.
+
+    Returns:
+        None.
+    """
     store = await _load_store(hass)
     store["saved_zones"] = normalize_saved_zones(zones)
     await _save_store(hass, store)
@@ -592,7 +713,15 @@ async def _save_saved_zones(hass: HomeAssistant, zones: dict[str, list[dict[str,
 
 
 def _get_v1_properties(hass: HomeAssistant, robot_key: str) -> Any | None:
-    """Return the live Roborock v1_properties trait container for a robot, if loaded."""
+    """Return the live Roborock `v1_properties` trait container for a robot, if loaded.
+
+    Args:
+        hass: Active Home Assistant instance.
+        robot_key: Configured robot key (`"downstairs"` or `"upstairs"`).
+
+    Returns:
+        The matched coordinator's `device.v1_properties` object, or `None`.
+    """
     coords = _find_roborock_coordinators(hass)
     coord = next((c for c in coords if _coordinator_matches_robot(c, robot_key)), None)
     if coord is None:
@@ -602,7 +731,15 @@ def _get_v1_properties(hass: HomeAssistant, robot_key: str) -> Any | None:
 
 
 def _get_robot_capabilities(hass: HomeAssistant, robot_key: str) -> dict[str, bool]:
-    """Return hardware-detected per-robot dock/water capabilities from live device_features."""
+    """Return hardware-detected per-robot dock/water capabilities from `device_features`.
+
+    Args:
+        hass: Active Home Assistant instance.
+        robot_key: Configured robot key (`"downstairs"` or `"upstairs"`).
+
+    Returns:
+        Dict with boolean flags `can_drain_water` and `can_hot_wash`.
+    """
     v1p = _get_v1_properties(hass, robot_key)
     df = getattr(v1p, "device_features", None) if v1p is not None else None
     can_drain_water = bool(
@@ -620,7 +757,15 @@ def _get_robot_capabilities(hass: HomeAssistant, robot_key: str) -> dict[str, bo
 
 
 def _read_trait_bool(trait: Any, attr: str = "is_on") -> bool | None:
-    """Safely read a boolean flag from a Roborock trait property or zero-arg predicate."""
+    """Safely read a boolean flag from a Roborock trait property or zero-arg predicate.
+
+    Args:
+        trait: Roborock trait object (may be `None`).
+        attr: Attribute or method name to inspect (default `"is_on"`).
+
+    Returns:
+        Boolean value if present, or `None` when the trait or attribute is missing.
+    """
     if trait is None or not hasattr(trait, attr):
         return None
     val = getattr(trait, attr)
@@ -631,12 +776,35 @@ async def _get_robot_settings_and_schedules(
     hass: HomeAssistant,
     robot_key: str,
 ) -> dict[str, Any]:
-    """Pull live Roborock settings, app timers, routines, and Home Hub schedules."""
+    """Pull live Roborock settings, app timers, routines, and Home Hub schedules.
+
+    Starts from HA entity state defaults, overlays trait-cached Roborock
+    `v1_properties` values, queries direct local RPCs (dryer, carpet,
+    collision avoidance, local/server timers) plus optional cloud schedule
+    definitions, and bundles persisted Home Hub schedules and saved zones.
+
+    Args:
+        hass: Active Home Assistant instance.
+        robot_key: Configured robot key (`"downstairs"` or `"upstairs"`).
+
+    Returns:
+        Dict with keys `robot`, `settings`, `schedules`, `saved_zones`,
+        `app_timers`, and `routines`.
+    """
     cfg = ROBOT_CONFIGS[robot_key]
     v1p = _get_v1_properties(hass, robot_key)
     store = await _load_store(hass)
 
     def _ha_state(eid: str, fallback: str = "") -> str:
+        """Read an HA entity state string, returning `fallback` when unavailable.
+
+        Args:
+            eid: Home Assistant entity ID.
+            fallback: Default value if the entity is missing.
+
+        Returns:
+            Entity state string or `fallback`.
+        """
         st = hass.states.get(eid)
         return st.state if st is not None else fallback
 
@@ -682,7 +850,7 @@ async def _get_robot_settings_and_schedules(
     routines: list[dict[str, Any]] = []
 
     if v1p is not None:
-        # 1. Trait-cached live settings
+        # 1. Trait-cached live settings (DND, child lock, LED, volume, valley timer, mop wash/dry)
         dnd_t = getattr(v1p, "dnd", None)
         if dnd_t is not None and hasattr(dnd_t, "as_dict"):
             try:
@@ -865,11 +1033,31 @@ async def _apply_robot_setting(
     value: Any,
     payload: dict[str, Any],
 ) -> tuple[bool, str]:
-    """Write a single vacuum or dock setting live to the Roborock."""
+    """Write a single vacuum or dock setting live to the target Roborock.
+
+    Routes each supported `setting` key to the appropriate transport: direct
+    local RPC (`carpet_boost`, `carpet_clean_mode`, `collision_avoid`,
+    `smart_wash`, `mop_dryer`, `mop_dryer_duration`, `dnd`, `valley_timer`),
+    Roborock trait (`led_status`, `wash_towel_mode`), HA entity service
+    (`child_lock`, `sound_volume`, `dock_empty_mode`), or local Home Hub state
+    (`dock_guard`).
+
+    Args:
+        hass: Active Home Assistant instance.
+        robot_key: Configured robot key (`"downstairs"` or `"upstairs"`).
+        setting: Lowercase setting identifier to update.
+        value: Primary setting value from the request.
+        payload: Full parsed request payload for multi-field settings (such as
+            `smart_wash`, `dnd`, `valley_timer`, `mop_dryer`).
+
+    Returns:
+        Tuple of `(ok, message)` describing whether the setting was applied.
+    """
     cfg = ROBOT_CONFIGS[robot_key]
     v1p = _get_v1_properties(hass, robot_key)
     cmd_t = getattr(v1p, "command", None) if v1p is not None else None
 
+    # Carpet & navigation RPC settings
     if setting == "carpet_boost":
         if cmd_t is None:
             return False, "Roborock local command interface unavailable"
@@ -897,6 +1085,7 @@ async def _apply_robot_setting(
         await cmd_t.send("set_collision_avoid_status", {"status": st_val})
         return True, f"Obstacle Avoidance {'ON' if st_val else 'OFF'}"
 
+    # Hardware indicator, child lock, voice volume, and auto-empty dock mode
     if setting == "led_status":
         led_t = getattr(v1p, "led_status", None) if v1p is not None else None
         if led_t is None:
@@ -941,6 +1130,7 @@ async def _apply_robot_setting(
         )
         return True, f"Auto-Empty mode set to {opt}"
 
+    # Mop washing & heated drying dock settings
     if setting == "wash_towel_mode":
         wt_t = getattr(v1p, "wash_towel_mode", None) if v1p is not None else None
         if wt_t is None or not hasattr(wt_t, "set_wash_towel_mode"):
@@ -1016,6 +1206,7 @@ async def _apply_robot_setting(
             await md_t.refresh()
         return True, f"Auto Drying {'ON' if bool(value) else 'OFF'}"
 
+    # Quiet-hours (DND), off-peak valley charging, and Home Hub Silent Auto-Redock guard
     if setting == "dnd":
         enabled = bool(payload.get("enabled", value))
         start_s = parse_hhmm(payload.get("start"), "22:00")
@@ -1081,8 +1272,24 @@ async def _execute_schedule(
     sched: dict[str, Any],
     saved_zones: list[dict[str, Any]],
 ) -> tuple[bool, str]:
-    """Dispatch a single room or saved-zone schedule to the target Roborock."""
+    """Dispatch a single room or saved-zone schedule to the target Roborock.
+
+    Optionally updates the robot's cleaning mode `select.*` entity before
+    sending either `app_zoned_clean` (for saved rectangular zones) or
+    `app_segment_clean` (for room segment IDs) via `vacuum.send_command`.
+
+    Args:
+        hass: Active Home Assistant instance.
+        robot_key: Configured robot key (`"downstairs"` or `"upstairs"`).
+        sched: Normalized schedule dictionary (`target_type`, `room_ids`,
+            `zone_ids`, `passes`, `cleaning_mode`, `name`).
+        saved_zones: List of saved zone dicts for `robot_key`.
+
+    Returns:
+        Tuple of `(ok, message)` describing dispatch outcome.
+    """
     cfg = ROBOT_CONFIGS[robot_key]
+    # Apply optional cleaning mode (e.g., vac/mop preset) prior to launching the clean
     cleaning_mode = str(sched.get("cleaning_mode") or "").strip().lower()
     if cleaning_mode:
         try:
@@ -1098,6 +1305,7 @@ async def _execute_schedule(
     passes = max(1, min(3, int(sched.get("passes") or 1)))
     target_type = sched.get("target_type", "rooms")
 
+    # Zone-based schedule: resolve saved zone IDs to [x1, y1, x2, y2, passes] rects
     if target_type == "zones":
         zone_map = {z["id"]: z for z in saved_zones if isinstance(z, dict) and z.get("id")}
         params: list[list[int]] = []
@@ -1116,6 +1324,7 @@ async def _execute_schedule(
         )
         return True, f"Started {sched.get('name', 'Schedule')} ({len(params)} zone(s), {passes}×)"
 
+    # Room-based schedule: send Roborock segment IDs with single- or multi-pass encoding
     segments = [int(rid) for rid in (sched.get("room_ids") or [])]
     if not segments:
         return False, "No rooms selected for this schedule"
@@ -1131,7 +1340,18 @@ async def _execute_schedule(
 
 
 async def _run_scheduler_tick(hass: HomeAssistant) -> int:
-    """Evaluate all enabled cleaning schedules once at the current local minute."""
+    """Evaluate all enabled local cleaning schedules for the current local minute.
+
+    Loads persisted schedules from `.storage/home_hub.cleaning_hub.json`, fires
+    each matching schedule once per calendar day (updating `last_run_date`), and
+    saves the store when at least one schedule executes.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        Count of schedules dispatched during this tick.
+    """
     now = now_ny()
     # Convert Python weekday (Mon=0..Sun=6) to UI convention (Sun=0..Sat=6)
     weekday_sun0 = (now.weekday() + 1) % 7
@@ -1142,6 +1362,7 @@ async def _run_scheduler_tick(hass: HomeAssistant) -> int:
     fired = 0
     changed = False
 
+    # Evaluate both downstairs and upstairs schedule lists independently
     for robot_key in ("downstairs", "upstairs"):
         scheds = store["schedules"].get(robot_key, [])
         zones = store["saved_zones"].get(robot_key, [])
@@ -1166,9 +1387,22 @@ async def _run_scheduler_tick(hass: HomeAssistant) -> int:
 
 
 async def _set_robot_volume_silent_safe(hass: HomeAssistant, robot_key: str, volume: int) -> None:
-    """Set robot voice prompt volume cleanly via HA number service with direct RPC fallback."""
+    """Set robot voice prompt volume via HA `number.set_value` with direct RPC fallback.
+
+    Clamps `volume` to `[0, 100]` and silently ignores transport failures so
+    background dock-guard ticks never crash.
+
+    Args:
+        hass: Active Home Assistant instance.
+        robot_key: Configured robot key (`"downstairs"` or `"upstairs"`).
+        volume: Desired voice prompt volume percentage (`0`–`100`).
+
+    Returns:
+        None.
+    """
     cfg = ROBOT_CONFIGS[robot_key]
     vol = max(0, min(100, int(volume)))
+    # Primary path: HA number entity service
     try:
         await hass.services.async_call(
             "number",
@@ -1179,6 +1413,7 @@ async def _set_robot_volume_silent_safe(hass: HomeAssistant, robot_key: str, vol
         return
     except Exception:
         pass
+    # Fallback path: direct Roborock local RPC
     v1p = _get_v1_properties(hass, robot_key)
     cmd_t = getattr(v1p, "command", None) if v1p is not None else None
     if cmd_t is not None and hasattr(cmd_t, "send"):
@@ -1189,7 +1424,15 @@ async def _set_robot_volume_silent_safe(hass: HomeAssistant, robot_key: str, vol
 
 
 def _read_current_robot_volume(hass: HomeAssistant, robot_key: str) -> int | None:
-    """Return current integer volume (0..100) from HA number entity or live sound_volume trait."""
+    """Read the current integer voice volume (`0`–`100`) from HA state or live trait.
+
+    Args:
+        hass: Active Home Assistant instance.
+        robot_key: Configured robot key (`"downstairs"` or `"upstairs"`).
+
+    Returns:
+        Clamped integer volume (`0`–`100`), or `None` if unavailable.
+    """
     cfg = ROBOT_CONFIGS[robot_key]
     st = hass.states.get(cfg["volume_number"])
     if st is not None:
@@ -1212,7 +1455,22 @@ async def _run_dock_guard_tick(
     target_robot: str | None = None,
     bypass_cooldown: bool = False,
 ) -> int:
-    """Silently return any dock-guard-enabled robot back to base whenever it disconnects."""
+    """Silently return dock-guard-enabled robots back to base whenever disconnected.
+
+    Keeps guarded robots muted (`0%` volume), evaluates `should_dock_guard_redock`
+    against live vacuum/charging/error entities, enforces `DOCK_GUARD_COOLDOWN_SEC`
+    (unless `bypass_cooldown=True`), calls `vacuum.return_to_base`, and persists
+    incremented `redock_count` / `last_redock_at` counters to storage.
+
+    Args:
+        hass: Active Home Assistant instance.
+        target_robot: Optional single robot key to check; checks both robots if `None`.
+        bypass_cooldown: When True, dispatch immediately regardless of cooldown
+            (used when toggling Dock Guard ON).
+
+    Returns:
+        Number of `vacuum.return_to_base` commands dispatched during this tick.
+    """
     store = await _load_store(hass)
     dg_map = store["dock_guard"]
     domain_data = get_domain_data(hass)
@@ -1238,6 +1496,7 @@ async def _run_dock_guard_tick(
         if cur_vol is not None and cur_vol > 0:
             await _set_robot_volume_silent_safe(hass, rk, 0)
 
+        # Skip if the robot is charging normally, actively cleaning, or already returning
         should_redock, reason = should_dock_guard_redock(
             vac_st.state if vac_st is not None else None,
             stat_st.state if stat_st is not None else None,
@@ -1248,6 +1507,7 @@ async def _run_dock_guard_tick(
         if not should_redock:
             continue
 
+        # Throttle repeated return_to_base commands so dock glitches don't spam the vacuum
         last_try = float(runtime.get(rk) or 0.0)
         if not bypass_cooldown and (now - last_try) < DOCK_GUARD_COOLDOWN_SEC:
             continue
@@ -1278,12 +1538,28 @@ async def _set_robot_dock_guard(
     robot_key: str,
     enabled: bool,
 ) -> tuple[bool, str, dict[str, dict[str, Any]]]:
-    """Enable or disable Silent Auto-Redock, muting volume on enable and restoring on disable."""
+    """Enable or disable Silent Auto-Redock for one robot, managing mute/restore volume.
+
+    On enable: snapshots the current non-zero volume into `saved_volume`, resets
+    redock counters if newly enabled, persists state, mutes the robot to `0%`,
+    and triggers an immediate dock-guard tick bypassing cooldown.
+    On disable: persists `enabled=False` and restores `saved_volume`.
+
+    Args:
+        hass: Active Home Assistant instance.
+        robot_key: Configured robot key (`"downstairs"` or `"upstairs"`).
+        enabled: Desired Silent Auto-Redock state.
+
+    Returns:
+        Tuple of `(ok, message, dock_guard_map)` where `dock_guard_map` is the
+        updated per-robot dock guard dictionary from storage.
+    """
     cfg = ROBOT_CONFIGS[robot_key]
     store = await _load_store(hass)
     entry = store["dock_guard"][robot_key]
 
     if enabled:
+        # Preserve current audible volume so disabling Dock Guard restores it accurately
         cur_vol = _read_current_robot_volume(hass, robot_key)
         if cur_vol is not None and cur_vol > 0:
             entry["saved_volume"] = cur_vol
@@ -1304,6 +1580,7 @@ async def _set_robot_dock_guard(
             store["dock_guard"],
         )
 
+    # Disabling: persist off state and restore the previously saved voice volume
     entry["enabled"] = False
     restore_vol = int(entry.get("saved_volume") or 90)
     await _save_store(hass, store)
@@ -1317,7 +1594,18 @@ async def _set_robot_dock_guard(
 
 
 def _ensure_cleaning_scheduler(hass: HomeAssistant) -> None:
-    """Start background loop: 10s Silent Auto-Redock guard + 30s local cleaning scheduler."""
+    """Start or upgrade the unified background loop for Dock Guard and local schedules.
+
+    Runs `_run_dock_guard_tick` every `DOCK_GUARD_POLL_SEC` (10s) and
+    `_run_scheduler_tick` every 3rd tick (30s). Cancels any older task when
+    `SCHEDULER_LOOP_VERSION` changes across `?reload=1` hot-reloads.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        None. Stores task handle and version under `hass.data[DOMAIN]`.
+    """
     domain_data = get_domain_data(hass)
     existing = domain_data.get("cleaning_scheduler_task")
     existing_ver = int(domain_data.get("cleaning_scheduler_ver") or 0)
@@ -1327,6 +1615,14 @@ def _ensure_cleaning_scheduler(hass: HomeAssistant) -> None:
         existing.cancel()
 
     async def _loop() -> None:
+        """Background coroutine polling Dock Guard (10s) and local schedules (30s).
+
+        Propagates `asyncio.CancelledError` cleanly on shutdown or hot-reload,
+        while logging and isolating transient tick exceptions.
+
+        Returns:
+            None (runs indefinitely until cancelled).
+        """
         tick_idx = 0
         while True:
             try:
@@ -1356,7 +1652,20 @@ def _ensure_cleaning_scheduler(hass: HomeAssistant) -> None:
 
 
 def _get_live_state(hass: HomeAssistant, robot_key: str) -> dict[str, Any]:
-    """Return or initialize the per-robot live map refresh state bucket."""
+    """Return or initialize the per-robot live map refresh state bucket.
+
+    Ensures the bucket exists under `hass.data[DOMAIN]["cleaning_live_state"]`
+    and carries an active `asyncio.Lock` to serialize concurrent refresh calls.
+
+    Args:
+        hass: Active Home Assistant instance.
+        robot_key: Configured robot key (`"downstairs"` or `"upstairs"`).
+
+    Returns:
+        Mutable per-robot state dict tracking `lock`, `last_refresh_ts`,
+        `backoff_until_ts`, `image_seq`, `image_sig`, `last_png`,
+        `last_refresh_ms`, and `last_error`.
+    """
     domain_data = get_domain_data(hass)
     buckets = domain_data.setdefault("cleaning_live_state", {})
     bucket = buckets.get(robot_key)
@@ -1378,7 +1687,19 @@ def _get_live_state(hass: HomeAssistant, robot_key: str) -> dict[str, Any]:
 
 
 def _record_live_png(bucket: dict[str, Any], png_bytes: bytes | None) -> int:
-    """Update cached PNG bytes and bump monotonic `image_seq` only when bytes change."""
+    """Update cached PNG bytes and bump monotonic `image_seq` only when content changes.
+
+    Validates the PNG magic header (`\\x89PNG`) and hashes the image with
+    8-byte BLAKE2b so the frontend only re-fetches the map image when pixels
+    actually changed.
+
+    Args:
+        bucket: Per-robot live state dict from `_get_live_state`.
+        png_bytes: Candidate rendered PNG bytes (or `None`).
+
+    Returns:
+        Current monotonic integer `image_seq`.
+    """
     if not png_bytes or len(png_bytes) < 64 or png_bytes[:4] != b"\x89PNG":
         return int(bucket.get("image_seq") or 0)
     sig = hashlib.blake2b(png_bytes, digest_size=8).hexdigest()
@@ -1390,7 +1711,16 @@ def _record_live_png(bucket: dict[str, Any], png_bytes: bytes | None) -> int:
 
 
 def _is_robot_active(hass: HomeAssistant, robot_key: str) -> bool:
-    """Return True if the specified Roborock is actively moving/cleaning."""
+    """Check whether the specified Roborock is actively moving or cleaning.
+
+    Args:
+        hass: Active Home Assistant instance.
+        robot_key: Configured robot key (`"downstairs"` or `"upstairs"`).
+
+    Returns:
+        True if the robot's vacuum, status, or cleaning entities indicate
+        active movement; otherwise False.
+    """
     cfg = ROBOT_CONFIGS[robot_key]
     vac_st = hass.states.get(cfg["vacuum_entity"])
     stat_st = hass.states.get(cfg.get("status_sensor", ""))
@@ -1406,9 +1736,22 @@ def _extract_live_map_data_and_png(
     matched_coord: Any | None,
     image_ent: Any | None,
 ) -> tuple[Any | None, bytes | None]:
-    """Read freshest MapData and rendered PNG directly from v1_properties.map_content with fallback."""
+    """Read freshest `MapData` and rendered PNG from `v1_properties.map_content`.
+
+    Fast-paths directly to `coordinator.device.v1_properties.map_content` and
+    falls back to `_dig_map_objects` only if either `MapData` or PNG bytes are
+    missing.
+
+    Args:
+        matched_coord: Matched Roborock coordinator object (or `None`).
+        image_ent: Live HA `ImageEntity` for the robot's map (or `None`).
+
+    Returns:
+        Tuple of `(map_data, png_bytes)` where either element may be `None`.
+    """
     map_data = None
     png_bytes = None
+    # Fast path: inspect v1_properties.map_content populated by map_content.refresh()
     dev = getattr(matched_coord, "device", None) if matched_coord is not None else None
     v1p = getattr(dev, "v1_properties", None) if dev is not None else None
     mc = getattr(v1p, "map_content", None) if v1p is not None else None
@@ -1420,6 +1763,7 @@ def _extract_live_map_data_and_png(
         if isinstance(img, (bytes, bytearray)) and len(img) > 64 and bytes(img[:4]) == b"\x89PNG":
             png_bytes = bytes(img)
 
+    # Fallback: bounded BFS across coordinator and ImageEntity graph
     if map_data is None or png_bytes is None:
         dug = _dig_map_objects(matched_coord, image_ent)
         if map_data is None:
@@ -1436,7 +1780,27 @@ async def _get_robot_live_map(
     allow_refresh: bool = True,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Return fast live vacuum pose/path & image sequence, throttling active Roborock refreshes."""
+    """Return fast live vacuum pose/path and PNG sequence with throttled refresh.
+
+    When the robot is active (or `force=True`), refreshes `map_content` under a
+    per-robot `asyncio.Lock` with double-checked interval gating, timeout
+    enforcement (`LIVE_MAP_REFRESH_TIMEOUT_SEC`), and error backoff
+    (`LIVE_MAP_ERROR_BACKOFF_SEC`). Also keeps the cached full map payload's
+    live vacuum/charger markers and image sequence synchronized.
+
+    Args:
+        hass: Active Home Assistant instance.
+        robot_key: Configured robot key (`"downstairs"` or `"upstairs"`).
+        allow_refresh: When True, permit calling `map_content.refresh()`.
+        force: When True, bypass error backoff and use the shorter forced
+            minimum refresh interval.
+
+    Returns:
+        Live map status dict with keys `ok`, `robot`, `active`, `refreshed`,
+        `backoff`, `refresh_ms`, `updated_at`, `last_refresh_at`, `image_seq`,
+        `image_url`, `entity_picture`, `entity_image_state`, `available`,
+        `width`, `height`, `vacuum`, `charger`, `path`, and `next_poll_ms`.
+    """
     cfg = ROBOT_CONFIGS[robot_key]
     bucket = _get_live_state(hass, robot_key)
     active = _is_robot_active(hass, robot_key)
@@ -1461,6 +1825,7 @@ async def _get_robot_live_map(
     )
     min_interval = LIVE_MAP_FORCE_MIN_INTERVAL_SEC if force else LIVE_MAP_MIN_INTERVAL_SEC
 
+    # Double-checked lock avoids redundant Roborock cloud/local map pulls under concurrent polling
     if should_try_refresh:
         if now < float(bucket.get("backoff_until_ts") or 0.0) and not force:
             backoff = True
@@ -1492,6 +1857,7 @@ async def _get_robot_live_map(
                             err,
                         )
 
+    # Extract latest MapData and rendered PNG bytes and update sequence counter
     map_data, png_bytes = _extract_live_map_data_and_png(matched_coord, image_ent)
     img_seq = _record_live_png(bucket, png_bytes)
 
@@ -1555,12 +1921,21 @@ async def _get_robot_live_map(
 
 
 def _get_robot_live_image_bytes(hass: HomeAssistant, robot_key: str) -> bytes | None:
-    """Return latest live PNG map bytes for a robot from cache or live traits."""
+    """Return latest live PNG map bytes for a robot from cache or live traits.
+
+    Args:
+        hass: Active Home Assistant instance.
+        robot_key: Configured robot key (`"downstairs"` or `"upstairs"`).
+
+    Returns:
+        Raw PNG byte payload if available, otherwise `None`.
+    """
     bucket = _get_live_state(hass, robot_key)
     cached_png = bucket.get("last_png")
     if isinstance(cached_png, (bytes, bytearray)) and len(cached_png) > 64 and bytes(cached_png[:4]) == b"\x89PNG":
         return bytes(cached_png)
 
+    # Cache miss: extract PNG bytes from live coordinator/ImageEntity and warm cache
     cfg = ROBOT_CONFIGS[robot_key]
     coords = _find_roborock_coordinators(hass)
     matched_coord = next((c for c in coords if _coordinator_matches_robot(c, robot_key)), None)
@@ -1577,7 +1952,22 @@ async def _get_robot_map_payload(
     robot_key: str,
     force: bool = False,
 ) -> dict[str, Any]:
-    """Return cached or freshly extracted interactive map payload for a robot."""
+    """Return cached or freshly extracted interactive map geometry payload for a robot.
+
+    Serves cached geometry for `MAP_CACHE_TTL_SEC` unless `force=True`. On cache
+    miss, digs live map objects, optionally enriches room names via the
+    `roborock.get_maps` service, runs `_extract_map_geometry_sync` in an
+    executor thread, records the live PNG sequence, and caches the payload.
+
+    Args:
+        hass: Active Home Assistant instance.
+        robot_key: Configured robot key (`"downstairs"` or `"upstairs"`).
+        force: When True, bypass the TTL cache and recompute map geometry.
+
+    Returns:
+        Interactive map payload dict enriched with `robot`, `entity_picture`,
+        `image_seq`, `live_image_url`, and `updated_at`.
+    """
     cfg = ROBOT_CONFIGS[robot_key]
     domain_data = get_domain_data(hass)
     cache = domain_data.setdefault("cleaning_map_cache", {})
@@ -1617,6 +2007,7 @@ async def _get_robot_map_payload(
         except Exception as err:
             _LOGGER.debug("roborock.get_maps lookup skipped for %s: %s", robot_key, err)
 
+    # Offload CPU-heavy .rr / PIL polygon tracing to HA's thread pool
     geom = await hass.async_add_executor_job(
         _extract_map_geometry_sync,
         dug["map_data"],
@@ -1625,6 +2016,7 @@ async def _get_robot_map_payload(
         cfg["fallback_rooms"],
     )
 
+    # Record PNG bytes so live_image_url can serve cache-busted frames immediately
     bucket = _get_live_state(hass, robot_key)
     img_seq = _record_live_png(bucket, dug["image_bytes"])
 
@@ -1645,7 +2037,22 @@ async def _get_robot_map_payload(
 
 
 def _build_debug_snapshot(hass: HomeAssistant) -> dict[str, Any]:
-    """Safe read-only structural introspection of live Roborock objects (zero secrets)."""
+    """Build a read-only structural introspection snapshot of live Roborock objects.
+
+    Collects coordinator attribute names, `v1_properties` types, primitive
+    `device_features` flags, matching HA entities/automations, registered
+    Roborock services/commands, and map `ImageEntity` availability while
+    filtering out token-bearing attributes so no secrets leak.
+
+    Args:
+        hass: Active Home Assistant instance.
+
+    Returns:
+        Diagnostic dict with keys `coordinator_count`, `coordinators`,
+        `roborock_services`, `roborock_commands`, `roborock_entities`,
+        `roborock_automations`, and `image_entities`.
+    """
+    # Summarize up to 6 live coordinators, their v1_properties traits, and device_features
     coords = _find_roborock_coordinators(hass)
     coord_summaries: list[dict[str, Any]] = []
     for c in coords[:6]:
@@ -1693,6 +2100,7 @@ def _build_debug_snapshot(hass: HomeAssistant) -> dict[str, Any]:
             }
         )
 
+    # Enumerate Roborock entities and cleaning-related automations in HA state machine
     rr_entities: list[dict[str, Any]] = []
     for st in hass.states.async_all():
         eid = st.entity_id
@@ -1723,6 +2131,7 @@ def _build_debug_snapshot(hass: HomeAssistant) -> dict[str, Any]:
                 }
             )
 
+    # Enumerate registered Roborock services and library command enum values
     rr_services = list((hass.services.async_services().get("roborock") or {}).keys())
     rr_commands: list[str] = []
     try:
@@ -1732,6 +2141,7 @@ def _build_debug_snapshot(hass: HomeAssistant) -> dict[str, Any]:
     except Exception:
         pass
 
+    # Inspect map ImageEntity objects for MapData, raw .rr bytes, and PNG availability
     img_summaries: dict[str, Any] = {}
     for key, cfg in ROBOT_CONFIGS.items():
         ent = _find_image_entity_obj(hass, cfg["map_image_entity"])
@@ -1766,7 +2176,14 @@ def _build_debug_snapshot(hass: HomeAssistant) -> dict[str, Any]:
 
 
 async def _parse_body_json(request: web.Request) -> dict[str, Any]:
-    """Parse JSON payload from POST body or GET `data` query parameter."""
+    """Parse a JSON object payload from a POST body or GET `data` query parameter.
+
+    Args:
+        request: Incoming aiohttp HTTP request.
+
+    Returns:
+        Parsed dictionary payload, or an empty dict if absent/invalid.
+    """
     if request.method == "POST":
         try:
             raw = await request.text()
@@ -1788,7 +2205,23 @@ async def _parse_body_json(request: web.Request) -> dict[str, Any]:
 
 
 async def handle_cleaning_hub(hass: HomeAssistant, request: web.Request) -> web.Response:
-    """HTTP API handler for `action=cleaning_hub`."""
+    """Dispatch HTTP `action=cleaning_hub` commands for dual-floor Roborock control.
+
+    Routes `cmd` across diagnostics (`debug`), settings & app timers
+    (`settings`, `set_setting`, `toggle_app_timer`, `delete_app_timer`,
+    `run_app_timer`), dock maintenance & control (`drain_water`/`empty_water`,
+    `set_dock_guard`, `resume`, `run_routine`), local Home Hub schedules
+    (`save_schedule`, `toggle_schedule`, `delete_schedule`, `run_schedule`),
+    live/full map delivery (`live_map`, `live_image`, `map_data`), saved zones
+    (`save_zone`, `delete_zone`), and default combined `status`.
+
+    Args:
+        hass: Active Home Assistant instance.
+        request: Incoming aiohttp HTTP request.
+
+    Returns:
+        aiohttp JSON response (or binary `image/png` response for `live_image`).
+    """
     q = request.query
     body = await _parse_body_json(request)
     cmd = str(q.get("cmd") or body.get("cmd") or "status").strip().lower()
@@ -1796,6 +2229,7 @@ async def handle_cleaning_hub(hass: HomeAssistant, request: web.Request) -> web.
     if robot not in ROBOT_CONFIGS:
         robot = "downstairs"
 
+    # Diagnostics & live vacuum/dock settings
     if cmd == "debug":
         return web.json_response({"ok": True, "debug": _build_debug_snapshot(hass)})
 
@@ -1819,6 +2253,7 @@ async def handle_cleaning_hub(hass: HomeAssistant, request: web.Request) -> web.
         fresh = await _get_robot_settings_and_schedules(hass, robot)
         return web.json_response({"ok": True, "message": msg, **fresh})
 
+    # Native Roborock app/cloud timer controls
     if cmd == "toggle_app_timer":
         tid = str(body.get("id") or q.get("id") or "").strip()
         kind = str(body.get("kind") or q.get("kind") or "server").strip().lower()
@@ -1878,6 +2313,7 @@ async def handle_cleaning_hub(hass: HomeAssistant, request: web.Request) -> web.
             return web.json_response({"ok": False, "error": msg}, status=400)
         return web.json_response({"ok": True, "message": msg})
 
+    # Dock maintenance, Silent Auto-Redock, queue-aware resume, and app routines
     if cmd in ("drain_water", "empty_water"):
         cfg = ROBOT_CONFIGS[robot]
         caps = _get_robot_capabilities(hass, robot)
@@ -1972,6 +2408,7 @@ async def handle_cleaning_hub(hass: HomeAssistant, request: web.Request) -> web.
             return web.json_response({"ok": False, "error": str(err)}, status=500)
         return web.json_response({"ok": True, "message": "Started Roborock routine"})
 
+    # Local Home Hub schedules CRUD & manual execution
     if cmd == "save_schedule":
         store = await _load_store(hass)
         sid = str(body.get("id") or q.get("id") or f"sch_{uuid.uuid4().hex[:8]}").strip()[:48]
@@ -2058,6 +2495,7 @@ async def handle_cleaning_hub(hass: HomeAssistant, request: web.Request) -> web.
             return web.json_response({"ok": False, "error": msg}, status=400)
         return web.json_response({"ok": True, "message": msg})
 
+    # Live map polling, binary PNG frame delivery, and full map geometry
     if cmd == "live_map":
         allow_refresh = str(q.get("refresh") if "refresh" in q else body.get("refresh", "1")).lower() not in (
             "0",
@@ -2096,6 +2534,7 @@ async def handle_cleaning_hub(hass: HomeAssistant, request: web.Request) -> web.
             }
         )
 
+    # Saved rectangular cleaning zones CRUD
     if cmd == "save_zone":
         name = str(body.get("name") or q.get("name") or "").strip()[:40]
         rect_raw = body.get("rect")
