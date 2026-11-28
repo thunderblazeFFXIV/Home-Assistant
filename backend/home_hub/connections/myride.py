@@ -42,6 +42,9 @@ MYRIDE_PORTAL_URL = "https://myridek12.tylerapp.com"
 MYRIDE_API_BASE = "https://myridek12.tylerapi.com"
 MYRIDE_WS_BASE = "wss://myridek12.tylerapi.com"
 MYRIDE_COGNITO_URL = "https://cognito-idp.us-east-1.amazonaws.com/"
+# Public vendor-wide AWS Cognito User Pool & Web Client ID served by myridek12.tylerapp.com
+# (shared across all districts; personal credentials stay strictly in /config/secrets.yaml
+# and the district tenant is discovered dynamically via /api/user after login).
 MYRIDE_COGNITO_POOL = "us-east-1_sfRczsC0e"
 MYRIDE_COGNITO_CLIENT_ID = "3c5382gsq7g13djnejo98p2d98"
 MYRIDE_CLIENT_VERSION = "2026.4.14"
@@ -54,9 +57,26 @@ SIGNALR_RECORD_SEP = "\x1e"
 
 
 def read_myride_secrets_sync(sec_path: str) -> dict[str, str]:
-    """Read myride_email / myride_password / myride_refresh_token from secrets.yaml with regex fallback."""
+    """Read My Ride K-12 credentials from ``secrets.yaml`` with a line-parsing fallback.
+
+    Attempts ``yaml.safe_load`` first; if YAML parsing fails (for example due to
+    an unclosed quote elsewhere in ``secrets.yaml``), falls back to scanning
+    ``key: value`` lines directly for the three My Ride keys.
+
+    Args:
+        sec_path: Filesystem path to Home Assistant's ``secrets.yaml``.
+
+    Returns:
+        Dictionary containing up to three stripped string keys: ``email``,
+        ``password``, and ``refresh_token``. Returns ``{}`` when ``sec_path``
+        does not exist or cannot be read.
+
+    Note:
+        Synchronous disk I/O intended to run in an executor thread.
+    """
     if not os.path.isfile(sec_path):
         return {}
+    # Primary path: parse secrets.yaml via PyYAML for clean handling of YAML quoting/escaping.
     try:
         import yaml
 
@@ -99,7 +119,21 @@ async def cognito_refresh_token(
     *,
     timeout: float = 10.0,
 ) -> dict[str, Any] | None:
-    """Exchange a Cognito refresh token for a fresh AuthenticationResult dict."""
+    """Exchange an AWS Cognito refresh token for a fresh ``AuthenticationResult``.
+
+    Calls ``AWSCognitoIdentityProviderService.InitiateAuth`` using the
+    ``REFRESH_TOKEN_AUTH`` flow against the My Ride K-12 Cognito User Pool.
+
+    Args:
+        session: Active ``aiohttp.ClientSession`` for the HTTPS request.
+        refresh_token: Cognito refresh token string from prior login or ``secrets.yaml``.
+        timeout: Total HTTP request timeout in seconds.
+
+    Returns:
+        Cognito ``AuthenticationResult`` dictionary (guaranteed to contain a
+        non-empty ``AccessToken``, and usually ``IdToken`` and ``ExpiresIn``),
+        or ``None`` if refresh failed or did not yield an access token.
+    """
     cog_h = {
         "Content-Type": "application/x-amz-json-1.1",
         "X-Amz-Target": "AWSCognitoIdentityProviderService.InitiateAuth",
@@ -130,7 +164,20 @@ async def cognito_password_auth(
     *,
     timeout: float = 8.0,
 ) -> dict[str, Any]:
-    """Perform AWS Cognito USER_PASSWORD_AUTH InitiateAuth against My Ride K-12 User Pool."""
+    """Perform AWS Cognito ``USER_PASSWORD_AUTH`` ``InitiateAuth`` for My Ride K-12.
+
+    Args:
+        session: Active ``aiohttp.ClientSession`` for the HTTPS request.
+        username: Account login email/username.
+        password: Account password.
+        timeout: Total HTTP request timeout in seconds.
+
+    Returns:
+        Raw Cognito JSON response dict. On success without MFA this contains
+        ``AuthenticationResult``; when MFA is required it contains
+        ``ChallengeName`` and ``Session``; on failure it contains Cognito error
+        fields (or ``{}`` for non-dict bodies).
+    """
     cog_headers = {
         "Content-Type": "application/x-amz-json-1.1",
         "X-Amz-Target": "AWSCognitoIdentityProviderService.InitiateAuth",
@@ -149,6 +196,7 @@ async def cognito_password_auth(
         json=cog_payload,
         timeout=aiohttp.ClientTimeout(total=timeout),
     ) as c_resp:
+        # Disable strict MIME check because AWS Cognito replies with application/x-amz-json-1.1.
         data = await c_resp.json(content_type=None)
         return data if isinstance(data, dict) else {}
 
@@ -162,11 +210,28 @@ async def cognito_respond_mfa(
     *,
     timeout: float = 8.0,
 ) -> dict[str, Any]:
-    """Respond to an AWS Cognito MFA auth challenge."""
+    """Submit a one-time MFA code to AWS Cognito ``RespondToAuthChallenge``.
+
+    Maps the Cognito ``challenge_name`` (``SOFTWARE_TOKEN_MFA``, ``EMAIL_OTP``,
+    or SMS fallback) to its corresponding ``ChallengeResponses`` key.
+
+    Args:
+        session: Active ``aiohttp.ClientSession`` for the HTTPS request.
+        username: Account login email/username matching the initial challenge.
+        challenge_name: Cognito challenge identifier returned by ``InitiateAuth``.
+        session_token: Opaque Cognito ``Session`` string from ``InitiateAuth``.
+        mfa_code: User-provided OTP/TOTP verification code.
+        timeout: Total HTTP request timeout in seconds.
+
+    Returns:
+        Raw Cognito JSON response dict (containing ``AuthenticationResult`` on
+        success, or Cognito error metadata / ``{}`` on failure).
+    """
     cog_headers = {
         "Content-Type": "application/x-amz-json-1.1",
         "X-Amz-Target": "AWSCognitoIdentityProviderService.RespondToAuthChallenge",
     }
+    # Select the challenge-specific response field expected by Cognito's RespondToAuthChallenge API.
     resp_key = (
         "SOFTWARE_TOKEN_MFA_CODE"
         if challenge_name == "SOFTWARE_TOKEN_MFA"
@@ -187,6 +252,7 @@ async def cognito_respond_mfa(
         json=cog_payload,
         timeout=aiohttp.ClientTimeout(total=timeout),
     ) as c_resp:
+        # Disable strict MIME check because AWS Cognito replies with application/x-amz-json-1.1.
         data = await c_resp.json(content_type=None)
         return data if isinstance(data, dict) else {}
 
@@ -195,7 +261,16 @@ async def cognito_respond_mfa(
 
 
 def build_rest_headers(bearer: str, tenant_id: str = "") -> dict[str, str]:
-    """Build standard My Ride K-12 REST v2 request headers (with optional district x-tenant-id)."""
+    """Build standard My Ride K-12 REST v2 HTTP request headers.
+
+    Args:
+        bearer: Cognito Bearer token (AccessToken or IdToken).
+        tenant_id: Optional district ``x-tenant-id`` GUID; omitted when empty.
+
+    Returns:
+        Header dictionary populated with My Ride web client metadata,
+        ``Authorization``, and (when provided) ``x-tenant-id``.
+    """
     headers: dict[str, str] = {
         "x-version": "2.0",
         "x-client-version": MYRIDE_CLIENT_VERSION,
@@ -212,7 +287,15 @@ def build_rest_headers(bearer: str, tenant_id: str = "") -> dict[str, str]:
 
 
 def build_signalr_headers(access_token: str, tenant_id: str) -> dict[str, str]:
-    """Build headers required for SignalR livevehiclehub negotiation and WebSocket upgrade."""
+    """Build HTTP headers required for SignalR ``livevehiclehub`` negotiation and WebSocket upgrade.
+
+    Args:
+        access_token: Cognito Bearer access token.
+        tenant_id: District tenant GUID required by ``livevehiclehub``.
+
+    Returns:
+        Header dictionary tailored for Tyler's SignalR hub negotiation and WS connect.
+    """
     return {
         "Authorization": f"Bearer {access_token}",
         "x-device-type": "browser",
@@ -230,7 +313,26 @@ async def fetch_user_tenant(
     bearer: str = "",
     timeout: float = 8.0,
 ) -> tuple[str, str]:
-    """Fetch /api/user to discover tenant_id and district name. Mutates api_headers if needed."""
+    """Query ``/api/user`` to discover the district ``tenant_id`` and district name.
+
+    Side effects:
+        Mutates ``api_headers`` in place: swaps ``Authorization`` to ``id_tok``
+        if the initial request returns HTTP 401 and ``id_tok`` differs from
+        ``bearer``, and sets ``api_headers["x-tenant-id"]`` once a tenant GUID
+        is extracted.
+
+    Args:
+        session: Active ``aiohttp.ClientSession`` for the REST request.
+        api_headers: Mutable My Ride REST headers dict (from ``build_rest_headers``).
+        id_tok: Optional Cognito IdToken used as a 401 fallback on districts that
+            require IdToken instead of AccessToken.
+        bearer: The token currently placed in ``api_headers["Authorization"]``.
+        timeout: Request timeout in seconds.
+
+    Returns:
+        Tuple ``(tenant_id, district_name)``, defaulting to ``("", "")`` when
+        unavailable or on network/parse error.
+    """
     tenant_id = ""
     district = ""
     try:
@@ -249,12 +351,14 @@ async def fetch_user_tenant(
                 u_data = None
 
             if isinstance(u_data, dict):
+                # Prefer the first group entry (groupGuid + district name), handling PascalCase/camelCase variants.
                 groups_arr = u_data.get("groups") or u_data.get("Groups") or []
                 if isinstance(groups_arr, list) and groups_arr and isinstance(groups_arr[0], dict):
                     tenant_id = str(
                         groups_arr[0].get("groupGuid") or groups_arr[0].get("GroupGuid") or ""
                     ).strip()
                     district = str(groups_arr[0].get("name") or groups_arr[0].get("Name") or "").strip()
+                # Fall back to top-level tenant/district GUID fields when groups[] is absent or empty.
                 if not tenant_id:
                     tenant_id = str(
                         u_data.get("districtId")
@@ -281,7 +385,24 @@ async def fetch_students_and_runs(
     cfg: dict[str, Any] | None = None,
     timeout: float = 10.0,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[int, dict[str, Any]]]:
-    """Fetch /api/student and parse linked students, stops, and turn-by-turn bus runs."""
+    """Fetch ``/api/student`` and parse linked students, bus stops, and run geometry.
+
+    Args:
+        session: Active ``aiohttp.ClientSession`` for the REST request.
+        api_headers: Authenticated My Ride REST headers (including ``x-tenant-id``).
+        home_lat: Optional home latitude override for stop-distance calculations
+            (defaults to ``env_config.HOME_LAT``).
+        home_lon: Optional home longitude override for stop-distance calculations
+            (defaults to ``env_config.HOME_LON``).
+        cfg: Optional household/school configuration dictionary forwarded to
+            ``parse_students_and_runs_payload``.
+        timeout: Request timeout in seconds.
+
+    Returns:
+        Three-tuple ``(students, runs, run_map_by_id)`` produced by
+        ``parse_students_and_runs_payload``, or ``([], [], {})`` on HTTP or parse
+        failure.
+    """
     eff_home_lat = env_config.HOME_LAT if home_lat is None else home_lat
     eff_home_lon = env_config.HOME_LON if home_lon is None else home_lon
     try:
@@ -305,7 +426,18 @@ async def fetch_bus_telemetry_fallback(
     *,
     timeout: float = 4.0,
 ) -> dict[str, dict[str, Any]]:
-    """Silent optional REST fallback to /api/bus when SignalR is disconnected."""
+    """Query the legacy ``/api/bus`` REST endpoint as a silent fallback when SignalR is offline.
+
+    Args:
+        session: Active ``aiohttp.ClientSession`` for the REST request.
+        api_headers: Authenticated My Ride REST headers; copied internally so
+            ``x-version`` can be stripped without mutating the caller's dict.
+        timeout: Request timeout in seconds.
+
+    Returns:
+        Parsed bus telemetry dictionary keyed by bus/vehicle identifier from
+        ``parse_bus_telemetry_payload``, or ``{}`` if unsupported or unreachable.
+    """
     try:
         bus_headers = dict(api_headers)
         # /api/bus is a legacy unversioned endpoint that rejects the x-version: 2.0 header.
@@ -332,15 +464,37 @@ async def negotiate_signalr_ws(
     on_tokens_refreshed: Callable[[str, str, int], Awaitable[None]] | None = None,
     timeout: float = 10.0,
 ) -> tuple[str, dict[str, str], str, int | None]:
-    """Negotiate My Ride K-12 SignalR livevehiclehub connection token (with 401 token refresh retry).
+    """Negotiate a My Ride K-12 SignalR ``livevehiclehub`` connection token.
 
-    Returns (ws_url, headers, active_access_tok, refreshed_exp_ts_or_none).
+    POSTs to ``/livevehiclehub/negotiate`` to obtain a connection token/ID and
+    builds the upgraded ``wss://`` URL. When the initial negotiation returns
+    HTTP 401 and ``refresh_tok`` is available, refreshes Cognito tokens once,
+    invokes ``on_tokens_refreshed`` (if supplied), and retries the POST.
+
+    Args:
+        session: Active ``aiohttp.ClientSession`` for negotiation and refresh calls.
+        tenant_id: District tenant GUID passed in both query string and headers.
+        access_tok: Current Cognito Bearer access token.
+        refresh_tok: Optional Cognito refresh token for single 401 retry.
+        id_tok: Existing Cognito IdToken preserved if Cognito omits ``IdToken`` on refresh.
+        on_tokens_refreshed: Optional async callback ``(access_tok, id_tok, exp_epoch)``
+            invoked after a successful 401 token refresh so callers can persist tokens.
+        timeout: Total HTTP timeout in seconds per request.
+
+    Returns:
+        Four-tuple ``(ws_url, headers, active_access_tok, refreshed_exp_ts_or_none)``
+        ready to pass to ``stream_signalr_livevehiclehub``.
+
+    Note:
+        Raises ``RuntimeError`` when negotiation fails (``negotiate_http_<status>``,
+        ``negotiate_retry_http_<status>``) or returns no ``connectionToken``/``connectionId``.
     """
     headers = build_signalr_headers(access_tok, tenant_id)
     neg_url = f"{MYRIDE_API_BASE}/livevehiclehub/negotiate?x-tenant-id={quote(tenant_id)}"
     refreshed_exp: int | None = None
 
     async with session.post(neg_url, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout)) as nresp:
+        # On 401 with a refresh token, mint a fresh Cognito access token and retry negotiation once.
         if nresp.status == 401 and refresh_tok:
             ar = await cognito_refresh_token(session, refresh_tok, timeout=timeout)
             if isinstance(ar, dict) and ar.get("AccessToken"):
@@ -359,6 +513,7 @@ async def negotiate_signalr_ws(
         else:
             neg_data = await nresp.json(content_type=None)
 
+    # ASP.NET Core SignalR returns connectionToken (v2+) or connectionId (legacy).
     conn_tok = str((neg_data or {}).get("connectionToken") or (neg_data or {}).get("connectionId") or "").strip()
     if not conn_tok:
         raise RuntimeError("missing_connection_token")
@@ -379,13 +534,37 @@ async def stream_signalr_livevehiclehub(
     on_location: Callable[[dict[str, Any]], None],
     on_eta: Callable[[dict[str, Any]], None],
 ) -> None:
-    """Connect to My Ride K-12 SignalR livevehiclehub, perform JSON handshake, and dispatch frames."""
+    """Connect to My Ride K-12 SignalR ``livevehiclehub`` and stream parsed telemetry events.
+
+    Upgrades to WebSocket, sends the ``0x1E``-terminated SignalR JSON v1
+    handshake, echoes SignalR keepalive pings (type 6), and dispatches type 1
+    ``NewLocation`` and ``NewETA`` invocations until ``should_disconnect()``
+    returns ``True`` or the socket closes/errors.
+
+    Args:
+        session: Active ``aiohttp.ClientSession`` for the WebSocket connection.
+        ws_url: Negotiated ``wss://`` hub URL (from ``negotiate_signalr_ws``).
+        headers: SignalR WebSocket headers (from ``negotiate_signalr_ws``).
+        ny_tz: Timezone object used to timestamp parsed bus location/ETA events.
+        should_disconnect: Zero-arg predicate checked on every incoming message;
+            returning ``True`` exits the receive loop cleanly.
+        on_connected: Callback invoked immediately after sending the JSON handshake.
+        on_message_ts: Callback receiving the Unix epoch seconds of every valid
+            JSON frame received from the hub.
+        on_location: Callback receiving normalized ``NewLocation`` event dicts.
+        on_eta: Callback receiving normalized ``NewETA`` event dicts.
+
+    Returns:
+        None. Returns when the WebSocket closes, errors, or ``should_disconnect``
+        signals termination.
+    """
     async with session.ws_connect(ws_url, headers=headers, heartbeat=20.0, timeout=15.0) as ws:
         # Send the mandatory SignalR JSON protocol v1 handshake before receiving hub frames.
         await ws.send_str('{"protocol":"json","version":1}' + SIGNALR_RECORD_SEP)
         on_connected()
 
         async for msg in ws:
+            # Exit cleanly if the caller requested shutdown (e.g. outside bus hours or HA stopping).
             if should_disconnect():
                 break
 
@@ -427,6 +606,7 @@ async def stream_signalr_livevehiclehub(
                                 on_eta(eta_rec)
 
             elif msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSED, aiohttp.WSMsgType.ERROR):
+                # Stop streaming on remote close or transport error so the supervisor can reconnect.
                 break
 
 
