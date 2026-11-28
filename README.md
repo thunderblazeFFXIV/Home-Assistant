@@ -71,8 +71,7 @@ Want the full Proxmox VE hypervisor, Home Assistant OS VM, Mealie v3 + PostgreSQ
 ├── docs/                   # Step-by-step setup & customization guides
 ├── testing/                # 210+ hermetic unit tests, coverage gate (>= 80%), & PII/secret governance tests
 ├── deploy.ps1 / deploy.sh  # Cross-platform deployers with live API & HTTP 200 verification
-├── versions.json           # Single source of truth for frontend cache-busting versions
-└── hacs.json               # Optional HACS metadata
+└── versions.json           # Single source of truth for frontend cache-busting versions
 ```
 
 ---
