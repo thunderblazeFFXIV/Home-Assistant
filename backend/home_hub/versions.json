@@ -10,7 +10,7 @@
     { "id": "44556677889900112233ddeeff001122", "file": "core/hub-map.js", "url": "/local/hub/core/hub-map.js", "v": 2 },
     { "id": "55667788990011223344eeff00112233", "file": "core/hub-camera.js", "url": "/local/hub/core/hub-camera.js", "v": 3 },
     { "id": "6600112233445566778899aabbccddee", "file": "core/hub-appliances.js", "url": "/local/hub/core/hub-appliances.js", "v": 7 },
-    { "id": "66f5e4d3c2b14a0987654321fedcba98", "file": "core/ha-seasonal-themes.js", "url": "/local/hub/core/ha-seasonal-themes.js", "v": 145 },
+    { "id": "66f5e4d3c2b14a0987654321fedcba98", "file": "core/ha-seasonal-themes.js", "url": "/local/hub/core/ha-seasonal-themes.js", "v": 146 },
     { "id": "66f5e4d3c2b14a0987654321fedcba99", "file": "core/hub-sidebar.js", "url": "/local/hub/core/hub-sidebar.js", "v": 6 },
     { "id": "66f5e4d3c2b14a0987654321fedcba9a", "file": "core/hub-shell.js", "url": "/local/hub/core/hub-shell.js", "v": 6 },
     { "id": "66f5e4d3c2b14a0987654321fedcba9c", "file": "core/hub-privacy.js", "url": "/local/hub/core/hub-privacy.js", "v": 5 },

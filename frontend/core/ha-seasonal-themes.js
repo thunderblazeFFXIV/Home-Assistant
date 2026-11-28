@@ -1,5 +1,5 @@
 /**
- * Home Hub — Seasonal & Holiday Themes Configuration Engine (ha-seasonal-themes.js) v145
+ * Home Hub — Seasonal & Holiday Themes Configuration Engine (ha-seasonal-themes.js) v146
  *
  * Load order: Core theme store loaded after `hub-core.js` / `hub-api.js` and BEFORE
  * `hub-sidebar.js`, `hub-shell.js`, `hub-settings-ui.js`, and `hub-assist.js`.
@@ -21,11 +21,11 @@
  * Floating cog / garland / particles / settings modal lives in `hub-settings-ui.js` (`window.HubSettingsUI`).
  */
 (() => {
-  const HUB_THEME_VER = 145;
-  if (window.__haSeasonalThemeEngineV145 || (window.__haSeasonalThemeVer || 0) >= HUB_THEME_VER) {
+  const HUB_THEME_VER = 146;
+  if (window.__haSeasonalThemeEngineV146 || (window.__haSeasonalThemeVer || 0) >= HUB_THEME_VER) {
     return;
   }
-  window.__haSeasonalThemeEngineV145 = true;
+  window.__haSeasonalThemeEngineV146 = true;
   window.__haSeasonalThemeVer = HUB_THEME_VER;
 
   // Clean up any legacy monolithic v<=139 timers/listeners on hot-upgrade
@@ -746,7 +746,7 @@
 
   // === Auto-Holiday Calendar Resolution ===
 
-  const BIRTHDAYS_STORAGE_KEY = 'ha_seasonal_birthdays_v1';
+  const BIRTHDAYS_STORE_NAME = 'ha_seasonal_birthdays_v1';
 
   function normalizeBirthdayList(rawList) {
     if (!Array.isArray(rawList)) return [];
@@ -769,7 +769,7 @@
 
   function loadStoredBirthdays() {
     try {
-      const raw = localStorage.getItem(BIRTHDAYS_STORAGE_KEY);
+      const raw = localStorage.getItem(BIRTHDAYS_STORE_NAME);
       if (!raw) return [];
       return normalizeBirthdayList(JSON.parse(raw));
     } catch (_) {
@@ -779,7 +779,7 @@
 
   function saveStoredBirthdays(list) {
     try {
-      localStorage.setItem(BIRTHDAYS_STORAGE_KEY, JSON.stringify(normalizeBirthdayList(list)));
+      localStorage.setItem(BIRTHDAYS_STORE_NAME, JSON.stringify(normalizeBirthdayList(list)));
     } catch (_) {}
   }
 
