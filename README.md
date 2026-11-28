@@ -49,6 +49,50 @@ Want the full Proxmox VE hypervisor, Home Assistant OS VM, Mealie v3 + PostgreSQ
 
 ---
 
+## Using with Antigravity (AI Agent Workflow & Samba Setup)
+
+This repository is pre-wired for **Google Antigravity** (and compatible AI coding agents) so you can customize dashboards, add integrations, troubleshoot entities, and deploy changes conversationally.
+
+### 1. Built-In Agent Rules & Skills
+When you open your local clone of this repo in Antigravity, it automatically loads:
+- **[GEMINI.md](GEMINI.md)** — Always-on architecture, layering, storage, and deployment rules.
+- **`ha-governor`** (`.agents/skills/ha-governor/`) — Complete guide to all 15 dashboards, 16 core modules, backend actions, versioning (`versions.json`), and safe hot-reload workflows.
+- **`mealie-governor`** (`.agents/skills/mealie-governor/`) — Mealie v3 single-source-of-truth rules for recipes, ingredients, tools, and meal planning.
+
+> **Keep Personal Details Local (`household.local.md`):** Optionally create `.agents/skills/ha-governor/references/household.local.md` with your own LAN IPs, entity IDs, room layout, and hardware notes. All `*.local.md` files are automatically excluded by [.gitignore](.gitignore), so your agent gets full context for your house without ever committing private info to Git.
+
+### 2. Connect Home Assistant OS to Antigravity via Samba Network Drive
+Instead of editing live files directly on Home Assistant, map HA's `/config` folder as a network drive so Antigravity edits your local repo, runs tests, and deploys cleanly via `deploy.ps1` / `deploy.sh`:
+
+1. **Enable Samba Share in Home Assistant OS:**
+   - Open Home Assistant → **Settings → Add-ons → Add-on Store → Samba share** → **Install**.
+   - Under the **Configuration** tab, set a `username` and `password` (and verify `allow_hosts` includes your LAN subnet, e.g., `192.168.0.0/16` or `10.0.0.0/8`).
+   - Start the add-on and toggle **Start on boot** + **Watchdog** ON.
+2. **Map the Network Drive on Your Workstation:**
+   - **Windows (PowerShell — quickest):**
+     ```powershell
+     net use Z: \\<HA_IP>\config /user:<samba_username> /persistent:yes
+     ```
+     *(Or in File Explorer: **This PC → Map network drive**, choose drive **`Z:`**, folder **`\\<HA_IP>\config`**, check **Reconnect at sign-in** and **Connect using different credentials**.)*
+   - **macOS:** In Finder press `Cmd + K`, connect to `smb://<HA_IP>/config` (mounts at `/Volumes/config`).
+   - **Linux:** Mount via `mount.cifs //<HA_IP>/config /mnt/ha-config` (or use SSH with `HA_SSH_TARGET=root@<HA_IP>:/config` in `.deploy.env`).
+3. **Wire `.deploy.env` to Your Mapped Drive:**
+   Copy `.deploy.env.example` → `.deploy.env` (gitignored) and set:
+   ```dotenv
+   HA_URL=http://<HA_IP>:8123
+   HA_CONFIG_PATH=Z:\
+   HA_CONFIG_FALLBACK=\\<HA_IP>\config
+   ```
+4. **Open Your Local Repo in Antigravity (Not `Z:\`):**
+   - Open your cloned repository folder in Antigravity — never edit `Z:\` directly.
+   - Ask Antigravity things like:
+     - *"Set up my `config/.env` and `config/home_hub_profile.json` for my rooms and devices."*
+     - *"Disable the School and Vehicles dashboards and deploy to Home Assistant."*
+     - *"Add a new card for my living room air purifier, bump `versions.json`, run unit tests, and deploy."*
+     - *"Check my repo for any leaked PII or secrets before I push to GitHub."*
+
+---
+
 ## Documentation Guides (`docs/`)
 
 1. **[01 — Proxmox VE & Home Assistant OS Setup](docs/01-proxmox-and-haos.md)** — Hardware sizing, official Proxmox VE / Ventoy / HAOS download links, VM creation, Samba & SSH setup.
